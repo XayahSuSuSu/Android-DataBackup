@@ -549,7 +549,7 @@
     <string name="restore_snapshot_description">Restaurer la snapshot %1$s (%2$s)</string>
     <string name="restore_snapshot_load_failed">Impossible de charger la snapshot</string>
     <string name="restore_session_expired">La tâche de restauration n\'est plus disponible. Sélectionnez à nouveau le snapshot.</string>
-    <string name="restore_cancel_description">Arrêter la restauration ? Les données restaurées seront conservées.</string>
+    <string name="restore_cancel_description">Arrêter la restauration maintenant ? Les données restaurées seront conservées. L’élément actuel pourrait n’être que partiellement restauré.</string>
     <string name="restore_process_failed">La restauration s\'est interrompue de manière inattendue. Certaines données ont peut-être déjà été restaurées.</string>
     <string name="restore_finished_with_errors">Restauration terminée avec des erreurs</string>
     <string name="restore_result_restored">Restauré</string>
@@ -557,4 +557,11 @@
     <string name="restore_result_not_processed">Non traité</string>
     <string name="restore_skipped_count">%1$s · %2$d ont été ignorés</string>
     <string name="restore_result_counts">%1$s · %2$d ont échoué · %3$d ont été ignorés</string>
+    <string name="backup_interrupted">Sauvegarde interrompue</string>
+    <string name="backup_partial_failure">Certains éléments de la sauvegarde ont échoué ou n\'ont pas été traités</string>
+    <string name="backup_start_failed">Impossible de démarrer la sauvegarde</string>
+    <string name="restore_interrupted">Restauration interrompue</string>
+    <string name="restore_background_description">La restauration se poursuivra en arrière-plan. Ouvrez la notification pour revenir à sa progression.</string>
+    <string name="backup_restore_busy">Une sauvegarde ou une restauration est en cours ou en train de s\'arrêter. Veuillez attendre qu\'elle soit terminée avant de lancer une autre tâche.</string>
+    <string name="view_active_task">Voir la tâche actuelle</string>
 </resources>
