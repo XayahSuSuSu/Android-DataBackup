@@ -305,7 +305,7 @@
     <string name="version">Wersja</string>
     <string name="backup_list">Lista kopii zapasowej</string>
     <string name="both">Oba</string>
-    <string name="word_return">Przywróć</string>
+    <string name="word_return">Wróć</string>
     <string name="check_keystore">Sprawdź magazyn kluczy</string>
     <string name="check_keystore_desc">Sprawdź, czy aplikacja używa KeyStore podczas odświeżania, ponieważ znacznie spowolni to proces</string>
     <string name="backed_up_apps">Kopie zapasowe aplikacji</string>
@@ -564,4 +564,6 @@
     <string name="backup_restore_busy">Trwa wykonywanie lub zatrzymywanie kopii zapasowej bądź procesu przywracania danych. Przed rozpoczęciem kolejnego zadania należy poczekać na zakończenie bieżącej operacji.</string>
     <string name="view_active_task">Wyświetl bieżące zadanie</string>
     <string name="restore_interrupted">Przywracanie przerwane</string>
+    <string name="detailed_app_data_selection_summary">Dla każdej aplikacji na liście wyświetl osobne opcje dotyczące danych wewnętrznych, zewnętrznych oraz dodatkowych.</string>
+    <string name="detailed_app_data_selection">Rozszerzone opcje danych</string>
 </resources>
