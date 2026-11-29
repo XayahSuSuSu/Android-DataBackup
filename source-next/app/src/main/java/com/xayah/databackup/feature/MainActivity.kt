@@ -32,6 +32,7 @@ import com.xayah.databackup.data.RestoreProcessRepository
 import com.xayah.databackup.data.TaskInfo
 import com.xayah.databackup.data.TaskRepository
 import com.xayah.databackup.data.TaskType
+import com.xayah.databackup.feature.settings.AdvancedSettingsScreen
 import com.xayah.databackup.feature.about.AboutScreen
 import com.xayah.databackup.feature.about.TranslatorsScreen
 import com.xayah.databackup.feature.backup.BackupConfigScreen
@@ -235,6 +236,9 @@ class MainActivity : ComponentActivity() {
                                 UpdatesScreen(navigator)
                             }
 
+                            entry<AdvancedSettingsRoute> {
+                                AdvancedSettingsScreen(navigator)
+                            }
                             entry<AboutRoute> {
                                 AboutScreen(navigator)
                             }

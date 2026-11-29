@@ -7,6 +7,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -25,17 +26,22 @@ import com.xayah.databackup.ui.component.selection.AppFilterUserOption
 import com.xayah.databackup.ui.component.selection.AppListItem
 import com.xayah.databackup.ui.component.selection.AppSelectionMenu
 import com.xayah.databackup.util.DefStorageSize
+import com.xayah.databackup.util.DetailedAppDataSelection
 import com.xayah.databackup.util.Navigator
 import com.xayah.databackup.util.popBackStackSafely
+import com.xayah.databackup.util.readBoolean
 
 @Composable
 fun RestoreAppsScreen(navigator: Navigator, viewModel: AppsViewModel) {
     val context = LocalContext.current
+    val isDetailedSelectionEnabled by remember(context) { context.readBoolean(DetailedAppDataSelection) }
+        .collectAsStateWithLifecycle(initialValue = DetailedAppDataSelection.second)
     val state by viewModel.state.collectAsStateWithLifecycle()
     val apps by viewModel.items.collectAsStateWithLifecycle()
     val search by viewModel.searchText.collectAsStateWithLifecycle()
     val selectedBytes by viewModel.selectedBytes.collectAsStateWithLifecycle()
     var showFilters by rememberSaveable { mutableStateOf(false) }
+    val data = remember { setOf(BackupSourceCategory.InternalData, BackupSourceCategory.ExternalData, BackupSourceCategory.AdditionalData) }
     RestoreListScaffold(
         title = stringResource(R.string.select_apps),
         items = apps,
@@ -57,8 +63,8 @@ fun RestoreAppsScreen(navigator: Navigator, viewModel: AppsViewModel) {
             val internal = setOf(BackupSourceCategory.InternalData)
             val external = setOf(BackupSourceCategory.ExternalData)
             val additional = setOf(BackupSourceCategory.AdditionalData)
-            val data = internal + external + additional
             AppSelectionMenu(
+                isDetailedSelectionEnabled = isDetailedSelectionEnabled,
                 apkAllSelected = viewModel.getAllPartsSelected(apk),
                 dataAllSelected = viewModel.getAllPartsSelected(data),
                 intDataAllSelected = viewModel.getAllPartsSelected(internal),
@@ -76,6 +82,8 @@ fun RestoreAppsScreen(navigator: Navigator, viewModel: AppsViewModel) {
         val availableParts = state.inventory?.availableAppParts?.get(item.key).orEmpty()
         AppListItem(
             modifier = modifier, context = context, app = item.value,
+            isDetailedSelectionEnabled = isDetailedSelectionEnabled,
+            onSelectData = { viewModel.selectAppData(item.key, data, it) },
             availableOptions = availableParts.toAppOptions(),
             selectionState = when {
                 parts.isEmpty() -> ToggleableState.Off

@@ -19,6 +19,7 @@ import com.xayah.databackup.ui.material3.ModalDropdownMenuItem
 
 @Composable
 fun AppSelectionMenu(
+    isDetailedSelectionEnabled: Boolean,
     apkAllSelected: Boolean,
     dataAllSelected: Boolean,
     intDataAllSelected: Boolean,
@@ -79,24 +80,26 @@ fun AppSelectionMenu(
                     onSelectAllData()
                 }
             )
-            HorizontalDivider()
-            ModalDropdownMenuItem(
-                text = { Text(stringResource(R.string.custom_selection)) },
-                trailingIcon = {
-                    Icon(
-                        imageVector = ImageVector.vectorResource(R.drawable.ic_arrow_right),
-                        contentDescription = stringResource(R.string.custom_selection)
-                    )
-                },
-                onClick = {
-                    mainExpanded = false
-                    customExpanded = true
-                }
-            )
+            if (isDetailedSelectionEnabled) {
+                HorizontalDivider()
+                ModalDropdownMenuItem(
+                    text = { Text(stringResource(R.string.custom_selection)) },
+                    trailingIcon = {
+                        Icon(
+                            imageVector = ImageVector.vectorResource(R.drawable.ic_arrow_right),
+                            contentDescription = stringResource(R.string.custom_selection)
+                        )
+                    },
+                    onClick = {
+                        mainExpanded = false
+                        customExpanded = true
+                    }
+                )
+            }
         }
 
         ModalDropdownMenu(
-            expanded = customExpanded,
+            expanded = isDetailedSelectionEnabled && customExpanded,
             onDismissRequest = { customExpanded = false }
         ) {
             ModalDropdownMenuItem(

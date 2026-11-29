@@ -56,8 +56,10 @@ fun AppListItem(
     app: App,
     availableOptions: Option = Option(),
     selectionState: ToggleableState = app.toggleableState,
+    isDetailedSelectionEnabled: Boolean,
     onSelectAll: () -> Unit,
     onSelectApk: (Boolean) -> Unit,
+    onSelectData: (Boolean) -> Unit,
     onSelectInternalData: (Boolean) -> Unit,
     onSelectExternalData: (Boolean) -> Unit,
     onSelectAdditionalData: (Boolean) -> Unit,
@@ -160,29 +162,45 @@ fun AppListItem(
                         onCheckedChange = { onSelectApk(it.not()) },
                     )
 
-                    SelectableChip(
-                        enabled = availableOptions.internalData,
-                        selected = app.option.internalData,
-                        icon = AnimatedImageVector.animatedVectorResource(R.drawable.ic_animated_user),
-                        text = stringResource(R.string.internal_data),
-                        onCheckedChange = { onSelectInternalData(it.not()) },
-                    )
+                    if (isDetailedSelectionEnabled) {
+                        SelectableChip(
+                            enabled = availableOptions.internalData,
+                            selected = app.option.internalData,
+                            icon = AnimatedImageVector.animatedVectorResource(R.drawable.ic_animated_user),
+                            text = stringResource(R.string.internal_data),
+                            onCheckedChange = { onSelectInternalData(it.not()) },
+                        )
 
-                    SelectableChip(
-                        enabled = availableOptions.externalData,
-                        selected = app.option.externalData,
-                        icon = AnimatedImageVector.animatedVectorResource(R.drawable.ic_animated_database),
-                        text = stringResource(R.string.external_data),
-                        onCheckedChange = { onSelectExternalData(it.not()) },
-                    )
+                        SelectableChip(
+                            enabled = availableOptions.externalData,
+                            selected = app.option.externalData,
+                            icon = AnimatedImageVector.animatedVectorResource(R.drawable.ic_animated_database),
+                            text = stringResource(R.string.external_data),
+                            onCheckedChange = { onSelectExternalData(it.not()) },
+                        )
 
-                    SelectableChip(
-                        enabled = availableOptions.additionalData,
-                        selected = app.option.additionalData,
-                        icon = AnimatedImageVector.animatedVectorResource(R.drawable.ic_animated_gamepad_2),
-                        text = stringResource(R.string.additional_data),
-                        onCheckedChange = { onSelectAdditionalData(it.not()) },
-                    )
+                        SelectableChip(
+                            enabled = availableOptions.additionalData,
+                            selected = app.option.additionalData,
+                            icon = AnimatedImageVector.animatedVectorResource(R.drawable.ic_animated_gamepad_2),
+                            text = stringResource(R.string.additional_data),
+                            onCheckedChange = { onSelectAdditionalData(it.not()) },
+                        )
+                    } else {
+                        val hasData = availableOptions.internalData || availableOptions.externalData || availableOptions.additionalData
+                        val isDataSelected = hasData &&
+                                (availableOptions.internalData.not() || app.option.internalData) &&
+                                (availableOptions.externalData.not() || app.option.externalData) &&
+                                (availableOptions.additionalData.not() || app.option.additionalData)
+                        SelectableChip(
+                            enabled = hasData,
+                            selected = isDataSelected,
+                            icon = AnimatedImageVector.animatedVectorResource(R.drawable.ic_animated_database),
+                            text = stringResource(R.string.data),
+                            onCheckedChange = { onSelectData(it.not()) },
+                        )
+                    }
+
 
                     Spacer(modifier = Modifier.width(6.dp))
                 }

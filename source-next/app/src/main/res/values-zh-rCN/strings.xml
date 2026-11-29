@@ -564,4 +564,6 @@
     <string name="restore_background_description">恢复将在后台继续。可通过通知返回查看进度。</string>
     <string name="backup_restore_busy">已有备份或恢复任务正在运行或停止，请等待其结束后再启动新任务。</string>
     <string name="view_active_task">查看当前任务</string>
+    <string name="detailed_app_data_selection">扩展数据项</string>
+    <string name="detailed_app_data_selection_summary">扩展应用列表中单个应用可选择的数据项为内部数据、外部数据以及额外数据</string>
 </resources>

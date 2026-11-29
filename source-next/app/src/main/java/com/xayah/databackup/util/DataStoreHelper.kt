@@ -82,6 +82,8 @@ val SortsSelectedFirstBackup = Pair(KeySortsSelectedFirstBackup, DefSortsSelecte
 
 // ----------------------------------------------------------------------------------------------------------------------------Settings
 
+val DetailedAppDataSelection = Pair(booleanPreferencesKey("detailed_app_data_selection"), false)
+
 val KeyAutoScreenOff = booleanPreferencesKey("auto_screen_off")
 const val DefAutoScreenOff = true
 val AutoScreenOff = Pair(KeyAutoScreenOff, DefAutoScreenOff)

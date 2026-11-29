@@ -579,4 +579,6 @@
     <string name="restore_background_description">Restoration will continue in the background. Open the notification to return to its progress.</string>
     <string name="backup_restore_busy">A backup or restore is running or stopping. Wait for it to finish before starting another task.</string>
     <string name="view_active_task">View current task</string>
+    <string name="detailed_app_data_selection">Extended data options</string>
+    <string name="detailed_app_data_selection_summary">Show separate options for internal, external, and additional data for each app in the list.</string>
 </resources>

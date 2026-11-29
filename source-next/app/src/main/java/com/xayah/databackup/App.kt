@@ -36,6 +36,7 @@ import com.xayah.databackup.feature.dashboard.DashboardViewModel
 import com.xayah.databackup.feature.restore.RestoreProcessViewModel
 import com.xayah.databackup.feature.restore.RestoreSetupViewModel
 import com.xayah.databackup.feature.restore.RestoreViewModel
+import com.xayah.databackup.feature.settings.AdvancedSettingsViewModel
 import com.xayah.databackup.feature.update.UpdatesViewModel
 import com.xayah.databackup.service.backup.BackupAppSourceHelper
 import com.xayah.databackup.service.backup.BackupMetadataHelper
@@ -132,6 +133,7 @@ class App : Application(), SingletonImageLoader.Factory {
         viewModelOf(::DashboardViewModel)
         viewModelOf(::UpdatesViewModel)
         viewModelOf(::TranslatorsViewModel)
+        viewModelOf(::AdvancedSettingsViewModel)
     }
 
     override fun onCreate() {

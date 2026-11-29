@@ -103,6 +103,12 @@ class AppsViewModel(
         }
     }
 
+    fun selectAppData(id: String, parts: Set<BackupSourceCategory>, isSelected: Boolean) {
+        withLock(Dispatchers.Default) {
+            mRestoreRepo.selectAppParts(setOf(id), parts, isSelected)
+        }
+    }
+
     fun selectAppPart(id: String, part: BackupSourceCategory, checked: Boolean) {
         withLock(Dispatchers.Default) {
             mRestoreRepo.selectAppPart(id, part, checked)

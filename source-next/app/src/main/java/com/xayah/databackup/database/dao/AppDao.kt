@@ -22,6 +22,9 @@ interface AppDao {
     @Query("SELECT * from apps")
     fun loadFlowApps(): Flow<List<App>>
 
+    @Query("UPDATE apps SET option_internalData = 1, option_externalData = 1, option_additionalData = 1 WHERE (option_internalData OR option_externalData OR option_additionalData) AND NOT (option_internalData AND option_externalData AND option_additionalData)")
+    suspend fun completePartialDataSelections()
+
     @Query("UPDATE apps SET option_apk = :selected WHERE packageName = :packageName AND userId = :userId")
     suspend fun selectApk(packageName: String, userId: Int, selected: Boolean)
 

@@ -52,6 +52,7 @@ import com.xayah.databackup.ui.component.selection.AppSelectionMenu
 import com.xayah.databackup.ui.component.surfaceTopAppBarColors
 import com.xayah.databackup.ui.component.verticalFadingEdges
 import com.xayah.databackup.util.DefStorageSize
+import com.xayah.databackup.util.DetailedAppDataSelection
 import com.xayah.databackup.util.FilterBackupUser
 import com.xayah.databackup.util.FiltersSystemAppsBackup
 import com.xayah.databackup.util.FiltersUserAppsBackup
@@ -76,6 +77,8 @@ fun BackupAppsScreen(
     viewModel: AppsViewModel = koinViewModel(),
 ) {
     val context = LocalContext.current
+    val isDetailedSelectionEnabled by remember(context) { context.readBoolean(DetailedAppDataSelection) }
+        .collectAsStateWithLifecycle(initialValue = DetailedAppDataSelection.second)
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val searchScrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(rememberTopAppBarState())
     val apps by viewModel.apps.collectAsStateWithLifecycle()
@@ -127,7 +130,7 @@ fun BackupAppsScreen(
                                     contentDescription = stringResource(R.string.filters)
                                 )
                             }
-                            SelectIconButton(viewModel = viewModel)
+                            SelectIconButton(viewModel = viewModel, isDetailedSelectionEnabled = isDetailedSelectionEnabled)
                         },
                         scrollBehavior = searchScrollBehavior,
                     )
@@ -174,7 +177,7 @@ fun BackupAppsScreen(
                                     contentDescription = stringResource(R.string.filters)
                                 )
                             }
-                            SelectIconButton(viewModel = viewModel)
+                            SelectIconButton(viewModel = viewModel, isDetailedSelectionEnabled = isDetailedSelectionEnabled)
                         },
                         scrollBehavior = scrollBehavior,
                         colors = TopAppBarDefaults.surfaceTopAppBarColors(),
@@ -212,8 +215,10 @@ fun BackupAppsScreen(
                                 modifier = Modifier.animateItem(),
                                 context = context,
                                 app = app,
+                                isDetailedSelectionEnabled = isDetailedSelectionEnabled,
                                 onSelectAll = { viewModel.selectAll(app.packageName, app.userId, app.toggleableState) },
                                 onSelectApk = { viewModel.selectApk(app.packageName, app.userId, it) },
+                                onSelectData = { viewModel.selectData(app.pkgUserKey, it) },
                                 onSelectInternalData = { viewModel.selectInternalData(app.packageName, app.userId, it) },
                                 onSelectExternalData = { viewModel.selectExternalData(app.packageName, app.userId, it) },
                                 onSelectAdditionalData = { viewModel.selectAdditionalData(app.packageName, app.userId, it) },
@@ -289,7 +294,7 @@ fun BackupAppsScreen(
 }
 
 @Composable
-private fun SelectIconButton(viewModel: AppsViewModel) {
+private fun SelectIconButton(viewModel: AppsViewModel, isDetailedSelectionEnabled: Boolean) {
     val apkAllSelected by viewModel.apkAllSelected.collectAsStateWithLifecycle()
     val dataAllSelected by viewModel.dataAllSelected.collectAsStateWithLifecycle()
     val intDataAllSelected by viewModel.intDataAllSelected.collectAsStateWithLifecycle()
@@ -297,6 +302,7 @@ private fun SelectIconButton(viewModel: AppsViewModel) {
     val addlDataAllSelected by viewModel.addlDataAllSelected.collectAsStateWithLifecycle()
 
     AppSelectionMenu(
+        isDetailedSelectionEnabled = isDetailedSelectionEnabled,
         apkAllSelected = apkAllSelected,
         dataAllSelected = dataAllSelected,
         intDataAllSelected = intDataAllSelected,

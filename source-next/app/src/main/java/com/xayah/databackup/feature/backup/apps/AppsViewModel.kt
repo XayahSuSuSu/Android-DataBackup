@@ -122,6 +122,12 @@ open class AppsViewModel(
         }
     }
 
+    fun selectData(pkgUserKey: String, isSelected: Boolean) {
+        withLock(Dispatchers.IO) {
+            DatabaseHelper.appDao.selectAllData(listOf(pkgUserKey), isSelected)
+        }
+    }
+
     fun selectInternalData(packageName: String, userId: Int, selected: Boolean) {
         withLock(Dispatchers.IO) {
             DatabaseHelper.appDao.selectInternalData(packageName, userId, selected)

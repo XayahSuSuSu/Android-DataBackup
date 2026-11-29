@@ -13,6 +13,9 @@ data object MainNavigationRoute : NavKey
 data object UpdatesRoute : NavKey
 
 @Serializable
+data object AdvancedSettingsRoute : NavKey
+
+@Serializable
 data object AboutRoute : NavKey
 
 @Serializable

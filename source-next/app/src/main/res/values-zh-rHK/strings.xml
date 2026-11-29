@@ -564,4 +564,6 @@
     <string name="restore_background_description">還原將在背景繼續。可透過通知返回查看進度。</string>
     <string name="backup_restore_busy">已有備份或還原工作正在執行或停止，請等待其結束後再啟動新工作。</string>
     <string name="view_active_task">查看目前工作</string>
+    <string name="detailed_app_data_selection">擴展資料項目</string>
+    <string name="detailed_app_data_selection_summary">在應用程式列表中，可為每個應用程式分別選擇內部資料、外部資料及額外資料。</string>
 </resources>
