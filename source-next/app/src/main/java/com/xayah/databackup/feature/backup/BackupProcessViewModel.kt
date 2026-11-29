@@ -76,17 +76,13 @@ internal fun BackupState.toBackupProcessUiState(): BackupProcessUiState {
     }
     val currentApp = if (isArchive && status == BackupStatus.Running) {
         appsProgress.firstOrNull { it.outcome == BackupOutcome.Running }?.let { app ->
+            val currentPart = app.parts.firstOrNull { it.outcome == BackupOutcome.Running }
             BackupCurrentApp(
                 packageName = app.packageName,
                 userId = app.userId,
                 label = app.label,
-                currentPart = app.parts.firstOrNull { it.outcome == BackupOutcome.Running }?.category,
-                progress = calculateBackupProgress(
-                    app.parts.count {
-                        it.outcome == BackupOutcome.Completed || it.outcome == BackupOutcome.Skipped || it.outcome == BackupOutcome.Failed
-                    }.toLong(),
-                    app.parts.size.toLong(),
-                ),
+                currentPart = currentPart?.category,
+                progress = currentPart?.progress ?: 0f,
             )
         }
     } else {

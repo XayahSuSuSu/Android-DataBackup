@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <cerrno>
 #include <string>
 #include <ftw.h>
 #include <sys/stat.h>
@@ -22,8 +23,7 @@
 
 extern int main(int argc, char **argv);
 
-extern "C" JNIEXPORT jint JNICALL
-Java_com_xayah_libnative_TarWrapper_callCli(JNIEnv *env, jobject, jstring std_out, jstring std_err, jobjectArray j_argv) {
+static pid_t start_cli(JNIEnv *env, jstring std_out, jstring std_err, jobjectArray j_argv) {
     const char *out_path = env->GetStringUTFChars(std_out, nullptr);
     const char *err_path = env->GetStringUTFChars(std_err, nullptr);
 
@@ -93,20 +93,7 @@ Java_com_xayah_libnative_TarWrapper_callCli(JNIEnv *env, jobject, jstring std_ou
         close(saved_stdout);
         close(saved_stderr);
 
-        int exit_status;
-
-        // Wait for child process to exit.
-        if (waitpid(pid, &exit_status, 0) == -1) {
-            ALOGE("Failed to get exit status.");
-            return -1;
-        }
-
-        // Get the exit code from child process
-        if (WIFEXITED(exit_status)) {
-            return WEXITSTATUS(exit_status);
-        } else {
-            return -1;
-        }
+        return pid;
     } else {
         ALOGE("Failed to fork.");
         close(out_fd);
@@ -115,4 +102,36 @@ Java_com_xayah_libnative_TarWrapper_callCli(JNIEnv *env, jobject, jstring std_ou
         close(saved_stderr);
         return -1;
     }
+}
+
+static jint wait_for_cli(pid_t pid) {
+    int status;
+    if (pid <= 0 || TEMP_FAILURE_RETRY(waitpid(pid, &status, 0)) == -1) {
+        ALOGE("Failed to get exit status.");
+        return -1;
+    }
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xayah_libnative_TarWrapper_callCli(JNIEnv *env, jobject, jstring out, jstring err, jobjectArray args) {
+    pid_t pid = start_cli(env, out, err, args);
+    return pid > 0 ? wait_for_cli(pid) : -1;
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xayah_libnative_TarWrapper_startCli(JNIEnv *env, jobject, jstring out, jstring err, jobjectArray args) {
+    return start_cli(env, out, err, args);
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xayah_libnative_TarWrapper_waitForCli(JNIEnv *, jobject, jint pid, jboolean reap) {
+    siginfo_t info{};
+    // WNOWAIT prevents PID reuse while the cancellation callback can still signal tar.
+    const int options = reap ? WEXITED : WEXITED | WNOWAIT;
+    if (TEMP_FAILURE_RETRY(waitid(P_PID, pid, &info, options)) == -1) {
+        ALOGE("Failed to wait for tar to exit: %d", errno);
+        return -1;
+    }
+    return info.si_code == CLD_EXITED ? info.si_status : -1;
 }

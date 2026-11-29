@@ -54,6 +54,7 @@ Use the Gradle wrapper from repository root:
 - Language stack: Kotlin + Android (plus C/C++ in `native/src/main/jni`).
 - Do not use the Kotlin non-null assertion operator (`!!`) outside original AOSP code.
   Use null-safe control flow or explicit validation that preserves the intended failure behavior.
+- Prefer `.not()` over the prefix `!` operator for Boolean negation in Kotlin where possible.
 - Follow Kotlin conventions: 4-space indentation, `PascalCase` for types, `camelCase` for functions/properties, package names lowercase.
   Configure experimental API opt-ins in the module's Gradle `compilerOptions` instead of adding source-level `@OptIn` annotations.
   Compose functions that emit UI use `PascalCase` noun phrases describing the displayed content.

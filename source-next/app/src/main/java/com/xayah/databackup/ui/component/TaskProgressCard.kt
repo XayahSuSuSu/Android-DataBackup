@@ -49,6 +49,7 @@ internal data class TaskProgressCardState(
     val subtitle: String,
     val progress: Float = 0f,
     val isProcessing: Boolean = false,
+    val isProgressIndeterminate: Boolean = false,
 )
 
 @Composable
@@ -64,6 +65,7 @@ internal fun TaskProgressCard(
         modifier = Modifier.fillMaxWidth(),
         progress = { displayedItem.progress.coerceIn(0f, 1f) },
         isProgressVisible = !isTerminal && displayedItem.isProcessing,
+        isProgressIndeterminate = displayedItem.isProgressIndeterminate,
     ) {
         TaskProgressCardContainer(
             onClick = if (canShowCurrentApp) {
@@ -94,6 +96,7 @@ private fun TaskProgressCardLayout(
     modifier: Modifier,
     @FloatRange(0.0, 1.0) progress: () -> Float,
     isProgressVisible: Boolean = true,
+    isProgressIndeterminate: Boolean,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     Column(
@@ -106,12 +109,16 @@ private fun TaskProgressCardLayout(
             enter = fadeIn() + expandVertically(),
             exit = fadeOut() + shrinkVertically()
         ) {
-            val animatedProgress: Float by animateFloatAsState(
-                targetValue = progress(),
-                label = "progress",
-                animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessVeryLow)
-            )
-            LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth(), progress = { animatedProgress })
+            if (isProgressIndeterminate) {
+                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth())
+            } else {
+                val animatedProgress: Float by animateFloatAsState(
+                    targetValue = progress(),
+                    label = "progress",
+                    animationSpec = spring(Spring.DampingRatioNoBouncy, Spring.StiffnessVeryLow)
+                )
+                LinearWavyProgressIndicator(modifier = Modifier.fillMaxWidth(), progress = { animatedProgress })
+            }
         }
     }
 }

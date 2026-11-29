@@ -20,6 +20,7 @@ sealed interface BackupEvent {
         val speed: Long = 0,
         val exitCode: Int = 0,
         val diagnostics: String = "",
+        val progress: Float = 0f,
     ) : BackupEvent
     data class AppCompleted(val key: String) : BackupEvent
     data class SnapshotCreated(val id: String) : BackupEvent

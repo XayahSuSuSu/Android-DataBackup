@@ -140,6 +140,7 @@ private fun BackupProcessItemCard(item: BackupProcessItem, backendType: BackupBa
                 subtitle = stringResource(R.string.backing_up),
                 progress = app.progress,
                 isProcessing = true,
+                isProgressIndeterminate = app.progress == 0f,
             )
         },
     )

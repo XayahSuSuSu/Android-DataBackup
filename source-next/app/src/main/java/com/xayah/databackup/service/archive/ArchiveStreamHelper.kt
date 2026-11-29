@@ -1,17 +1,18 @@
 package com.xayah.databackup.service.archive
 
+import android.os.CancellationSignal
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
 import android.system.StructPollfd
 import com.github.luben.zstd.ZstdInputStream
 import com.github.luben.zstd.ZstdOutputStream
-import com.xayah.databackup.rootservice.CountingOutputStream
 import com.xayah.databackup.rootservice.ICallback
 import com.xayah.databackup.util.PathHelper.TMP_FIFO_PREFIX
 import com.xayah.databackup.util.PathHelper.TMP_STDERR_PREFIX
 import com.xayah.databackup.util.PathHelper.TMP_SUFFIX
 import com.xayah.libnative.TarWrapper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -19,13 +20,19 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileDescriptor
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.CoroutineContext
+import kotlin.coroutines.resume
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 
 /**
  * Streams Archive backups between GNU tar and Zstandard without storing intermediate TAR files.
@@ -35,6 +42,12 @@ import kotlin.time.Duration.Companion.milliseconds
  * Callers own archive validation and destination preparation.
  */
 internal object ArchiveStreamHelper {
+    private const val NANOS_PER_SECOND = 1_000_000_000.0
+    private const val TAR_PROGRESS_INTERVAL_BYTES = 1024L * 1024
+
+    private val mTarTotalBytesPattern = Regex("^Total bytes written: ([0-9]+)\\b")
+    private val mProgressInterval = 1.seconds
+
     suspend fun packageAndCompress(
         outputPath: String,
         workDir: File,
@@ -43,6 +56,7 @@ internal object ArchiveStreamHelper {
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
         val operationContext = currentCoroutineContext()
         val result = runCatching {
+            operationContext.ensureActive()
             withFifo(workDir) { fifo ->
                 // Open the read end before tar opens the FIFO for writing.
                 // Nonblocking reads let us check whether tar has finished when no data is available.
@@ -50,7 +64,14 @@ internal object ArchiveStreamHelper {
                 try {
                     processTar(fifo.path, workDir, arrayOf("tar", "-cpf", "-", *inputArgs)) { isTarFinished ->
                         val input = FifoInputStream(reader, isTarFinished, operationContext)
-                        val compressionResult = runCatching { compress(input, outputPath, 1, callback) }
+                        val compressionResult = runCatching { compress(
+                            input = input,
+                            archive = File(outputPath),
+                            workDir = workDir,
+                            inputArgs = inputArgs,
+                            level = 1,
+                            callback = callback
+                        ) }
                         // Drain the FIFO even if compression fails, so tar can finish writing.
                         // Closing our reader is insufficient: tar inherits a read descriptor and may block on a full FIFO.
                         val drainResult = runCatching {
@@ -79,21 +100,97 @@ internal object ArchiveStreamHelper {
         result.getOrThrow()
     }
 
-    private fun compress(input: InputStream, outputPath: String, level: Int, callback: ICallback?) {
-        FileOutputStream(outputPath).use { output ->
-            CountingOutputStream(
-                source = output,
-                onProgress = if (callback != null) {
-                    { bytesWritten, speed -> callback.onProgress(bytesWritten, speed, 0f) }
-                } else {
-                    null
-                },
-            ).use { countingOutput ->
-                ZstdOutputStream(countingOutput, level).use { compressedOutput ->
-                    compressedOutput.setWorkers(Runtime.getRuntime().availableProcessors())
-                    input.copyTo(compressedOutput)
+    private suspend fun estimateTarBytes(workDir: File, inputArgs: Array<out String>): Long? = runCatching {
+        // GNU tar simulates the stream when writing to /dev/null, with headers and padding but no payload reads.
+        withTempFile(workDir, TMP_STDERR_PREFIX) { stderrFile ->
+            val args = arrayOf("tar", "--totals", "-cpf", "/dev/null", *inputArgs)
+            val exitCode = suspendCancellableCoroutine { continuation ->
+                val cancellation = CancellationSignal()
+                continuation.invokeOnCancellation { cancellation.cancel() }
+                continuation.resume(TarWrapper.callCancellableCli("/dev/null", stderrFile.path, args, cancellation))
+            }
+            currentCoroutineContext().ensureActive()
+            if (exitCode != 0) {
+                return@withTempFile null
+            }
+            stderrFile.useLines { lines ->
+                lines.mapNotNull { mTarTotalBytesPattern.find(it)?.groupValues?.get(1)?.toLongOrNull() }.lastOrNull()?.takeIf { it > 0 }
+            }
+        }
+    }.getOrElse { error ->
+        if (error is CancellationException || error !is Exception) {
+            throw error
+        }
+        // The real tar run still owns the backup result and diagnostics.
+        null
+    }
+
+    private suspend fun compress(input: InputStream, archive: File, workDir: File, inputArgs: Array<out String>, level: Int, callback: ICallback?) {
+        val tarBytes = AtomicLong()
+        val estimatedTarBytes = AtomicLong()
+        var previousArchiveBytes = 0L
+        var previousReportNanos = System.nanoTime()
+
+        fun reportProgress() {
+            val nowNanos = System.nanoTime()
+            val archiveBytes = archive.length()
+            val elapsedNanos = (nowNanos - previousReportNanos).coerceAtLeast(1L)
+            val speed = ((archiveBytes - previousArchiveBytes) * NANOS_PER_SECOND / elapsedNanos).toLong()
+            val totalTarBytes = estimatedTarBytes.get()
+            // Cap running progress at 99%: the estimate can be reached before Zstandard finishes writing the archive.
+            val progress = if (totalTarBytes > 0) (tarBytes.get().toDouble() / totalTarBytes).toFloat().coerceAtMost(0.99f) else 0f
+            callback?.onProgress(archiveBytes, speed, progress)
+            previousArchiveBytes = archiveBytes
+            previousReportNanos = nowNanos
+        }
+
+        FileOutputStream(archive).use { output ->
+            coroutineScope {
+                val estimate = callback?.let {
+                    launch(Dispatchers.IO) {
+                        // Short archives finish before the first progress update and need no sizing process.
+                        delay(mProgressInterval)
+                        estimatedTarBytes.set(estimateTarBytes(workDir, inputArgs) ?: 0L)
+                    }
+                }
+                val reporter = callback?.let {
+                    launch(Dispatchers.IO) {
+                        while (isActive) {
+                            delay(mProgressInterval)
+                            reportProgress()
+                        }
+                    }
+                }
+                var processedTarBytes = 0L
+                var publishedTarBytes = 0L
+                try {
+                    ZstdOutputStream(output, level).use { compressedOutput ->
+                        compressedOutput.setWorkers(Runtime.getRuntime().availableProcessors())
+                        val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+                        while (true) {
+                            ensureActive()
+                            val count = input.read(buffer)
+                            if (count < 0) {
+                                break
+                            }
+                            compressedOutput.write(buffer, 0, count)
+                            processedTarBytes += count
+                            if (processedTarBytes - publishedTarBytes >= TAR_PROGRESS_INTERVAL_BYTES) {
+                                tarBytes.set(processedTarBytes)
+                                publishedTarBytes = processedTarBytes
+                            }
+                        }
+                    }
+                } finally {
+                    tarBytes.set(processedTarBytes)
+                    estimate?.cancel()
+                    reporter?.cancel()
                 }
             }
+        }
+        // The reporter has returned and Zstandard has flushed its final frame.
+        if (callback != null) {
+            reportProgress()
         }
     }
 
@@ -186,19 +283,27 @@ internal object ArchiveStreamHelper {
             }
             while (true) {
                 mOperationContext?.ensureActive()
+                // Check before reading so a final write racing with an empty read can still be drained.
+                val hasTarFinished = mIsTarFinished()
                 try {
                     val count = Os.read(mReader, buffer, offset, length)
                     if (count > 0) {
                         return count
                     }
-                    if (mIsTarFinished()) {
+                    if (hasTarFinished) {
                         return -1
                     }
                     // Before tar connects, read returns EOF. Do not treat that as the end of input.
                     Os.poll(arrayOf(pollFd), 100)
                 } catch (error: ErrnoException) {
                     when (error.errno) {
-                        OsConstants.EAGAIN -> Os.poll(arrayOf(pollFd), 100)
+                        OsConstants.EAGAIN -> {
+                            // The sizing process can inherit a writer descriptor without writing to this FIFO.
+                            if (hasTarFinished) {
+                                return -1
+                            }
+                            Os.poll(arrayOf(pollFd), 100)
+                        }
                         OsConstants.EINTR -> continue
                         else -> throw error
                     }

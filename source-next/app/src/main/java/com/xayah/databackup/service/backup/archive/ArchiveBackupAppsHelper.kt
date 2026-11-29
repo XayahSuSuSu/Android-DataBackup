@@ -83,7 +83,17 @@ class ArchiveBackupAppsHelper(private val mSourceHelper: BackupAppSourceHelper) 
                         val result = RemoteRootService.packageAndCompressArchive(outputPath, args.toTypedArray(), object : ICallback.Stub() {
                             override fun onProgress(bytesWritten: Long, speed: Long, progress: Float) {
                                 bytes = bytesWritten
-                                onEvent(BackupEvent.PartChanged(app.pkgUserKey, part, index, BackupOutcome.Running, bytesWritten, speed))
+                                onEvent(
+                                    BackupEvent.PartChanged(
+                                        key = app.pkgUserKey,
+                                        category = part,
+                                        index = index,
+                                        outcome = BackupOutcome.Running,
+                                        bytes = bytesWritten,
+                                        speed = speed,
+                                        progress = progress,
+                                    )
+                                )
                             }
                         })
                         currentCoroutineContext().ensureActive()

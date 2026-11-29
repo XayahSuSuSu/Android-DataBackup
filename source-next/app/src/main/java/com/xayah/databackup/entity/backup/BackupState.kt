@@ -15,6 +15,7 @@ data class BackupPartProgress(
     val speed: Long = 0,
     val exitCode: Int = 0,
     val diagnostics: String = "",
+    val progress: Float = 0f,
 ) {
     companion object
 }
@@ -172,6 +173,11 @@ fun BackupState.reduce(event: BackupEvent): BackupState {
             val partIndex = app.parts.indexOfFirst { it.category == event.category && it.index == event.index }
             check(partIndex >= 0) { "Backend reported an unselected app part" }
             val part = app.parts[partIndex]
+            val partProgress = when {
+                event.outcome == BackupOutcome.Completed -> 1f
+                event.outcome == BackupOutcome.Running && event.progress.isFinite() -> maxOf(part.progress, event.progress.coerceIn(0f, 0.99f))
+                else -> part.progress
+            }
             copy {
                 inside(BackupState.appsProgress.index(appIndex).parts.index(partIndex)) {
                     BackupPartProgress.outcome set event.outcome
@@ -179,6 +185,7 @@ fun BackupState.reduce(event: BackupEvent): BackupState {
                     BackupPartProgress.speed set event.speed.coerceAtLeast(0)
                     BackupPartProgress.exitCode set event.exitCode
                     BackupPartProgress.diagnostics set event.diagnostics
+                    BackupPartProgress.progress set partProgress
                 }
             }
         }
