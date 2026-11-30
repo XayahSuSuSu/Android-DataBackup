@@ -564,4 +564,6 @@
     <string name="restore_background_description">Восстановление продолжится в фоновом режиме. Откройте уведомление, чтобы вернуться к его ходу.</string>
     <string name="backup_restore_busy">Выполняется или останавливается резервное копирование или восстановление. Дождитесь его завершения, прежде чем запускать другую задачу.</string>
     <string name="view_active_task">Просмотреть текущую задачу</string>
+    <string name="detailed_app_data_selection">Расширенные параметры данных</string>
+    <string name="detailed_app_data_selection_summary">Для каждого приложения в списке отображаются отдельные параметры для внутренних, внешних и дополнительных данных.</string>
 </resources>
