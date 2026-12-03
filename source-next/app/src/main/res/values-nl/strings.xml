@@ -564,4 +564,6 @@
     <string name="restore_background_description">Herstel zal doorgaan in de achtergrond. Open de melding om terug te gaan naar de voortgang.</string>
     <string name="backup_restore_busy">Een back-up of herstelactie wordt uitgevoerd of gestopt. Wacht tot deze eindigt voordat u een nieuwe taak start.</string>
     <string name="view_active_task">Bekijk huidige taak</string>
+    <string name="detailed_app_data_selection">Uitgebreide gegevensopties</string>
+    <string name="detailed_app_data_selection_summary">Toon losse opties voor interne, externe en extra gegevens voor elke app in de lijst.</string>
 </resources>
