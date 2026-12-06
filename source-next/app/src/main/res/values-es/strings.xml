@@ -543,4 +543,27 @@
     <string name="restore_snapshot">Restaurar instantánea</string>
     <string name="restore_snapshot_description">Restaurar instantánea %1$s (%2$s)</string>
     <string name="restore_snapshot_load_failed">No se pudo cargar la instantánea</string>
+    <string name="recent_backups">Respaldos recientes</string>
+    <string name="back_up_now">Respaldar ahora</string>
+    <string name="no_matching_backups">No coinciden los respaldos</string>
+    <string name="clear_filters">Vaciar filtros</string>
+    <string name="snapshot_summary">%1$s · %2$s</string>
+    <string name="restore_session_expired">La tarea de restauración ya no está disponible. Seleccione la instantánea de nuevo.</string>
+    <string name="restore_cancel_description">¿Dejar de restaurar ahora? Los datos restaurados se conservarán. El artículo actual sólo puede restaurarse parcialmente.</string>
+    <string name="restore_process_failed">La restauración se detuvo inesperadamente. Es posible que algunos datos ya se hayan restaurado.</string>
+    <string name="restore_finished_with_errors">La restauración finalizó con fallos</string>
+    <string name="restore_result_restored">Restaurado</string>
+    <string name="restore_result_skipped">Omitido</string>
+    <string name="restore_result_not_processed">No procesado</string>
+    <string name="restore_skipped_count">%1$s · %2$d omitidos</string>
+    <string name="restore_result_counts">%1$s · %2$d incorrectos · %3$d omitidos</string>
+    <string name="backup_interrupted">Respaldo interrumpido</string>
+    <string name="backup_partial_failure">Algunos elementos de copia de respaldo fallaron o no se procesaron</string>
+    <string name="backup_start_failed">No se pudo iniciar el respaldo</string>
+    <string name="restore_interrupted">Restauración interrumpida</string>
+    <string name="restore_background_description">La restauración continuará en segundo plano. Abra la notificación para volver a ver su progreso.</string>
+    <string name="backup_restore_busy">Se está ejecutando o deteniendo una copia de respaldo o restauración. Espere a que finalice antes de iniciar otra tarea.</string>
+    <string name="view_active_task">Ver tarea actual</string>
+    <string name="detailed_app_data_selection">Opciones de datos ampliadas</string>
+    <string name="detailed_app_data_selection_summary">Muestre opciones separadas para datos internos, externos y adicionales para cada aplicación en la lista.</string>
 </resources>
