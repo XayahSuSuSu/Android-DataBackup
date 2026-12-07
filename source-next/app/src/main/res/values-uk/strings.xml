@@ -548,4 +548,22 @@
     <string name="restore_snapshot">Відновити снепшот</string>
     <string name="restore_snapshot_description">Відновити снепшот %1$s (%2$s)</string>
     <string name="restore_snapshot_load_failed">Неможливо завантажити снепшот</string>
+    <string name="restore_session_expired">Відновлення завдання вже не доступне. Оберіть снепшот знову.</string>
+    <string name="restore_cancel_description">Перестати відновлювати зараз? Відновлені дані будуть залишені. Поточний елемент можливо тільки частково відновлений.</string>
+    <string name="restore_process_failed">Відновлення неочікувано зупинилось. Деякі дані можливо вже були відновлені.</string>
+    <string name="restore_finished_with_errors">Відновлення завершилося з помилками</string>
+    <string name="restore_result_restored">Відновлено</string>
+    <string name="restore_result_skipped">Пропущено</string>
+    <string name="restore_result_not_processed">Не відпрацьовано</string>
+    <string name="restore_skipped_count">%1$s · %2$d пропущено</string>
+    <string name="restore_result_counts">%1$s · %2$d не вдалося · %3$d пропущено</string>
+    <string name="backup_interrupted">Резервне копіювання перервано</string>
+    <string name="backup_partial_failure">Деякі елементи резервної копії не вдалися або не були опрацьовані</string>
+    <string name="backup_start_failed">Не можливо розпочати резервне копіювання</string>
+    <string name="restore_interrupted">Відновлення перервано</string>
+    <string name="restore_background_description">Відновлення буде продовжено на задньому плані. Відкрийте сповіщення для повернення до його прогресу.</string>
+    <string name="backup_restore_busy">Резервне копіювання або відновлення виконується або зупиняється. Зачекайте поки завершиться перед тим як розпочинати інше завдання.</string>
+    <string name="view_active_task">Переглянути поточне завдання</string>
+    <string name="detailed_app_data_selection">Розширені опції даних</string>
+    <string name="detailed_app_data_selection_summary">Відобразити окремі опції для внутрішніх, зовнішніх, та додаткових даних для кожного застосунку в списку.</string>
 </resources>
