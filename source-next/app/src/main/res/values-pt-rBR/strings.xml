@@ -85,7 +85,7 @@
     <string name="start_subtitle">De acordo com as políticas aplicáveis, você precisa ler atentamente e concordar com o Termo de Uso e a Política de Privacidade antes de começar a usar este aplicativo</string>
     <string name="update_records">Atualizar registros</string>
     <string name="environment_detection">Detecção de ambiente</string>
-    <string name="start">Iniciar</string>
+    <string name="start">Começar</string>
     <string name="application">Aplicativo</string>
     <string name="start_desc">Todos os dados gerados por este app são usados apenas para backup/restauração e armazenados apenas localmente.</string>
     <string name="network_desc">Usado para obter informações de atualizações e métricas do aplicativo</string>
@@ -365,7 +365,7 @@
     <string name="add_label">Adicionar rótulo</string>
     <string name="confirm_freeze">Congelar este app?</string>
     <string name="confirm_unfreeze">Descongelar este app?</string>
-    <string name="launch">Iniciar</string>
+    <string name="launch">Lançar</string>
     <string name="app_is_frozen">O app está congelado!</string>
     <string name="no_activities_found">Nenhuma atividade encontrada!</string>
     <string name="granted">Permitido</string>
@@ -564,4 +564,6 @@
     <string name="restore_background_description">A restauração continuará em segundo plano. Abra a notificação para retornar ao seu progresso.</string>
     <string name="backup_restore_busy">Um backup ou restauração está em execução ou interrompido. Aguarde a conclusão antes de iniciar outra tarefa.</string>
     <string name="view_active_task">Ver a tarefa atual</string>
+    <string name="detailed_app_data_selection">Opções de dados estendidos</string>
+    <string name="detailed_app_data_selection_summary">Exiba opções separadas para dados internos, externos e adicionais para cada aplicativo na lista.</string>
 </resources>
