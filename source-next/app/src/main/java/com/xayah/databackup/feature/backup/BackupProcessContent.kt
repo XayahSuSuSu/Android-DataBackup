@@ -130,6 +130,7 @@ private fun BackupProcessItemCard(item: BackupProcessItem, backendType: BackupBa
             subtitle = if (isArchive) stringResource(item.outcome.titleRes) else "",
             progress = item.progress,
             isProcessing = isArchive && item.outcome == BackupOutcome.Running,
+            isProgressIndeterminate = isArchive && item.progress == 0f,
         ),
         isTerminal = isTerminal,
         currentApp = item.currentApp?.takeIf { isArchive }?.let { app ->

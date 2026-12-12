@@ -12,9 +12,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.xayah.databackup.R
 import com.xayah.databackup.data.BackupProcessRepository
-import com.xayah.databackup.entity.BackupBackendType
 import com.xayah.databackup.entity.backup.BackupState
 import com.xayah.databackup.entity.backup.BackupStatus
+import com.xayah.databackup.entity.backup.calculateOverallProgressPercent
 import com.xayah.databackup.feature.MainActivity
 import com.xayah.databackup.util.LogHelper
 import com.xayah.databackup.util.NotificationHelper
@@ -212,16 +212,7 @@ object BackupService {
                 BackupStatus.Failed, BackupStatus.PartialFailure -> R.string.failed
                 else -> R.string.backing_up
             }
-            val total = state.categoryProgress.sumOf { it.totalCount }
-            val completed = state.categoryProgress.sumOf { it.completedCount }
-            val percent = when (state.backendType) {
-                BackupBackendType.Archive -> if (total > 0) {
-                    completed * 100 / total
-                } else {
-                    0
-                }
-                BackupBackendType.Rustic -> (state.progress * 100).toInt()
-            }
+            val percent = state.calculateOverallProgressPercent()
             return NotificationHelper.getNotificationBuilder(this)
                 .setContentTitle(getString(title))
                 .setContentText(state.backupName.ifBlank { getString(R.string.backup) })

@@ -9,13 +9,15 @@ import com.xayah.databackup.entity.backup.BackupOutcome
 import com.xayah.databackup.entity.backup.BackupSourceCategory
 import com.xayah.databackup.entity.backup.BackupState
 import com.xayah.databackup.entity.backup.BackupStatus
+import com.xayah.databackup.entity.backup.calculateCategoryProgress
+import com.xayah.databackup.entity.backup.calculateOverallProgressPercent
+import com.xayah.databackup.entity.backup.calculateProgress
 import com.xayah.databackup.service.BackupService
 import com.xayah.databackup.util.BaseViewModel
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
-import kotlin.math.roundToInt
 
 internal data class BackupCurrentApp(
     val packageName: String,
@@ -65,24 +67,19 @@ internal class BackupProcessViewModel(private val mProcessRepo: BackupProcessRep
 
 internal fun BackupState.toBackupProcessUiState(): BackupProcessUiState {
     val isArchive = backendType == BackupBackendType.Archive
-    val totalCount = categoryProgress.sumOf { it.totalCount.toLong() }
-    val completedCount = categoryProgress.sumOf { it.completedCount.toLong() }
-    val overallProgress = if (isArchive) {
-        calculateBackupProgress(completedCount, totalCount)
-    } else if (progress.isFinite()) {
-        progress.coerceIn(0f, 1f)
-    } else {
-        0f
-    }
-    val currentApp = if (isArchive && status == BackupStatus.Running) {
-        appsProgress.firstOrNull { it.outcome == BackupOutcome.Running }?.let { app ->
+    val appsCategory = categoryProgress.firstOrNull { it.category == BackupCategory.Apps }
+    val currentApp = if (isArchive && status == BackupStatus.Running && appsCategory?.outcome == BackupOutcome.Running) {
+        val activeApp = appsProgress.getOrNull(currentAppIndex) ?: appsProgress.firstOrNull()
+        activeApp?.let { app ->
             val currentPart = app.parts.firstOrNull { it.outcome == BackupOutcome.Running }
+                ?: app.parts.lastOrNull { it.outcome != BackupOutcome.Pending && it.outcome != BackupOutcome.Unprocessed }
+                ?: app.parts.firstOrNull()
             BackupCurrentApp(
                 packageName = app.packageName,
                 userId = app.userId,
                 label = app.label,
                 currentPart = currentPart?.category,
-                progress = currentPart?.progress ?: 0f,
+                progress = app.calculateProgress(),
             )
         }
     } else {
@@ -91,7 +88,7 @@ internal fun BackupState.toBackupProcessUiState(): BackupProcessUiState {
     return BackupProcessUiState(
         backendType = backendType,
         status = status,
-        overallProgress = (overallProgress * 100).roundToInt().toString(),
+        overallProgress = calculateOverallProgressPercent().toString(),
         items = categoryProgress.filter { it.isSelected && it.totalCount > 0 }.map { item ->
             BackupProcessItem(
                 category = item.category,
@@ -99,15 +96,9 @@ internal fun BackupState.toBackupProcessUiState(): BackupProcessUiState {
                 availableCount = item.availableCount,
                 completedCount = item.completedCount,
                 outcome = item.outcome,
-                progress = calculateBackupProgress(item.completedCount.toLong(), item.totalCount.toLong()),
+                progress = if (isArchive) calculateCategoryProgress(item) else 0f,
                 currentApp = currentApp.takeIf { item.category == BackupCategory.Apps },
             )
         },
     )
-}
-
-private fun calculateBackupProgress(completedCount: Long, totalCount: Long): Float = if (totalCount > 0) {
-    (completedCount.toFloat() / totalCount).coerceIn(0f, 1f)
-} else {
-    0f
 }
