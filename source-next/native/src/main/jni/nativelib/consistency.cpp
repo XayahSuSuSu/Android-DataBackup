@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <memory>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <utility>
 #include <vector>
@@ -47,6 +48,7 @@ namespace {
     struct Fingerprint {
         uint64_t count = 0, bytes = 0;
         uint64_t xor1 = 0, xor2 = 0, sum1 = 0, sum2 = 0;
+        timespec latest_change{};
 
         void include(EntryHash hash, const struct stat &info) {
             // Reading the tree can update atime, so only include mtime and ctime.
@@ -57,6 +59,10 @@ namespace {
             hash.add(info.st_mtim.tv_nsec);
             hash.add(info.st_ctim.tv_sec);
             hash.add(info.st_ctim.tv_nsec);
+            if (info.st_ctim.tv_sec > latest_change.tv_sec ||
+                (info.st_ctim.tv_sec == latest_change.tv_sec && info.st_ctim.tv_nsec > latest_change.tv_nsec)) {
+                latest_change = info.st_ctim;
+            }
             ++count;
             if (S_ISREG(info.st_mode)) {
                 bytes += info.st_size;
@@ -65,6 +71,25 @@ namespace {
             xor2 ^= hash.second;
             sum1 += hash.first;
             sum2 += hash.second;
+        }
+
+        // Linux can stamp two same-size writes in one coarse clock tick identically. Only a freshly
+        // changed tree needs to cross that tick before backup reads start. Never spin on a stuck clock.
+        bool wait_for_distinct_ctime() const {
+            constexpr int max_waits = 20;
+            for (int attempt = 0; ; ++attempt) {
+                timespec now{};
+                if (clock_gettime(CLOCK_REALTIME_COARSE, &now) != 0) {
+                    return false;
+                }
+                if (now.tv_sec != latest_change.tv_sec || now.tv_nsec != latest_change.tv_nsec) {
+                    return true;
+                }
+                if (attempt >= max_waits) {
+                    return false;
+                }
+                usleep(1000);
+            }
         }
 
         jbyteArray to_bytes(JNIEnv *env) const {
@@ -248,7 +273,10 @@ Java_com_xayah_libnative_NativeLib_snapshotDirectoryState(JNIEnv *env, jobject, 
         return nullptr;
     }
     Fingerprint result;
-    return scan_tree(read_directory(fd), result) ? result.to_bytes(env) : nullptr;
+    if (!scan_tree(read_directory(fd), result) || !result.wait_for_distinct_ctime()) {
+        return nullptr;
+    }
+    return result.to_bytes(env);
 }
 
 extern "C" JNIEXPORT jint JNICALL

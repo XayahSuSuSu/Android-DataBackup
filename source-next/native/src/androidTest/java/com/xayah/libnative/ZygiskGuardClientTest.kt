@@ -19,6 +19,7 @@ import java.io.File
 import java.io.IOException
 import java.util.UUID
 import java.util.concurrent.CancellationException
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.FutureTask
 import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
@@ -82,6 +83,133 @@ class ZygiskGuardClientTest {
             lock.close()
             lock.close()
         }
+    }
+
+    @Test
+    fun onlyMatchingLaunchNotificationTriggersCleanupBeforeUnlock() {
+        val blocked = mSuccess.copyOf().apply { this[6] = 3 }
+        val otherUid = blocked.copyOf().apply { this[8] = 0 }
+        for (event in listOf(blocked, otherUid, mSuccess)) {
+            var cleanups = 0
+            withPeer(serve = { socket ->
+                socket.readPacket()
+                socket.outputStream.write(mSuccess + event)
+                assertArrayEquals(blocked, socket.readPacket())
+                assertEquals(-1, socket.inputStream.read())
+            }) {
+                val lock = requireNotNull(mClient.acquireUidLock(0x12345678) { cleanups++ })
+                lock.close()
+                lock.close()
+            }
+            assertEquals(if (event.contentEquals(blocked)) 1 else 0, cleanups)
+        }
+    }
+
+    @Test
+    fun renewsOnOriginalSocketAndPreservesLaunchNotificationAcrossAcknowledgements() {
+        val client = ZygiskGuardClient(mSocketName = mSocketName, mPeerUid = Process.myUid(), mRenewIntervalMs = 100)
+        val renewed = CountDownLatch(1)
+        val keepAlive = mSuccess.copyOf().apply { this[6] = 4 }
+        val blocked = mSuccess.copyOf().apply { this[6] = 3 }
+        val ack = mSuccess.copyOf().apply { fill(element = 0, fromIndex = 8) }
+        var cleanups = 0
+        withPeer(serve = { socket ->
+            socket.readPacket()
+            socket.outputStream.write(ack)
+            assertArrayEquals(keepAlive, socket.readPacket())
+            socket.outputStream.write(blocked, 0, 7)
+            SystemClock.sleep(10)
+            socket.outputStream.write(blocked, 7, 5)
+            socket.outputStream.write(ack)
+            assertArrayEquals(keepAlive, socket.readPacket())
+            socket.outputStream.write(ack)
+            renewed.countDown()
+            assertArrayEquals(blocked, socket.readPacket())
+            assertEquals(-1, socket.inputStream.read())
+        }) {
+            val lock = requireNotNull(client.acquireUidLock(uid = 0x12345678) { cleanups++ })
+            lock.use {
+                assertTrue(renewed.await(2, TimeUnit.SECONDS))
+                assertTrue(it.isHeld)
+            }
+            assertFalse(lock.isHeld)
+            lock.close()
+        }
+        assertEquals(1, cleanups)
+    }
+
+    @Test
+    fun disconnectWithUnreadLaunchEventInvalidatesTheLeaseWithoutWaitingForRenewal() {
+        val lost = CountDownLatch(1)
+        val blocked = mSuccess.copyOf().apply { this[6] = 3 }
+        withPeer(serve = { socket ->
+            socket.readPacket()
+            socket.outputStream.write(mSuccess + blocked)
+        }) {
+            val lock = requireNotNull(mClient.acquireUidLock(uid = 0x12345678, onLockLost = lost::countDown) { error("Stale launch") })
+            lock.use {
+                assertTrue(lost.await(1, TimeUnit.SECONDS))
+                assertFalse(it.isHeld)
+            }
+        }
+        // A restarted endpoint cannot restore continuity to a previous lease.
+        withPeer(serve = { socket ->
+            socket.readPacket()
+            socket.outputStream.write(mSuccess)
+            socket.readPacket()
+        }) {
+            requireNotNull(mClient.acquireUidLock(0x12345678)).use { assertTrue(it.isHeld) }
+        }
+    }
+
+    @Test
+    fun renewalTimeoutAndInvalidAcknowledgementReleaseTheLock() {
+        val client = ZygiskGuardClient(mSocketName = mSocketName, mPeerUid = Process.myUid(), mRenewIntervalMs = 50)
+        for (hasReply in listOf(false, true)) {
+            val lost = CountDownLatch(1)
+            withPeer(serve = { socket ->
+                socket.readPacket()
+                socket.outputStream.write(mSuccess)
+                assertEquals(4, socket.readPacket()[6].toInt())
+                if (hasReply) {
+                    socket.outputStream.write(mSuccess.copyOf().apply { this[6] = 1 })
+                }
+                assertEquals(3, socket.readPacket()[6].toInt())
+                assertEquals(-1, socket.inputStream.read())
+            }) {
+                requireNotNull(client.acquireUidLock(uid = 0x12345678, onLockLost = lost::countDown)).use {
+                    assertTrue(lost.await(1, TimeUnit.SECONDS))
+                    assertFalse(it.isHeld)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun repeatedCloseWakesIdleMonitorsAndDoesNotReportLoss() {
+        val uid = 0x12345678
+        val lost = CountDownLatch(1)
+        val descriptors = File("/proc/self/fd")
+        val before = requireNotNull(descriptors.list()).size
+        repeat(20) {
+            withPeer(serve = { socket ->
+                socket.readPacket()
+                socket.outputStream.write(mSuccess)
+                assertEquals(3, socket.readPacket()[6].toInt())
+                assertEquals(-1, socket.inputStream.read())
+            }) {
+                val lock = requireNotNull(mClient.acquireUidLock(uid = uid, onLockLost = lost::countDown))
+                lock.close()
+                lock.close()
+            }
+        }
+        val deadline = SystemClock.elapsedRealtime() + 1000
+        while (Thread.getAllStackTraces().keys.any { it.name == "ZygiskGuard-$uid" } && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(10)
+        }
+        assertFalse(Thread.getAllStackTraces().keys.any { it.name == "ZygiskGuard-$uid" })
+        assertTrue(requireNotNull(descriptors.list()).size <= before + 3)
+        assertEquals(1L, lost.count)
     }
 
     @Test

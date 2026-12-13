@@ -77,6 +77,11 @@ namespace {
         return true;
     }
 
+    bool is_blocked_launch(const Packet &packet, jint uid) {
+        return packet.is_valid() && le16toh(packet.operation_or_status) == zygisk_guard::STATUS_LOCKED &&
+               le32toh(packet.value) == static_cast<uint32_t>(uid);
+    }
+
     int request(JNIEnv *env, jstring name, jint peer_uid, Operation operation, uint32_t uid) {
         sockaddr_un address{};
         address.sun_family = AF_UNIX;
@@ -120,10 +125,53 @@ Java_com_xayah_libnative_ZygiskGuardClient_lockUid(JNIEnv *env, jobject, jstring
     return uid < 0 ? -1 : request(env, name, peer_uid, Operation::LockUid, uid);
 }
 
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_xayah_libnative_ZygiskGuardClient_isConnected(JNIEnv *, jobject, jint fd, jint timeout_ms) {
+    // Detect disconnections without consuming pending launch notifications.
+    pollfd descriptor{fd, POLLRDHUP, 0};
+    const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
+    for (;;) {
+        const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(deadline - Clock::now()).count();
+        const int result = poll(&descriptor, 1, remaining > 0 ? static_cast<int>(remaining) : 0);
+        if (result >= 0 || errno != EINTR) {
+            return result == 0;
+        }
+    }
+}
+
+extern "C" JNIEXPORT jint JNICALL
+Java_com_xayah_libnative_ZygiskGuardClient_renewUidLock(JNIEnv *, jobject, jint fd, jint uid) {
+    const auto deadline = Clock::now() + TIMEOUT;
+    auto packet = Packet::request(Operation::KeepAlive, uid);
+    if (!transfer(fd, packet, POLLOUT, deadline) || !transfer(fd, packet, POLLIN, deadline)) {
+        return -1;
+    }
+    // The companion sends at most one launch event per owner, on the same stream.
+    const bool blocked = is_blocked_launch(packet, uid);
+    if (blocked && !transfer(fd, packet, POLLIN, deadline)) {
+        return -1;
+    }
+    if (!packet.is_success() || le32toh(packet.value) != 0) {
+        return -1;
+    }
+    return blocked ? 1 : 0;
+}
+
+extern "C" JNIEXPORT jboolean JNICALL
+Java_com_xayah_libnative_ZygiskGuardClient_consumeBlockedLaunch(JNIEnv *, jobject, jint fd, jint uid) {
+    // Only accept a complete notification for this lock while its peer is still connected.
+    pollfd descriptor{fd, POLLIN, 0};
+    Packet event{};
+    return poll(&descriptor, 1, 0) == 1 && descriptor.revents == POLLIN &&
+           recv(fd, &event, sizeof(event), MSG_DONTWAIT) == sizeof(event) && is_blocked_launch(event, uid);
+}
+
 extern "C" JNIEXPORT void JNICALL
 Java_com_xayah_libnative_ZygiskGuardClient_unlockUid(JNIEnv *, jobject, jint fd, jint uid) {
     // Never wait on a Binder death callback. EOF releases the lock even if the unlock frame cannot be delivered.
     const Packet packet = Packet::request(Operation::UnlockUid, uid);
     send(fd, &packet, sizeof(packet), MSG_NOSIGNAL);
+    // Wake the monitor and release the connection even if its duplicate is still in poll().
+    shutdown(fd, SHUT_RDWR);
     close(fd);
 }

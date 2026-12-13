@@ -2,6 +2,7 @@ package com.xayah.databackup
 
 import android.app.Application
 import android.content.Context
+import androidx.work.Configuration
 import coil3.ImageLoader
 import coil3.SingletonImageLoader
 import coil3.network.ktor3.KtorNetworkFetcherFactory
@@ -63,10 +64,13 @@ import com.xayah.databackup.feature.restore.contacts.ContactsViewModel as Restor
 import com.xayah.databackup.feature.restore.messages.MessagesViewModel as RestoreMessagesViewModel
 import com.xayah.databackup.feature.restore.networks.NetworksViewModel as RestoreNetworksViewModel
 
-class App : Application(), SingletonImageLoader.Factory {
+class App : Application(), SingletonImageLoader.Factory, Configuration.Provider {
     companion object {
         lateinit var application: Application
     }
+
+    override val workManagerConfiguration: Configuration
+        get() = Configuration.Builder().build()
 
     private val mAppModule = module {
         // Shared data repositories

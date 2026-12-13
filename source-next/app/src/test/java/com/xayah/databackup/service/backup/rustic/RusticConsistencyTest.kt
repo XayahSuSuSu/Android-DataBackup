@@ -35,15 +35,33 @@ class RusticConsistencyTest {
         emptyList(),
     )
 
+    private var mIsSessionValid = true
     private val mSessions = object : RusticAppSessions {
-        override suspend fun <T> withSession(app: BackupAppSources, block: suspend () -> T): T {
+        override suspend fun <T> withSession(app: BackupAppSources, block: suspend (isValid: () -> Boolean) -> T): T {
             mOperations += "open${app.userId}"
             return try {
-                block()
+                block { mIsSessionValid }
             } finally {
                 mOperations += "close${app.userId}"
             }
         }
+    }
+
+    @Test
+    fun losingProtectionDuringSnapshotRetainsIdButFailsProtectedData() = runBlocking {
+        var hasReportedLoss = false
+        val result = mSessions.createVerifiedSnapshot(
+            apps = listOf(getApp(10)),
+            snapshot = { byteArrayOf(1) },
+            onGuardLost = { hasReportedLoss = true },
+        ) {
+            mIsSessionValid = false
+            "saved"
+        }
+        assertEquals(true, hasReportedLoss)
+        assertEquals("saved", result.snapshotId)
+        assertEquals(setOf("data10"), result.dirtyPaths)
+        assertEquals(listOf("open10", "close10"), mOperations)
     }
 
     @Test

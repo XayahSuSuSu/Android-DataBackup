@@ -20,11 +20,13 @@ class ArchiveConsistencyTest {
         vararg states: Int?,
         result: ArchiveOperationResultParcelable = ArchiveOperationResultParcelable(0, ""),
         canDiscard: Boolean = true,
+        isSessionValid: () -> Boolean = { true },
         onWrite: (Job) -> Unit = {},
     ): Int = runBlocking {
         val samples = states.iterator()
         val job = currentCoroutineContext().job
         writeVerifiedArchive(
+            isSessionValid = isSessionValid,
             snapshot = {
                 mOperations += "sample"
                 samples.next()?.let { byteArrayOf(it.toByte()) }
@@ -42,6 +44,14 @@ class ArchiveConsistencyTest {
                 canDiscard
             },
         ).mExitCode
+    }
+
+    @Test
+    fun lossDuringWriteDiscardsEvenWithMatchingFingerprints() {
+        var isHeld = true
+        val status = runBackup(1, 1, isSessionValid = { isHeld }) { isHeld = false }
+        assertEquals(STATUS_DIRTY_DATA, status)
+        assertEquals("sample write sample discard", mOperations.joinToString(" "))
     }
 
     @Test

@@ -11,6 +11,7 @@ import com.xayah.libnative.NativeLib
 import com.xayah.libnative.ZygiskGuardClient
 import java.io.Closeable
 import java.util.UUID
+import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -104,8 +105,17 @@ internal class ZygiskGuardHelper(
             LogHelper.w(TAG, "openSession", "Shared UID, stopping only the selected package")
         }
         // LOCK_UID also checks protocol compatibility. A failed handshake falls back to force-stop.
-        val lock = if (policy == ZygiskGuardPolicy.ExclusiveUid) mZygiskGuardClient.acquireUidLock(uid) else null
-        return ZygiskGuardSession(lock) {
+        val lock = if (policy == ZygiskGuardPolicy.ExclusiveUid) {
+            mZygiskGuardClient.acquireUidLock(
+                uid = uid,
+                onLockLost = { LogHelper.w(tag = TAG, functionName = "openSession", msg = "Zygisk Guard UID lock lost") },
+            ) {
+                clearPendingLaunch(packageName = packageName, userId = userId, uid = uid)
+            }
+        } else {
+            null
+        }
+        return ZygiskGuardSession(mUidLock = lock) {
             val current = getApp(packageName, userId)
             check(current.uid == uid && current.isPersistent.not()) { "Target package changed" }
             mActivityManager.forceStopPackageAsUser(packageName, userId)
@@ -114,6 +124,22 @@ internal class ZygiskGuardHelper(
                 check(policy == ZygiskGuardPolicy.PackageOnly && requireStoppable.not()) { "Timed out waiting for app processes to exit" }
                 LogHelper.w(TAG, "openSession", "Shared UID still active, relying on data verification")
             }
+        }
+    }
+
+    // A child that exited before attaching can leave AMS waiting for PROC_START_TIMEOUT.
+    // Clear only a reported pending launch, while the same exclusive UID is still locked.
+    private fun clearPendingLaunch(packageName: String, userId: Int, uid: Int) {
+        runCatching {
+            val current = getApp(packageName = packageName, userId = userId)
+            if (current.uid == uid && current.isPersistent.not() && mPackageManager.getPackagesForUid(uid)?.singleOrNull() == packageName) {
+                mActivityManager.forceStopPackageAsUser(packageName, userId)
+            }
+        }.onFailure { error ->
+            if (error is CancellationException) {
+                throw error
+            }
+            LogHelper.w(tag = TAG, functionName = "clearPendingLaunch", msg = "Cannot clear pending launch: ${error.javaClass.simpleName}")
         }
     }
 
@@ -137,17 +163,26 @@ internal class ZygiskGuardHelper(
 
 /** Holds the optional UID lock across retries. Closing releases the lock without relaunching the app. */
 internal class ZygiskGuardSession(
-    private val mUidLock: Closeable? = null,
+    private val mUidLock: ZygiskGuardClient.UidLock? = null,
     private val mStopAppAndWait: (() -> Unit)? = null,
 ) : Closeable {
     private val mIsClosed = AtomicBoolean()
-    val isZygiskGuardSkipped: Boolean get() = mStopAppAndWait == null
+
+    /**
+     * Sessions without a UID lock remain valid until closed.
+     * Once a UID lock is lost, the session is permanently invalid.
+     */
+    val isValid: Boolean get() = mIsClosed.get().not() && mUidLock?.isHeld != false
+
+    fun validate() {
+        check(isValid) { "App data protection interrupted. Zygisk Guard session ended." }
+    }
 
     /** Stops the app and waits for exit. Call again before a retry or restore write. Verify-only sessions skip both. */
     fun stopAppAndWait() {
-        check(mIsClosed.get().not()) { "App session already closed" }
+        validate()
         mStopAppAndWait?.invoke()
-        check(mIsClosed.get().not()) { "App session ended during force-stop" }
+        validate()
     }
 
     override fun close() {
@@ -183,6 +218,8 @@ internal class ZygiskGuardSessions : Closeable {
         runCatching { session.stopAppAndWait() }.onFailure { release(token) }.getOrThrow()
         return token
     }
+
+    fun isValid(token: String): Boolean = synchronized(mLock) { mSessions[token] }?.session?.isValid == true
 
     fun stopAppAndWait(token: String) {
         val active = synchronized(mLock) { mSessions[token] }

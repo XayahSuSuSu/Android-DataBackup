@@ -10,3 +10,6 @@ add_link_options(
 add_subdirectory(nativelib)
 add_subdirectory(rustic)
 add_subdirectory(external)
+
+# ZygiskGuard
+add_subdirectory(../../../../zygisk-guard/jni zygisk-guard EXCLUDE_FROM_ALL)

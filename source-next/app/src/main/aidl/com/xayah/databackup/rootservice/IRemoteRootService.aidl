@@ -62,9 +62,11 @@ interface IRemoteRootService {
     void requireWifiBackupAccessForCurrentUser();
     void requireMessageBackupAccessForCurrentUser();
 
+    // ZygiskGuard
     boolean isZygiskGuardAvailable();
     String acquireZygiskGuardSession(String packageName, int userId, IBinder owner);
     void stopAppAndWait(String sessionToken);
+    boolean isZygiskGuardSessionValid(String sessionToken);
     void releaseZygiskGuardSession(String sessionToken);
     @nullable byte[] snapshotDirectoryState(String path);
     void commitAppDataArchive(String outputPath, String attemptId);

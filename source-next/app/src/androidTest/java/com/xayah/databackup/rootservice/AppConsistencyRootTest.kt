@@ -1,5 +1,8 @@
 package com.xayah.databackup.rootservice
 
+import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.os.SystemClock
 import androidx.activity.ComponentActivity
 import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
@@ -42,6 +45,8 @@ import com.xayah.databackup.database.entity.App as BackupApp
  * Opt-in only. Install a disposable native-debug-androidTest.apk for user 0 and use run-as to put a fresh UUID
  * in its consistency-fixture file. Pass the same UUID as the instrumentation argument disposableFixture.
  * This test replaces the disposable package's CE and external data. Uninstall the fixture after the run.
+ * Pass expectGuard=true or false to additionally attempt a real launch during compression.
+ * For a separate fault test, pass expectGuardLoss=true and interrupt the companion during the progress callback.
  */
 @RunWith(AndroidJUnit4::class)
 class AppConsistencyRootTest {
@@ -75,6 +80,19 @@ class AppConsistencyRootTest {
             val archive = ArchiveBackupAppsHelper(sources)
             val archivePath = PathHelper.getBackupAppsUserFilePath(outputDir.path, packageName, 0)
             try {
+                if (InstrumentationRegistry.getArguments().getString("expectGuardLoss") == "true") {
+                    verifyGuardInterruption(archive = archive, app = app, outputDir = outputDir)
+                    return@runBlocking
+                }
+                InstrumentationRegistry.getArguments().getString("expectGuard")?.let { expected ->
+                    verifyAppLaunch(
+                        archive = archive,
+                        app = app,
+                        outputDir = outputDir,
+                        marker = marker,
+                        isGuardExpected = expected.toBooleanStrict(),
+                    )
+                }
                 val events = mutableListOf<BackupEvent>()
                 var writes = 0
                 RemoteRootService.writeText(sourcePath, "initial")
@@ -82,15 +100,23 @@ class AppConsistencyRootTest {
                     events += event
                     // Inject a write after compression and before the final fingerprint for both attempts.
                     if (event is BackupEvent.PartChanged && event.index == 0 && event.outcome == BackupOutcome.Running && event.bytes > 0) {
-                        runBlocking(Dispatchers.IO) { RemoteRootService.writeText(sourcePath, "change-${++writes}") }
+                        // Keep the length identical to "initial" for both writes, including the immediate retry.
+                        val content = if (++writes % 2 == 1) "changed" else "updated"
+                        runBlocking(Dispatchers.IO) { RemoteRootService.writeText(path = sourcePath, text = content) }
                     }
                 }
                 assertTrue(hasFailures)
                 assertTrue(writes >= 2)
                 assertTrue(events.filterIsInstance<BackupEvent.PartChanged>().any { it.index == 0 && it.exitCode == STATUS_DIRTY_DATA })
                 assertFalse(RemoteRootService.exists(archivePath))
-                check(RemoteRootService.mkdirs(externalPath))
-                RemoteRootService.writeText(externalFile, "external")
+                // Legacy FUSE runs as media_rw and cannot clear a root-owned directory created directly in /data/media.
+                val fixtureDir = if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+                    "/mnt/runtime/default/emulated/0/Android/data/$packageName"
+                } else {
+                    externalPath
+                }
+                check(RemoteRootService.mkdirs(fixtureDir))
+                RemoteRootService.writeText(path = "$fixtureDir/fixture.txt", text = "external")
                 app.option.externalData = true
                 var hasChanged = false
                 val hasRetryFailure = archive.backup(app, outputDir.path) { event ->
@@ -152,5 +178,82 @@ class AppConsistencyRootTest {
                 }
             }
         }
+    }
+
+    private suspend fun verifyGuardInterruption(archive: ArchiveBackupAppsHelper, app: BackupApp, outputDir: File) {
+        assertTrue(RemoteRootService.isZygiskGuardAvailable())
+        val events = mutableListOf<BackupEvent>()
+        var hasPaused = false
+        val hasFailures = archive.backup(app = app, backupPath = outputDir.path) { event ->
+            events += event
+            if (hasPaused.not() && event is BackupEvent.PartChanged && event.outcome == BackupOutcome.Running && event.bytes > 0) {
+                hasPaused = true
+                val status = android.os.Bundle().apply { putString("stream", "Awaiting guard interruption") }
+                InstrumentationRegistry.getInstrumentation().sendStatus(0, status)
+                SystemClock.sleep(5000)
+            }
+        }
+        assertTrue(hasPaused && hasFailures)
+        assertFalse(events.filterIsInstance<BackupEvent.ZygiskGuardChecked>().single().isAvailable)
+        assertTrue(events.filterIsInstance<BackupEvent.PartChanged>().any { it.index == 0 && it.exitCode == STATUS_DIRTY_DATA })
+        val path = PathHelper.getBackupAppsUserFilePath(parent = outputDir.path, packageName = app.packageName, userId = app.userId)
+        assertFalse(RemoteRootService.exists(path))
+        assertTrue(outputDir.walkTopDown().none { it.isFile })
+    }
+
+    private suspend fun verifyAppLaunch(
+        archive: ArchiveBackupAppsHelper,
+        app: BackupApp,
+        outputDir: File,
+        marker: String,
+        isGuardExpected: Boolean,
+    ) {
+        assertEquals(isGuardExpected, RemoteRootService.isZygiskGuardAvailable())
+        val dataPath = PathHelper.getAppUserDir(userId = app.userId, packageName = app.packageName)
+        val probePath = "$dataPath/guard-started"
+        val attemptDir = File(outputDir, "launch")
+        check(attemptDir.mkdir())
+        if (RemoteRootService.exists(probePath)) {
+            check(RemoteRootService.deleteRecursively(probePath))
+        }
+        val automation = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun startProbe() {
+            val command = "am start -n com.xayah.libnative.test/com.xayah.libnative.GuardProbeActivity"
+            val response = ParcelFileDescriptor.AutoCloseInputStream(automation.executeShellCommand(command)).bufferedReader().use { it.readText() }
+            check("Starting:" in response && "Error" !in response) { response }
+        }
+
+        var attempts = 0
+        val hasFailures = archive.backup(app = app, backupPath = attemptDir.path) { event ->
+            if (event is BackupEvent.PartChanged && event.category == BackupSourceCategory.InternalData &&
+                event.index == 0 && event.outcome == BackupOutcome.Running && event.bytes > 0
+            ) {
+                attempts++
+                // The accelerated lease test uses a shorter companion timeout than this delay.
+                val delayMs = InstrumentationRegistry.getArguments().getString("probeDelayMs")?.toLong() ?: 0L
+                SystemClock.sleep(delayMs)
+                startProbe()
+                // Wait beyond the guard throttle so even a delayed launch would reach onCreate.
+                SystemClock.sleep(1800)
+            }
+        }
+        val archivePath = PathHelper.getBackupAppsUserFilePath(parent = attemptDir.path, packageName = app.packageName, userId = app.userId)
+        assertEquals(isGuardExpected, hasFailures.not())
+        assertEquals(isGuardExpected, RemoteRootService.exists(archivePath))
+        assertEquals(isGuardExpected, RemoteRootService.exists(probePath).not())
+        val expectedAttempts = if (isGuardExpected) 1 else 2
+        assertEquals(expectedAttempts, attempts)
+        if (isGuardExpected.not()) {
+            check(RemoteRootService.deleteRecursively(probePath))
+        }
+        startProbe()
+        val deadline = SystemClock.elapsedRealtime() + 5000
+        while (SystemClock.elapsedRealtime() < deadline) {
+            if (RemoteRootService.exists(probePath) && RemoteRootService.readText(probePath).contains(marker)) {
+                return
+            }
+            SystemClock.sleep(50)
+        }
+        error("Disposable app did not start after the backup session closed")
     }
 }

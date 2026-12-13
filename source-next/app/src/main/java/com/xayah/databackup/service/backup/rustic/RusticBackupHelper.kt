@@ -54,6 +54,7 @@ class RusticBackupHelper(
             val verified = RootAppSessions.createVerifiedSnapshot(
                 apps = dataApps,
                 snapshot = RemoteRootService::snapshotDirectoryState,
+                onGuardLost = { onEvent(BackupEvent.ZygiskGuardChecked(isAvailable = false)) },
             ) {
                 onEvent(BackupEvent.StageChanged(BackupStage.WriteBackup))
                 val snapshotId = mRusticRepo.createSnapshot(
@@ -141,31 +142,39 @@ internal data class VerifiedSnapshot(val snapshotId: String, val dirtyPaths: Set
 }
 
 internal interface RusticAppSessions {
-    suspend fun <T> withSession(app: BackupAppSources, block: suspend () -> T): T
+    suspend fun <T> withSession(app: BackupAppSources, block: suspend (isValid: () -> Boolean) -> T): T
 }
 
 private object RootAppSessions : RusticAppSessions {
-    override suspend fun <T> withSession(app: BackupAppSources, block: suspend () -> T): T =
-        RemoteRootService.withZygiskGuardSession(packageName = app.packageName, userId = app.userId) { _, _ -> block() }
+    override suspend fun <T> withSession(app: BackupAppSources, block: suspend (isValid: () -> Boolean) -> T): T =
+        RemoteRootService.withZygiskGuardSession(packageName = app.packageName, userId = app.userId) { service, token ->
+            block { service.isZygiskGuardSessionValid(token) }
+        }
 }
 
 internal suspend fun RusticAppSessions.createVerifiedSnapshot(
     apps: List<BackupAppSources>,
     snapshot: suspend (String) -> ByteArray?,
+    onGuardLost: () -> Unit = {},
     write: suspend () -> String,
 ): VerifiedSnapshot {
     val beforeByPath = mutableMapOf<String, ByteArray>()
 
-    suspend fun sample(app: BackupAppSources) {
+    suspend fun sample(app: BackupAppSources, isValid: () -> Boolean) {
         for (source in app.included) {
             if (source.category != BackupSourceCategory.Apk) {
                 currentCoroutineContext().ensureActive()
                 beforeByPath[source.path] = checkNotNull(snapshot(source.path)) { "Cannot verify app data before snapshot" }
             }
         }
+        currentCoroutineContext().ensureActive()
+        if (isValid().not()) {
+            onGuardLost()
+            error("Zygisk Guard session lost before snapshot")
+        }
     }
 
-    suspend fun writeAndVerify(): VerifiedSnapshot {
+    suspend fun writeAndVerify(isValid: () -> Boolean = { true }): VerifiedSnapshot {
         currentCoroutineContext().ensureActive()
         val snapshotId = write()
         val dirtyPaths = mutableSetOf<String>()
@@ -183,20 +192,33 @@ internal suspend fun RusticAppSessions.createVerifiedSnapshot(
                 dirtyPaths += path
             }
         }
+        currentCoroutineContext().ensureActive()
+        // Keep the saved snapshot ID even if the session check fails.
+        val isSessionValid = runCatching { isValid() }.getOrElse { error ->
+            if (error is CancellationException || error !is Exception) {
+                throw error
+            }
+            currentCoroutineContext().ensureActive()
+            false
+        }
+        if (isSessionValid.not()) {
+            onGuardLost()
+            dirtyPaths += beforeByPath.keys
+        }
         return VerifiedSnapshot(snapshotId = snapshotId, dirtyPaths = dirtyPaths)
     }
 
     // Keep a single app locked through verification. For batches, release each app after sampling.
     if (apps.size == 1) {
         val app = apps.single()
-        return withSession(app = app) {
-            sample(app)
-            writeAndVerify()
+        return withSession(app = app) { isValid ->
+            sample(app = app, isValid = isValid)
+            writeAndVerify(isValid)
         }
     }
     for (app in apps) {
         currentCoroutineContext().ensureActive()
-        withSession(app = app) { sample(app) }
+        withSession(app = app) { isValid -> sample(app = app, isValid = isValid) }
     }
     return writeAndVerify()
 }

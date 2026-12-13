@@ -89,7 +89,8 @@ internal class RestoreExternalDataHelper {
         // Android 11–17 without a derived-permission filesystem uses vold for ownership, modes and project IDs.
         // See https://cs.android.com/android/platform/superproject/+/android-7.0.0_r1:system/core/sdcard/sdcard.c
         val useVold = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && !derivedPermissions && !isSdcardfsUsed()
-        val vold = if (useVold) getVold() else null
+        // Wrap IVold to avoid class resolution on Android 7 when the coroutine resumes.
+        val vold = if (useVold) VoldConnection() else null
         val volume = if (useVold) File("$BACKING_STORAGE_ROOT/$userId") else runtimeVolume
         checkAncestors(volume)
         if (!useVold) {
@@ -131,11 +132,15 @@ internal class RestoreExternalDataHelper {
             }
             RestoreEntry(source, target, backing, "$EMULATED_STORAGE_ROOT/$userId/$relative/")
         }
-        stopAppAndWait()
         plan.forEach { entry ->
+            // The guard connection may have been lost during the previous extraction.
+            stopAppAndWait()
             val target = entry.targetDir
-            if (vold != null) vold.setupAppDir(entry.storagePath, app.uid)
-            else check(target.mkdirs() || target.isDirectory) { "Failed to prepare external storage: $target" }
+            if (vold != null) {
+                vold.service.setupAppDir(entry.storagePath, app.uid)
+            } else {
+                check(target.mkdirs() || target.isDirectory) { "Failed to prepare external storage: $target" }
+            }
             val stat = Os.lstat(target.path)
             check(OsConstants.S_ISDIR(stat.st_mode)) { "Unprepared external data directory: $target" }
             if (vold != null) check(stat.st_uid == app.uid) { "Storage volume does not match the backup destination: $target" }
@@ -149,7 +154,7 @@ internal class RestoreExternalDataHelper {
             var failure = result.exceptionOrNull()
             runCatching {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R && vold != null) {
-                    repairPermissions(entry, vold, app.uid, stat.st_dev)
+                    repairPermissions(entry = entry, vold = vold.service, uid = app.uid, device = stat.st_dev)
                 }
             }.onFailure { repair -> failure?.addSuppressed(repair) ?: run { failure = repair } }
             // SELinux labels belong to the lower filesystem on every supported Android version.
@@ -204,8 +209,10 @@ internal class RestoreExternalDataHelper {
         }
     }
 
-    private fun getVold(): IVold = checkNotNull(IVold.Stub.asInterface(ServiceManager.getService(VOLD_SERVICE_NAME))) {
-        "Storage daemon is unavailable"
+    private class VoldConnection {
+        val service: IVold = checkNotNull(IVold.Stub.asInterface(ServiceManager.getService(VOLD_SERVICE_NAME))) {
+            "Storage daemon is unavailable"
+        }
     }
 
     /** Matches vold's IsSdcardfsUsed(), including when this mount namespace hides its mounts. */

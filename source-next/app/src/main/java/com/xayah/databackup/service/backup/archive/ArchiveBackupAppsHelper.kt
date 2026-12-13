@@ -45,8 +45,9 @@ class ArchiveBackupAppsHelper(private val mSourceHelper: BackupAppSourceHelper) 
             currentCoroutineContext().ensureActive()
             var hasAcquiredSession = false
             runCatching {
-                RemoteRootService.withZygiskGuardSession(app.packageName, app.userId) { service, token ->
+                RemoteRootService.withZygiskGuardSession(packageName = app.packageName, userId = app.userId) { service, token ->
                     hasAcquiredSession = true
+                    var hasLostGuard = false
                     for ((part, paths) in sources) {
                         for ((index, source) in paths.withIndex()) {
                             val outputPath = getOutputPath(backupPath, app.packageName, app.userId, part, index)
@@ -60,6 +61,13 @@ class ArchiveBackupAppsHelper(private val mSourceHelper: BackupAppSourceHelper) 
                                 val attemptId = UUID.randomUUID().toString()
                                 val pendingPath = PathHelper.getPendingArchivePath(outputPath, attemptId)
                                 writeVerifiedArchive(
+                                    isSessionValid = {
+                                        if (hasLostGuard.not() && service.isZygiskGuardSessionValid(token).not()) {
+                                            hasLostGuard = true
+                                            onEvent(BackupEvent.ZygiskGuardChecked(isAvailable = false))
+                                        }
+                                        hasLostGuard.not()
+                                    },
                                     snapshot = { service.snapshotDirectoryState(source.path) },
                                     stopAppAndWait = {
                                         LogHelper.w(TAG, "backup", "App data changed, retrying category=$part")
@@ -216,14 +224,22 @@ private fun ArchiveOperationResultParcelable.hasTarFileChangeWarning(): Boolean 
 
 /** Only a successful and verified stream may replace the final archive. */
 internal suspend fun writeVerifiedArchive(
+    isSessionValid: () -> Boolean,
     snapshot: () -> ByteArray?,
     stopAppAndWait: () -> Unit,
     write: () -> ArchiveOperationResultParcelable,
     commit: () -> Unit,
     discard: suspend () -> Boolean,
 ): ArchiveOperationResultParcelable {
+    fun getInterruptedResult() = ArchiveOperationResultParcelable(
+        mExitCode = STATUS_DIRTY_DATA,
+        mDiagnostics = "Zygisk Guard session lost. Archive discarded.",
+    )
     repeat(MAX_CONSISTENCY_ATTEMPTS) { attempt ->
         currentCoroutineContext().ensureActive()
+        if (isSessionValid().not()) {
+            return getInterruptedResult()
+        }
         if (attempt > 0) {
             stopAppAndWait()
         }
@@ -236,6 +252,9 @@ internal suspend fun writeVerifiedArchive(
             currentCoroutineContext().ensureActive()
             val after = snapshot()
             currentCoroutineContext().ensureActive()
+            if (isSessionValid().not()) {
+                return getInterruptedResult()
+            }
             if (before.contentEquals(after) && result.hasTarFileChangeWarning().not()) {
                 if (result.mExitCode == 0) {
                     commit()

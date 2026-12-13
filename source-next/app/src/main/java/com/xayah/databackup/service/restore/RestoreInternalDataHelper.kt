@@ -51,8 +51,9 @@ internal class RestoreInternalDataHelper {
             // Require it to exist instead of recreating it with mkdirs().
             RestoreEntry(path, target, isCe, sourceUid(path))
         }
-        stopAppAndWait()
         plan.forEach { entry ->
+            // The guard session can end during extraction, so recheck it before restoring each directory.
+            stopAppAndWait()
             val target = entry.targetDir
             // Record the filesystem device ID so cleanup can reject entries on another filesystem.
             val device = Os.lstat(target.path).st_dev

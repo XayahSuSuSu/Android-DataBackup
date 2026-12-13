@@ -78,6 +78,24 @@ class AppDataConsistencyTest {
     }
 
     @Test
+    fun immediateSameSizeOverwritesChangeFingerprint() {
+        val wal = File(mDataDir, "test.db-wal")
+        RandomAccessFile(wal, "rw").use { file ->
+            file.setLength(65536)
+            var previous = snapshot()
+            // No sleeps or forced timestamps between the baseline and each in-place write.
+            repeat(16) { index ->
+                file.seek(32768)
+                file.write(index + 1)
+                val current = snapshot()
+                assertFalse("Missed same-size overwrite $index", previous.contentEquals(current))
+                previous = current
+            }
+            assertArrayEquals(previous, snapshot())
+        }
+    }
+
+    @Test
     fun sameSizeOverwriteChangesFingerprint() {
         mDatabase.writeText("abc")
         // Give the baseline a distinct mtime even on filesystems with coarse timestamp resolution.

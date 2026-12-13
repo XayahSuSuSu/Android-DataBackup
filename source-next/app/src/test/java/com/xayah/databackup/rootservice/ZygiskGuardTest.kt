@@ -1,14 +1,38 @@
 package com.xayah.databackup.rootservice
 
 import android.os.IBinder
+import com.xayah.libnative.ZygiskGuardClient
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import java.io.Closeable
 import java.lang.reflect.Proxy
 
 class ZygiskGuardTest {
+    private class TestLock(private val mOnClose: () -> Unit = {}) : ZygiskGuardClient.UidLock {
+        override var isHeld: Boolean = true
+        override fun close() = mOnClose()
+    }
+
+    @Test
+    fun lostLockInvalidatesOnlyItsOwnSessionAndPreventsAnotherWrite() {
+        val registry = ZygiskGuardSessions()
+        val lock = TestLock()
+        var stops = 0
+        val token = registry.acquire(Owner().binder) {
+            ZygiskGuardSession(mUidLock = lock) { stops++ }
+        }
+        val fallback = registry.acquire(Owner().binder) { ZygiskGuardSession() }
+        assertTrue(registry.isValid(token))
+        lock.isHeld = false
+        assertTrue(registry.isValid(token).not())
+        assertTrue(registry.isValid(fallback))
+        assertThrows(IllegalStateException::class.java) { registry.stopAppAndWait(token) }
+        assertEquals(1, stops)
+        registry.close()
+        assertTrue(registry.isValid(fallback).not())
+    }
+
     @Test
     fun protectedTargetsCannotBeStoppedOrRestored() {
         for (target in 0..2) {
@@ -54,7 +78,7 @@ class ZygiskGuardTest {
         var stopAppCallCount = 0
         val tokens = owners.mapIndexed { index, owner ->
             registry.acquire(owner.binder) {
-                ZygiskGuardSession(Closeable { closes[index]++ }) { stopAppCallCount++ }
+                ZygiskGuardSession(mUidLock = TestLock { closes[index]++ }) { stopAppCallCount++ }
             }
         }
         requireNotNull(owners[0].death).binderDied()
@@ -77,7 +101,7 @@ class ZygiskGuardTest {
         var closes = 0
         assertThrows(IllegalStateException::class.java) {
             registry.acquire(owner.binder) {
-                ZygiskGuardSession(Closeable { closes++ }) {
+                ZygiskGuardSession(mUidLock = TestLock { closes++ }) {
                     requireNotNull(owner.death).binderDied()
                     assertEquals(1, closes)
                 }
@@ -93,7 +117,7 @@ class ZygiskGuardTest {
         val owner = Owner().apply { isDead = true }
         var closes = 0
         assertThrows(IllegalStateException::class.java) {
-            registry.acquire(owner.binder) { ZygiskGuardSession(Closeable { closes++ }) }
+            registry.acquire(owner.binder) { ZygiskGuardSession(TestLock { closes++ }) }
         }
         assertEquals(1, closes)
     }

@@ -251,6 +251,8 @@ object RemoteRootService {
 
         override fun stopAppAndWait(sessionToken: String) = mZygiskGuardSessions.stopAppAndWait(sessionToken)
 
+        override fun isZygiskGuardSessionValid(sessionToken: String): Boolean = mZygiskGuardSessions.isValid(sessionToken)
+
         override fun releaseZygiskGuardSession(sessionToken: String) = mZygiskGuardSessions.release(sessionToken)
 
         override fun snapshotDirectoryState(path: String): ByteArray? = NativeLib.snapshotDirectoryState(path)
@@ -687,6 +689,7 @@ object RemoteRootService {
                             installApks = { appPackageName, apks, source -> installApks(userId, appPackageName, apks, source) },
                         ) { checkNotNull(session).stopAppAndWait() }
                     }
+                    session?.validate()
                 }
                 check(mPackageManagerHidden.getPackageInfoAsUser(packageName, 0, userId).applicationInfo != null) {
                     "Package is not installed for target user"
@@ -833,6 +836,7 @@ object RemoteRootService {
                             session.stopAppAndWait()
                         }
                     }
+                    session.validate()
                 }
             }.getOrElse { e ->
                 if (e is CancellationException || e !is Exception) {
@@ -881,6 +885,7 @@ object RemoteRootService {
                             session.stopAppAndWait()
                         }
                     }
+                    session.validate()
                 }
             }.getOrElse { e ->
                 if (e is CancellationException || e !is Exception) {

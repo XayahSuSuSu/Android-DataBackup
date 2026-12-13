@@ -572,4 +572,14 @@
     <string name="copy_full_snapshot_id">复制完整 ID</string>
     <string name="backup_archive_dirty_data">数据校验失败，相关归档已丢弃。请关闭受影响的应用后重试。</string>
     <string name="backup_rustic_dirty_data">快照已保留，但部分数据可能不一致。请重新备份后再恢复。</string>
+
+    <!-- Used by the standalone Zygisk Guard installer. %1$s is the localized app name. -->
+    <string name="zygisk_guard_module_name">%1$s Zygisk Guard</string>
+    <string name="zygisk_guard_module_description">备份或恢复期间临时阻止目标应用重启。需要启用 Zygisk。</string>
+    <string name="zygisk_guard_module_unsupported_android">仅支持 Android 7.0 及以上版本。</string>
+    <string name="zygisk_guard_module_unsupported_arch">不支持当前设备架构</string>
+    <string name="zygisk_guard_module_missing_libraries">安装包不完整，缺少 Zygisk 模块文件。</string>
+    <string name="zygisk_guard_module_update_failed">无法更新模块信息（module.prop）。</string>
+    <string name="zygisk_guard_module_enable_zygisk">请在重启前确保已启用 Zygisk（或已安装兼容的 Zygisk 模块）。</string>
+    <string name="zygisk_guard_module_session_locks">启动拦截仅在备份或恢复期间临时生效，任务结束或重启后会自动解除。</string>
 </resources>

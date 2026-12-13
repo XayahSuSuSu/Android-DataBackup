@@ -18,7 +18,8 @@ object NativeLib {
      * Fingerprints directory metadata without following symlinks or crossing devices.
      * Returns 48 little-endian bytes (entry count including the root, regular file bytes,
      * two XORs and two sums), or null if the tree could not be fully scanned.
-     * Access times and file contents are excluded.
+     * Access times and file contents are excluded. A fresh change may require waiting one coarse clock tick
+     * so that a subsequent same-size write receives a distinct timestamp.
      */
     external fun snapshotDirectoryState(path: String): ByteArray?
 
