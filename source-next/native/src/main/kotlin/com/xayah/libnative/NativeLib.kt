@@ -15,6 +15,22 @@ object NativeLib {
     external fun getUidGid(path: String): IntArray
 
     /**
+     * Fingerprints directory metadata without following symlinks or crossing devices.
+     * Returns 48 little-endian bytes (entry count including the root, regular file bytes,
+     * two XORs and two sums), or null if the tree could not be fully scanned.
+     * Access times and file contents are excluded.
+     */
+    external fun snapshotDirectoryState(path: String): ByteArray?
+
+    /**
+     * Checks /proc for live processes other than the caller. Requires visibility of the target UID.
+     *
+     * @param uid Full Linux UID, including the Android user ID.
+     * @return 1 if active, 0 if absent, or -1 on invalid input or scan failure.
+     */
+    external fun hasActiveProcessForUid(uid: Int): Int
+
+    /**
      * Restores app data ownership, including cache, per-SDK and PCC GID rules.
      * Requires root, a stopped app and stable paths. Pass per-SDK roots, not SDK package containers.
      *
