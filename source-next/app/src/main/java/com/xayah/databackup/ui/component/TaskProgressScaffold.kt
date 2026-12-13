@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -43,6 +44,7 @@ internal fun TaskProgressScaffold(
     notice: String,
     onBack: () -> Unit,
     onFinish: () -> Unit,
+    actions: @Composable RowScope.() -> Unit = {},
     content: @Composable ColumnScope.() -> Unit,
 ) {
     // Consume system back even while navigation is blocked during startup or cleanup.
@@ -62,6 +64,7 @@ internal fun TaskProgressScaffold(
                         Icon(ImageVector.vectorResource(R.drawable.ic_arrow_left), stringResource(R.string.back))
                     }
                 },
+                actions = actions,
                 colors = TopAppBarDefaults.surfaceTopAppBarColors(),
             )
         },

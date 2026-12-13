@@ -19,7 +19,7 @@ import java.io.File
 
 /**
  * Restores external app data in place without rollback.
- * The caller must serialize restores and provide a callback to stop the app.
+ * The caller must serialize restores and provide a callback to stop the app and wait for exit.
  * Prepares destination directories, preserves their roots when clearing contents,
  * and repairs destination metadata even if extraction fails.
  *
@@ -74,7 +74,7 @@ internal class RestoreExternalDataHelper {
         sources: Map<String, String>,
         validate: (String) -> Unit,
         extract: suspend (String, File) -> Unit,
-        stopApp: () -> Unit,
+        stopAppAndWait: () -> Unit,
     ) {
         val userId = UserHandleHidden.getUserId(app.uid)
         val runtimeVolume = File("$RUNTIME_STORAGE_ROOT/$userId")
@@ -131,7 +131,7 @@ internal class RestoreExternalDataHelper {
             }
             RestoreEntry(source, target, backing, "$EMULATED_STORAGE_ROOT/$userId/$relative/")
         }
-        stopApp()
+        stopAppAndWait()
         plan.forEach { entry ->
             val target = entry.targetDir
             if (vold != null) vold.setupAppDir(entry.storagePath, app.uid)

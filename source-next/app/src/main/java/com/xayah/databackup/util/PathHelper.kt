@@ -129,6 +129,9 @@ object PathHelper {
     fun getBackupAppsMediaFilePath(parent: String, packageName: String, userId: Int): String =
         "${getBackupAppsAddlDataDir(parent, packageName, userId)}/$MEDIA_FILE_NAME"
 
+    fun getPendingArchivePath(outputPath: String, attemptId: String): String =
+        "$outputPath.$attemptId$TMP_SUFFIX"
+
     fun getBackupNetworksConfigFileRelativePath(): String = "$SUBDIR_NETWORKS/$NETWORKS_FILE_NAME"
     fun getBackupContactsConfigFileRelativePath(): String = "$SUBDIR_CONTACTS/$CONTACTS_FILE_NAME"
     fun getBackupCallLogsConfigFileRelativePath(): String = "$SUBDIR_CALL_LOGS/$CALL_LOGS_FILE_NAME"

@@ -13,7 +13,7 @@ import java.util.UUID
 
 /**
  * Restores one selected part of an application's Archive backup per invocation.
- * Must run in the root process; the caller must serialize restores and provide a callback to stop the app.
+ * Must run in the root process; the caller must serialize restores and provide a callback to stop the app and wait for exit.
  *
  * Streams selected Zstandard archives through [ArchiveTarHelper] for validation before installing APKs
  * or modifying app data, then streams them again for extraction. Sources must remain unchanged during restore.
@@ -31,7 +31,7 @@ internal class ArchiveRestoreAppHelper(private val mCacheDir: File) {
         app: ApplicationInfo?,
         seInfo: String?,
         installApks: (String, List<File>, ApkInstallSource?) -> Unit,
-        stopApp: () -> Unit,
+        stopAppAndWait: () -> Unit,
     ) {
         ArchiveRestorePaths.validateAppSelection(archivePath, packageName, userId, paths)
         val categoryByArchivePath = ArchiveRestorePaths.getAppArchivePaths(archivePath, packageName, userId)
@@ -83,7 +83,7 @@ internal class ArchiveRestoreAppHelper(private val mCacheDir: File) {
                         checkNotNull(app), checkNotNull(seInfo), archivePathByIsCe,
                         sourceUid = { tarHelperByArchivePath.getValue(it).sourceUid },
                         extract = { archiveFilePath, targetDir -> tarHelperByArchivePath.getValue(archiveFilePath).extract(targetDir) },
-                        stopApp = stopApp,
+                        stopAppAndWait = stopAppAndWait,
                     )
                 }
                 BackupSourceCategory.ExternalData, BackupSourceCategory.AdditionalData -> {
@@ -96,7 +96,7 @@ internal class ArchiveRestoreAppHelper(private val mCacheDir: File) {
                         archivePath, checkNotNull(app), archivePathByDataDirName,
                         validate = { check(it in tarHelperByArchivePath) },
                         extract = { archiveFilePath, targetDir -> tarHelperByArchivePath.getValue(archiveFilePath).extract(targetDir) },
-                        stopApp = stopApp,
+                        stopAppAndWait = stopAppAndWait,
                     )
                 }
             }

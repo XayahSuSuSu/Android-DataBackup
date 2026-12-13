@@ -19,6 +19,7 @@ import android.content.pm.UserInfo
 import android.net.wifi.WifiConfiguration
 import android.net.wifi.WifiConfigurationHidden
 import android.net.wifi.WifiManagerHidden
+import android.os.Binder
 import android.os.Build
 import android.os.DeadObjectException
 import android.os.IBinder
@@ -84,7 +85,9 @@ import com.xayah.libnative.RusticWrapper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -175,7 +178,7 @@ object RemoteRootService {
         }
 
         override fun onDestroy() {
-            mImpl?.closeApkInstallers()
+            mImpl?.close()
             super.onDestroy()
         }
     }
@@ -187,6 +190,8 @@ object RemoteRootService {
         private lateinit var mUserManager: UserManagerHidden
         private lateinit var mWifiManager: WifiManagerHidden
         private lateinit var mActivityManager: ActivityManagerHidden
+        private lateinit var mZygiskGuardHelper: ZygiskGuardHelper
+        private val mZygiskGuardSessions = ZygiskGuardSessions()
         private val mLock = Any()
         private var mApkInstallSession: ApkInstallSession? = null
 
@@ -210,7 +215,12 @@ object RemoteRootService {
             }
         }
 
-        fun closeApkInstallers() {
+        fun close() {
+            mZygiskGuardSessions.close()
+            closeApkInstallers()
+        }
+
+        private fun closeApkInstallers() {
             mApkInstallSession?.close()
             mApkInstallSession = null
         }
@@ -227,9 +237,30 @@ object RemoteRootService {
             mUserManager = UserManagerHidden.get(mSystemContext).castTo()
             mWifiManager = mSystemContext.getSystemService(Context.WIFI_SERVICE).castTo()
             mActivityManager = mSystemContext.getSystemService(Context.ACTIVITY_SERVICE).castTo()
+            mZygiskGuardHelper = ZygiskGuardHelper(mActivityManager, mPackageManager, mPackageManagerHidden, mContext.packageName)
         }
 
         override fun testConnection() {}
+
+        override fun isZygiskGuardAvailable(): Boolean = mZygiskGuardHelper.isAvailable()
+
+        override fun acquireZygiskGuardSession(packageName: String, userId: Int, owner: IBinder): String =
+            mZygiskGuardSessions.acquire(owner) {
+                mZygiskGuardHelper.openSession(packageName, userId, requireStoppable = false)
+            }
+
+        override fun stopAppAndWait(sessionToken: String) = mZygiskGuardSessions.stopAppAndWait(sessionToken)
+
+        override fun releaseZygiskGuardSession(sessionToken: String) = mZygiskGuardSessions.release(sessionToken)
+
+        override fun snapshotDirectoryState(path: String): ByteArray? = NativeLib.snapshotDirectoryState(path)
+
+        /** Renames the temporary archive to its final path only after the caller verifies that the app data stayed unchanged. */
+        override fun commitAppDataArchive(outputPath: String, attemptId: String) {
+            require(UUID.fromString(attemptId).toString() == attemptId)
+            val pending = File(PathHelper.getPendingArchivePath(outputPath, attemptId))
+            check(pending.renameTo(File(outputPath))) { "Cannot publish verified archive" }
+        }
 
         override fun getInstalledAppInfos(): ParcelFileDescriptor {
             return writeToParcel(mContext) { parcel ->
@@ -641,16 +672,21 @@ object RemoteRootService {
                         }
                     }
                 }
-                runBlocking {
-                    ArchiveRestoreAppHelper(mContext.cacheDir).restore(
-                        archivePath = archivePath,
-                        packageName = packageName,
-                        userId = userId,
-                        paths = paths,
-                        app = applicationInfo,
-                        seInfo = seInfo,
-                        installApks = { appPackageName, apks, source -> installApks(userId, appPackageName, apks, source) },
-                    ) { mActivityManager.forceStopPackageAsUser(packageName, userId) }
+                val session = applicationInfo?.let {
+                    mZygiskGuardHelper.acquireRestoreSession(packageName, userId, expectedUid = it.uid)
+                }
+                session.use {
+                    runBlocking {
+                        ArchiveRestoreAppHelper(mContext.cacheDir).restore(
+                            archivePath = archivePath,
+                            packageName = packageName,
+                            userId = userId,
+                            paths = paths,
+                            app = applicationInfo,
+                            seInfo = seInfo,
+                            installApks = { appPackageName, apks, source -> installApks(userId, appPackageName, apks, source) },
+                        ) { checkNotNull(session).stopAppAndWait() }
+                    }
                 }
                 check(mPackageManagerHidden.getPackageInfoAsUser(packageName, 0, userId).applicationInfo != null) {
                     "Package is not installed for target user"
@@ -791,9 +827,11 @@ object RemoteRootService {
                 }
                 check(app.flags and ApplicationInfo.FLAG_PERSISTENT == 0) { "Cannot safely stop persistent package: $packageName" }
                 check(mUserManager.isUserUnlocked(userId)) { "Target user external storage is locked: $userId" }
-                runBlocking {
-                    RusticRestoreExternalDataHelper().restore(repositoryPath, password, snapshotId, app, sources) {
-                        mActivityManager.forceStopPackageAsUser(packageName, userId)
+                mZygiskGuardHelper.acquireRestoreSession(packageName, userId, expectedUid = app.uid).use { session ->
+                    runBlocking {
+                        RusticRestoreExternalDataHelper().restore(repositoryPath, password, snapshotId, app, sources) {
+                            session.stopAppAndWait()
+                        }
                     }
                 }
             }.getOrElse { e ->
@@ -837,9 +875,11 @@ object RemoteRootService {
                     checkNotNull(applicationInfoHidden.seinfo)
                 }
                 check(seInfo.isNotBlank()) { "Missing app SELinux information" }
-                runBlocking {
-                    RusticRestoreInternalDataHelper().restore(repositoryPath, password, snapshotId, app, seInfo, sources) {
-                        mActivityManager.forceStopPackageAsUser(packageName, userId)
+                mZygiskGuardHelper.acquireRestoreSession(packageName, userId, expectedUid = app.uid).use { session ->
+                    runBlocking {
+                        RusticRestoreInternalDataHelper().restore(repositoryPath, password, snapshotId, app, seInfo, sources) {
+                            session.stopAppAndWait()
+                        }
                     }
                 }
             }.getOrElse { e ->
@@ -848,6 +888,34 @@ object RemoteRootService {
                 }
                 // Wrap failures in a supported exception type so Binder can report them to the caller.
                 throw IllegalStateException(e.message ?: "Internal data restore failed", e)
+            }
+        }
+    }
+
+    internal suspend fun isZygiskGuardAvailable(): Boolean = withContext(Dispatchers.IO) {
+        requireService().isZygiskGuardAvailable
+    }
+
+    internal suspend fun snapshotDirectoryState(path: String): ByteArray? = withContext(Dispatchers.IO) {
+        requireService().snapshotDirectoryState(path)
+    }
+
+    // Pin all operations to the Binder that owns the lock. A reconnected service cannot resume a lost session.
+    internal suspend fun <T> withZygiskGuardSession(
+        packageName: String,
+        userId: Int,
+        block: suspend (IRemoteRootService, String) -> T,
+    ): T = withContext(Dispatchers.IO) {
+        val service = requireService()
+        val token = service.acquireZygiskGuardSession(packageName, userId, Binder())
+        try {
+            currentCoroutineContext().ensureActive()
+            block(service, token)
+        } finally {
+            withContext(NonCancellable) {
+                runCatching { service.releaseZygiskGuardSession(token) }.onFailure {
+                    LogHelper.w(TAG, "withZygiskGuardSession", "Unable to confirm app session release")
+                }
             }
         }
     }

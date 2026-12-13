@@ -43,6 +43,9 @@ class ArchiveBackupHelper(
         val skippedSources = mutableListOf<BackupSkippedSource>()
         onEvent(BackupEvent.StageChanged(BackupStage.WriteBackup))
         if (selection.apps != null) {
+            if (selection.apps.any { it.option.internalData || it.option.externalData || it.option.additionalData }) {
+                onEvent(BackupEvent.ZygiskGuardChecked(RemoteRootService.isZygiskGuardAvailable()))
+            }
             onEvent(BackupEvent.CategoryStarted(BackupCategory.Apps))
             for (app in selection.apps) {
                 val hasAppFailures = mAppsHelper.backup(app, backupPath, onEvent)

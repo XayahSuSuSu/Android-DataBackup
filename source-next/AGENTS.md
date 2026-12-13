@@ -60,6 +60,11 @@ Use the Gradle wrapper from repository root:
   Compose functions that emit UI use `PascalCase` noun phrases describing the displayed content.
   Name shared UI for its full domain scope rather than a single backend or implementation.
 - Use a maximum line width of 150 characters.
+- Use named arguments for multi-argument Kotlin function and constructor calls in production code and tests, especially when passing
+  values of the same type, Boolean literals, or `null`. For example, use
+  `BackupEvent.PartChanged(key = key, category = category, index = index, outcome = BackupOutcome.Completed)`.
+  Do not mix positional and named arguments in the same call. When the argument list spans multiple lines, put each argument on its own line.
+  Trailing lambdas may remain outside the parentheses. Use positional arguments where Kotlin disallows names, such as calls to Java methods.
 - Use braces for every `if` and `else` branch and every `for`, `while`, and `do-while` body, even for a single statement or expression.
   Put each body's contents on separate indented lines. Exception: an `if` expression used as an assignment value (including a `val` or `var`
   initializer) may omit braces when the entire assignment fits on one line within the 150-character limit. If the assignment spans multiple

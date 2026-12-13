@@ -61,4 +61,11 @@ interface IRemoteRootService {
     List<String> restoreRusticCallLogs(String repositoryPath, String password, String snapshotId, in List<String> ids, IRestoreCallback callback);
     void requireWifiBackupAccessForCurrentUser();
     void requireMessageBackupAccessForCurrentUser();
+
+    boolean isZygiskGuardAvailable();
+    String acquireZygiskGuardSession(String packageName, int userId, IBinder owner);
+    void stopAppAndWait(String sessionToken);
+    void releaseZygiskGuardSession(String sessionToken);
+    @nullable byte[] snapshotDirectoryState(String path);
+    void commitAppDataArchive(String outputPath, String attemptId);
 }

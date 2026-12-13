@@ -2,6 +2,7 @@ package com.xayah.databackup.service.backup.rustic
 
 import com.xayah.databackup.data.RusticRepository
 import com.xayah.databackup.entity.BackupBackend
+import com.xayah.databackup.entity.backup.BackupAppSources
 import com.xayah.databackup.entity.backup.BackupCategory
 import com.xayah.databackup.entity.backup.BackupEvent
 import com.xayah.databackup.entity.backup.BackupOutcome
@@ -9,6 +10,7 @@ import com.xayah.databackup.entity.backup.BackupRequest
 import com.xayah.databackup.entity.backup.BackupResult
 import com.xayah.databackup.entity.backup.BackupSourceCategory
 import com.xayah.databackup.entity.backup.BackupStage
+import com.xayah.databackup.entity.backup.STATUS_DIRTY_DATA
 import com.xayah.databackup.entity.backup.toInitialState
 import com.xayah.databackup.entity.rustic.RusticSnapshot
 import com.xayah.databackup.rootservice.RemoteRootService
@@ -16,6 +18,7 @@ import com.xayah.databackup.service.backup.BackupAppSourceHelper
 import com.xayah.databackup.service.backup.BackupHelper
 import com.xayah.databackup.util.LogHelper
 import com.xayah.databackup.util.PathHelper
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -44,13 +47,27 @@ class RusticBackupHelper(
             onEvent(BackupEvent.StageChanged(BackupStage.CollectSources))
             val sources = mSourceHelper.collectSources(selection, stagingPath, request.createdAt)
             currentCoroutineContext().ensureActive()
-            onEvent(BackupEvent.StageChanged(BackupStage.WriteBackup))
-            val snapshotId = mRusticRepo.createSnapshot(repositoryPath, backend.password, sources.sourcePaths,
-                RusticSnapshot.createBackupTags(selection.config.uuidString)) { bytes, speed, progress ->
-                onEvent(BackupEvent.Progress(bytes, speed, progress))
+            val dataApps = sources.apps.filter { app -> app.included.any { it.category != BackupSourceCategory.Apk } }
+            if (dataApps.isNotEmpty()) {
+                onEvent(BackupEvent.ZygiskGuardChecked(RemoteRootService.isZygiskGuardAvailable()))
             }
-            check(snapshotId.isNotBlank()) { "Rustic returned an empty snapshot ID" }
-            onEvent(BackupEvent.SnapshotCreated(snapshotId))
+            val verified = RootAppSessions.createVerifiedSnapshot(
+                apps = dataApps,
+                snapshot = RemoteRootService::snapshotDirectoryState,
+            ) {
+                onEvent(BackupEvent.StageChanged(BackupStage.WriteBackup))
+                val snapshotId = mRusticRepo.createSnapshot(
+                    repositoryPath = repositoryPath,
+                    password = backend.password,
+                    sourcePaths = sources.sourcePaths,
+                    tags = RusticSnapshot.createBackupTags(selection.config.uuidString)
+                ) { bytes, speed, progress ->
+                    onEvent(BackupEvent.Progress(bytes = bytes, speed = speed, progress = progress))
+                }
+                check(snapshotId.isNotBlank()) { "Rustic returned an empty snapshot ID" }
+                onEvent(BackupEvent.SnapshotCreated(snapshotId))
+                snapshotId
+            }
             currentCoroutineContext().ensureActive()
             // Report item outcomes only after the snapshot is saved successfully.
             val initialState = request.toInitialState()
@@ -59,26 +76,34 @@ class RusticBackupHelper(
                 val paths = mAppSourceHelper.getCandidatePaths(app, emptyList()).groupBy { it.category }
                 onEvent(BackupEvent.AppStarted(app.pkgUserKey))
                 for ((category, index) in initialState.appsProgress.first { it.key == app.pkgUserKey }.parts) {
-                    val isIncluded = if (category == BackupSourceCategory.Apk) {
-                        plan.included.any { it.category == BackupSourceCategory.Apk }
-                    } else {
-                        val path = paths.getValue(category)[index].path
-                        plan.included.any { it.path == path }
-                    }
-                    val outcome = if (isIncluded) BackupOutcome.Completed else BackupOutcome.Skipped
-                    onEvent(BackupEvent.PartChanged(app.pkgUserKey, category, index, outcome))
+                    val path = paths[category]?.get(index)?.path
+                    val isIncluded = plan.included.any { it.category == category && (category == BackupSourceCategory.Apk || it.path == path) }
+                    onEvent(
+                        verified.getPartResult(
+                            key = app.pkgUserKey,
+                            category = category,
+                            index = index,
+                            path = path,
+                            isIncluded = isIncluded,
+                        )
+                    )
                 }
                 onEvent(BackupEvent.AppCompleted(app.pkgUserKey))
             }
             for ((category) in initialState.categoryProgress.filter { it.isSelected }) {
-                val outcome = if (category == BackupCategory.Messages && sources.hasFailures) {
-                    BackupOutcome.Failed
-                } else {
-                    BackupOutcome.Completed
+                val outcome = when {
+                    category == BackupCategory.Messages && sources.hasFailures -> BackupOutcome.Failed
+                    category == BackupCategory.Apps && verified.dirtyPaths.isNotEmpty() -> BackupOutcome.Failed
+                    else -> BackupOutcome.Completed
                 }
                 onEvent(BackupEvent.CategoryCompleted(category, outcome))
             }
-            BackupResult(snapshotId, sources.includedCount, sources.skippedSources, sources.hasFailures)
+            BackupResult(
+                snapshotId = verified.snapshotId,
+                includedCount = sources.includedCount,
+                skippedSources = sources.skippedSources,
+                hasFailures = sources.hasFailures || verified.dirtyPaths.isNotEmpty(),
+            )
         } finally {
             withContext(NonCancellable) {
                 runCatching {
@@ -92,4 +117,86 @@ class RusticBackupHelper(
         }
         return result.copy(hasFailures = result.hasFailures || !isCleanupSuccessful)
     }
+}
+
+internal data class VerifiedSnapshot(val snapshotId: String, val dirtyPaths: Set<String>) {
+    fun getPartResult(
+        key: String,
+        category: BackupSourceCategory,
+        index: Int,
+        path: String?,
+        isIncluded: Boolean,
+    ): BackupEvent.PartChanged = when {
+        isIncluded.not() -> BackupEvent.PartChanged(key = key, category = category, index = index, outcome = BackupOutcome.Skipped)
+        path in dirtyPaths -> BackupEvent.PartChanged(
+            key = key,
+            category = category,
+            index = index,
+            outcome = BackupOutcome.Failed,
+            exitCode = STATUS_DIRTY_DATA,
+            diagnostics = "App data changed or could not be verified during the Rustic snapshot. The saved data may be inconsistent."
+        )
+        else -> BackupEvent.PartChanged(key = key, category = category, index = index, outcome = BackupOutcome.Completed)
+    }
+}
+
+internal interface RusticAppSessions {
+    suspend fun <T> withSession(app: BackupAppSources, block: suspend () -> T): T
+}
+
+private object RootAppSessions : RusticAppSessions {
+    override suspend fun <T> withSession(app: BackupAppSources, block: suspend () -> T): T =
+        RemoteRootService.withZygiskGuardSession(packageName = app.packageName, userId = app.userId) { _, _ -> block() }
+}
+
+internal suspend fun RusticAppSessions.createVerifiedSnapshot(
+    apps: List<BackupAppSources>,
+    snapshot: suspend (String) -> ByteArray?,
+    write: suspend () -> String,
+): VerifiedSnapshot {
+    val beforeByPath = mutableMapOf<String, ByteArray>()
+
+    suspend fun sample(app: BackupAppSources) {
+        for (source in app.included) {
+            if (source.category != BackupSourceCategory.Apk) {
+                currentCoroutineContext().ensureActive()
+                beforeByPath[source.path] = checkNotNull(snapshot(source.path)) { "Cannot verify app data before snapshot" }
+            }
+        }
+    }
+
+    suspend fun writeAndVerify(): VerifiedSnapshot {
+        currentCoroutineContext().ensureActive()
+        val snapshotId = write()
+        val dirtyPaths = mutableSetOf<String>()
+        for ((path, before) in beforeByPath) {
+            currentCoroutineContext().ensureActive()
+            // A saved snapshot cannot be rolled back per part. Retain its ID and fail each unverifiable part.
+            val after = runCatching { snapshot(path) }.getOrElse { error ->
+                if (error is CancellationException || error !is Exception) {
+                    throw error
+                }
+                currentCoroutineContext().ensureActive()
+                null
+            }
+            if (before.contentEquals(after).not()) {
+                dirtyPaths += path
+            }
+        }
+        return VerifiedSnapshot(snapshotId = snapshotId, dirtyPaths = dirtyPaths)
+    }
+
+    // Keep a single app locked through verification. For batches, release each app after sampling.
+    if (apps.size == 1) {
+        val app = apps.single()
+        return withSession(app = app) {
+            sample(app)
+            writeAndVerify()
+        }
+    }
+    for (app in apps) {
+        currentCoroutineContext().ensureActive()
+        withSession(app = app) { sample(app) }
+    }
+    return writeAndVerify()
 }

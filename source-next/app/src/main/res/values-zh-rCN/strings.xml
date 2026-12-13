@@ -566,4 +566,10 @@
     <string name="view_active_task">查看当前任务</string>
     <string name="detailed_app_data_selection">扩展数据项</string>
     <string name="detailed_app_data_selection_summary">扩展应用列表中单个应用可选择的数据项为内部数据、外部数据以及额外数据</string>
+    <string name="backup_zygisk_guard_available">应用启动拦截可用\n备份期间可阻止应用重新启动。</string>
+    <string name="backup_zygisk_guard_unavailable">应用启动拦截不可用\n备份期间应用可能重新启动。</string>
+    <string name="backup_affected_apps">受影响的应用</string>
+    <string name="copy_full_snapshot_id">复制完整 ID</string>
+    <string name="backup_archive_dirty_data">数据校验失败，相关归档已丢弃。请关闭受影响的应用后重试。</string>
+    <string name="backup_rustic_dirty_data">快照已保留，但部分数据可能不一致。请重新备份后再恢复。</string>
 </resources>

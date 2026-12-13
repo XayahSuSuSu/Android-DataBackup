@@ -9,6 +9,7 @@ import com.xayah.databackup.entity.backup.BackupOutcome
 import com.xayah.databackup.entity.backup.BackupSourceCategory
 import com.xayah.databackup.entity.backup.BackupState
 import com.xayah.databackup.entity.backup.BackupStatus
+import com.xayah.databackup.entity.backup.STATUS_DIRTY_DATA
 import com.xayah.databackup.entity.backup.calculateCategoryProgress
 import com.xayah.databackup.entity.backup.calculateOverallProgressPercent
 import com.xayah.databackup.entity.backup.calculateProgress
@@ -37,11 +38,16 @@ internal data class BackupProcessItem(
     val currentApp: BackupCurrentApp? = null,
 )
 
+internal data class DirtyAppData(val label: String, val userId: Int, val categories: List<BackupSourceCategory>)
+
 internal data class BackupProcessUiState(
     val backendType: BackupBackendType,
     val status: BackupStatus,
     val overallProgress: String,
     val items: List<BackupProcessItem>,
+    val isZygiskGuardAvailable: Boolean? = null,
+    val dirtyApps: List<DirtyAppData> = emptyList(),
+    val snapshotId: String = "",
 ) {
     val isProcessing: Boolean get() = status == BackupStatus.Pending || status == BackupStatus.Running
     val isCanceling: Boolean get() = status == BackupStatus.Canceling
@@ -89,6 +95,20 @@ internal fun BackupState.toBackupProcessUiState(): BackupProcessUiState {
         backendType = backendType,
         status = status,
         overallProgress = calculateOverallProgressPercent().toString(),
+        isZygiskGuardAvailable = isZygiskGuardAvailable,
+        snapshotId = result.snapshotId,
+        dirtyApps = if (isActive) {
+            emptyList()
+        } else {
+            appsProgress.mapNotNull { app ->
+                val categories = app.parts.filter { it.exitCode == STATUS_DIRTY_DATA }.map { it.category }.distinct()
+                if (categories.isEmpty()) {
+                    null
+                } else {
+                    DirtyAppData(app.label.ifBlank { app.packageName }, app.userId, categories)
+                }
+            }
+        },
         items = categoryProgress.filter { it.isSelected && it.totalCount > 0 }.map { item ->
             BackupProcessItem(
                 category = item.category,

@@ -6,6 +6,7 @@ enum class BackupOutcome { Pending, Running, Completed, Skipped, Failed, Cancele
 enum class BackupStatus { Pending, Running, Canceling, Completed, PartialFailure, Failed, Canceled, Interrupted }
 
 sealed interface BackupEvent {
+    data class ZygiskGuardChecked(val isAvailable: Boolean) : BackupEvent
     data class StageChanged(val stage: BackupStage) : BackupEvent
     data class Progress(val bytes: Long, val speed: Long, val progress: Float) : BackupEvent
     data class CategoryStarted(val category: BackupCategory) : BackupEvent

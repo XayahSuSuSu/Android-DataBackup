@@ -6,7 +6,9 @@ import com.xayah.databackup.entity.backup.ApkInstallSource
 import com.xayah.databackup.entity.backup.BackupEvent
 import com.xayah.databackup.entity.backup.BackupOutcome
 import com.xayah.databackup.entity.backup.BackupSourceCategory
+import com.xayah.databackup.entity.backup.STATUS_DIRTY_DATA
 import com.xayah.databackup.entity.backup.STATUS_ERROR
+import com.xayah.databackup.parcelables.ArchiveOperationResultParcelable
 import com.xayah.databackup.rootservice.ICallback
 import com.xayah.databackup.rootservice.RemoteRootService
 import com.xayah.databackup.service.backup.BackupAppSourceHelper
@@ -31,135 +33,150 @@ class ArchiveBackupAppsHelper(private val mSourceHelper: BackupAppSourceHelper) 
         currentCoroutineContext().ensureActive()
         onEvent(BackupEvent.AppStarted(app.pkgUserKey))
         var hasFailures = false
-        // Keep missing directories in the candidate list so each part can report failure or be skipped when processed.
-        val candidates = mSourceHelper.getCandidatePaths(app, emptyList()).groupBy { it.category }
-        val parts = buildList {
-            if (app.option.apk) {
-                // Add APK explicitly because candidates exclude APK paths. Query them when processing this part
-                // so lookup failures can be handled without preventing data backup.
-                add(BackupSourceCategory.Apk)
+        if (app.option.apk) {
+            val outputPath = getOutputPath(backupPath, app.packageName, app.userId, BackupSourceCategory.Apk, 0)
+            hasFailures = backupPart(app, BackupSourceCategory.Apk, 0, onEvent) { callback ->
+                backupApk(app, outputPath, callback)
             }
-            addAll(candidates.keys)
         }
-        for (part in parts) {
-            val sourcePaths = candidates[part].orEmpty().map { it.path }
-            val count = if (part == BackupSourceCategory.Apk) 1 else sourcePaths.size
-            for (index in 0 until count) {
-                currentCoroutineContext().ensureActive()
-                val outputPath = getOutputPath(backupPath, app.packageName, app.userId, part, index)
-                onEvent(BackupEvent.PartChanged(app.pkgUserKey, part, index, BackupOutcome.Running))
-                var bytes = 0L
-                var hasStartedArchive = false
-                var metadataDir: File? = null
-                val outcome = try {
-                    runCatching {
-                        val inputs = if (part == BackupSourceCategory.Apk) {
-                            RemoteRootService.getPackageSourceDir(app.packageName, app.userId).also {
-                                check(it.isNotEmpty()) { "Failed to get APK sources" }
-                            }
-                        } else {
-                            listOf(sourcePaths[index])
-                        }
-                        if (part != BackupSourceCategory.Apk && !RemoteRootService.exists(inputs.single())) {
-                            check(!app.option.internalData || inputs.single() != PathHelper.getAppUserDir(app.userId, app.packageName)) {
-                                "Internal CE data path does not exist for ${app.packageName}: ${inputs.single()}"
-                            }
-                            onEvent(BackupEvent.PartChanged(app.pkgUserKey, part, index, BackupOutcome.Skipped))
-                            return@runCatching false
-                        }
-                        check(RemoteRootService.mkdirs(PathHelper.getParentPath(outputPath))) { "Cannot create archive directory" }
-                        val archiveInputs = if (part == BackupSourceCategory.Apk) {
-                            val directory = File(PathHelper.getCacheDir(PathHelper.CACHE_SUBDIR_APK_SOURCE), UUID.randomUUID().toString())
-                            metadataDir = directory
-                            check(directory.mkdir()) { "Cannot create APK metadata directory" }
-                            val metadataFile = File(directory, ApkInstallSource.FILE_NAME)
-                            metadataFile.writeText(RemoteRootService.getApkInstallSource(app.packageName, app.userId).serialize())
-                            inputs + metadataFile.path
-                        } else {
-                            inputs
-                        }
-                        val args = archiveInputs.flatMap { listOf("-C", PathHelper.getParentPath(it), PathHelper.getChildPath(it)) }
-                        hasStartedArchive = true
-                        val result = RemoteRootService.packageAndCompressArchive(outputPath, args.toTypedArray(), object : ICallback.Stub() {
-                            override fun onProgress(bytesWritten: Long, speed: Long, progress: Float) {
-                                bytes = bytesWritten
-                                onEvent(
-                                    BackupEvent.PartChanged(
-                                        key = app.pkgUserKey,
-                                        category = part,
-                                        index = index,
-                                        outcome = BackupOutcome.Running,
-                                        bytes = bytesWritten,
-                                        speed = speed,
-                                        progress = progress,
-                                    )
+
+        val sources = mSourceHelper.getCandidatePaths(app, emptyList()).groupBy { it.category }
+        if (sources.isNotEmpty()) {
+            currentCoroutineContext().ensureActive()
+            var hasAcquiredSession = false
+            runCatching {
+                RemoteRootService.withZygiskGuardSession(app.packageName, app.userId) { service, token ->
+                    hasAcquiredSession = true
+                    for ((part, paths) in sources) {
+                        for ((index, source) in paths.withIndex()) {
+                            val outputPath = getOutputPath(backupPath, app.packageName, app.userId, part, index)
+                            val isFailed = backupPart(app, part, index, onEvent) { callback ->
+                                if (service.exists(source.path).not()) {
+                                    check(source.path != PathHelper.getAppUserDir(app.userId, app.packageName)) { "Missing internal CE data" }
+                                    return@backupPart null
+                                }
+                                check(service.mkdirs(PathHelper.getParentPath(outputPath))) { "Cannot create archive directory" }
+                                val args = getArchiveArgs(listOf(source.path))
+                                val attemptId = UUID.randomUUID().toString()
+                                val pendingPath = PathHelper.getPendingArchivePath(outputPath, attemptId)
+                                writeVerifiedArchive(
+                                    snapshot = { service.snapshotDirectoryState(source.path) },
+                                    stopAppAndWait = {
+                                        LogHelper.w(TAG, "backup", "App data changed, retrying category=$part")
+                                        service.stopAppAndWait(token)
+                                    },
+                                    write = { service.packageAndCompressArchive(pendingPath, args, callback) },
+                                    commit = { service.commitAppDataArchive(outputPath, attemptId) },
+                                    discard = { RemoteRootService.deleteRecursively(pendingPath) },
                                 )
                             }
-                        })
-                        currentCoroutineContext().ensureActive()
-                        val diagnostics = removeRootProcessPrefix(result.mDiagnostics)
-                        val isFailed = result.mExitCode != 0
-                        onEvent(
-                            BackupEvent.PartChanged(
-                                key = app.pkgUserKey,
-                                category = part,
-                                index = index,
-                                outcome = if (isFailed) {
-                                    BackupOutcome.Failed
-                                } else {
-                                    BackupOutcome.Completed
-                                },
-                                bytes = bytes,
-                                exitCode = result.mExitCode,
-                                diagnostics = diagnostics
-                            )
-                        )
-                        isFailed
-                    }.getOrElse { error ->
-                        // A canceled blocking Binder call often returns a RemoteException rather than CancellationException.
-                        val isCanceled = error is CancellationException || !currentCoroutineContext().job.isActive
-                        if (hasStartedArchive) {
-                            withContext(NonCancellable) {
-                                runCatching {
-                                    if (!isCanceled) {
-                                        ShellHelper.killRootService()
-                                    }
-                                    RemoteRootService.deleteRecursively(outputPath)
-                                }.onFailure { LogHelper.w(TAG, "backup", "Failed to clean incomplete archive") }
-                            }
+                            hasFailures = hasFailures || isFailed
                         }
-                        currentCoroutineContext().ensureActive()
-                        if (error is CancellationException || error !is Exception) {
-                            throw error
-                        }
-                        LogHelper.w(TAG, "backup", "Archive part failed: category=$part, error=${error.javaClass.simpleName}")
-                        RemoteRootService.checkENOSPC(error.message.orEmpty())
+                    }
+                }
+            }.getOrElse { error ->
+                currentCoroutineContext().ensureActive()
+                if (hasAcquiredSession || error is CancellationException || error !is Exception) {
+                    throw error
+                }
+                LogHelper.w(TAG, "backup", "Cannot start app data session: ${error.javaClass.simpleName}")
+                hasFailures = true
+                for ((part, paths) in sources) {
+                    for (index in paths.indices) {
                         onEvent(
                             BackupEvent.PartChanged(
                                 key = app.pkgUserKey,
                                 category = part,
                                 index = index,
                                 outcome = BackupOutcome.Failed,
-                                bytes = bytes,
                                 exitCode = STATUS_ERROR,
-                                diagnostics = "Archive operation failed"
+                                diagnostics = "Cannot safely stop app for backup",
                             )
                         )
-                        true
-                    }
-                } finally {
-                    metadataDir?.let { directory ->
-                        runCatching {
-                            check(directory.deleteRecursively()) { "Cannot clean APK metadata directory" }
-                        }.onFailure { LogHelper.w(TAG, "backup", "Failed to clean APK metadata directory") }
                     }
                 }
-                hasFailures = hasFailures || outcome
             }
         }
         onEvent(BackupEvent.AppCompleted(app.pkgUserKey))
         return hasFailures
     }
+
+    private suspend fun backupPart(
+        app: App,
+        part: BackupSourceCategory,
+        index: Int,
+        onEvent: (BackupEvent) -> Unit,
+        write: suspend (ICallback) -> ArchiveOperationResultParcelable?,
+    ): Boolean {
+        currentCoroutineContext().ensureActive()
+        val running = BackupEvent.PartChanged(key = app.pkgUserKey, category = part, index = index, outcome = BackupOutcome.Running)
+        onEvent(running)
+        var bytes = 0L
+        val result = runCatching {
+            write(object : ICallback.Stub() {
+                override fun onProgress(bytesWritten: Long, speed: Long, progress: Float) {
+                    bytes = bytesWritten
+                    onEvent(running.copy(bytes = bytesWritten, speed = speed, progress = progress))
+                }
+            })
+        }.getOrElse { error ->
+            currentCoroutineContext().ensureActive()
+            if (error is CancellationException || error !is Exception) {
+                throw error
+            }
+            LogHelper.w(TAG, "backupPart", "Archive part failed: category=$part, error=${error.javaClass.simpleName}")
+            RemoteRootService.checkENOSPC(error.message.orEmpty())
+            ArchiveOperationResultParcelable(STATUS_ERROR, "Archive operation failed")
+        }
+        currentCoroutineContext().ensureActive()
+        val outcome = when {
+            result == null -> BackupOutcome.Skipped
+            result.mExitCode != 0 -> BackupOutcome.Failed
+            else -> BackupOutcome.Completed
+        }
+        onEvent(
+            running.copy(
+                outcome = outcome,
+                bytes = bytes,
+                exitCode = result?.mExitCode ?: 0,
+                diagnostics = removeRootProcessPrefix(result?.mDiagnostics.orEmpty()),
+            )
+        )
+        return outcome == BackupOutcome.Failed
+    }
+
+    private suspend fun backupApk(app: App, outputPath: String, callback: ICallback): ArchiveOperationResultParcelable {
+        val inputs = RemoteRootService.getPackageSourceDir(app.packageName, app.userId)
+        check(inputs.isNotEmpty()) { "Failed to get APK sources" }
+        check(RemoteRootService.mkdirs(PathHelper.getParentPath(outputPath))) { "Cannot create archive directory" }
+        val directory = File(PathHelper.getCacheDir(PathHelper.CACHE_SUBDIR_APK_SOURCE), UUID.randomUUID().toString())
+        check(directory.mkdir()) { "Cannot create APK metadata directory" }
+        try {
+            val metadata = File(directory, ApkInstallSource.FILE_NAME)
+            metadata.writeText(RemoteRootService.getApkInstallSource(app.packageName, app.userId).serialize())
+            val args = getArchiveArgs(inputs + metadata.path)
+            return runCatching {
+                RemoteRootService.packageAndCompressArchive(outputPath, args, callback).also { currentCoroutineContext().ensureActive() }
+            }.onFailure { error ->
+                val isCanceled = error is CancellationException || currentCoroutineContext().job.isActive.not()
+                withContext(NonCancellable) {
+                    runCatching {
+                        if (isCanceled.not()) {
+                            ShellHelper.killRootService()
+                        }
+                        check(RemoteRootService.deleteRecursively(outputPath))
+                    }.onFailure { LogHelper.w(TAG, "backupApk", "Failed to clean incomplete APK archive") }
+                }
+            }.getOrThrow()
+        } finally {
+            if (directory.deleteRecursively().not()) {
+                LogHelper.w(TAG, "backupApk", "Failed to clean APK metadata directory")
+            }
+        }
+    }
+
+    private fun getArchiveArgs(paths: List<String>): Array<String> =
+        paths.flatMap { listOf("-C", PathHelper.getParentPath(it), PathHelper.getChildPath(it)) }.toTypedArray()
 
     private fun removeRootProcessPrefix(diagnostics: String): String {
         val prefix = Regex("^${Regex.escape(application.packageName)}:root:\\d+:\\s*")
@@ -188,4 +205,56 @@ class ArchiveBackupAppsHelper(private val mSourceHelper: BackupAppSourceHelper) 
         }
         else -> error("Not an app part")
     }
+}
+
+private const val MAX_CONSISTENCY_ATTEMPTS = 2
+private const val TAR_FILE_CHANGED = "file changed as we read it"
+private const val TAR_FILE_REMOVED = "file removed before we read it"
+
+private fun ArchiveOperationResultParcelable.hasTarFileChangeWarning(): Boolean =
+    mExitCode == 1 && (TAR_FILE_CHANGED in mDiagnostics || TAR_FILE_REMOVED in mDiagnostics)
+
+/** Only a successful and verified stream may replace the final archive. */
+internal suspend fun writeVerifiedArchive(
+    snapshot: () -> ByteArray?,
+    stopAppAndWait: () -> Unit,
+    write: () -> ArchiveOperationResultParcelable,
+    commit: () -> Unit,
+    discard: suspend () -> Boolean,
+): ArchiveOperationResultParcelable {
+    repeat(MAX_CONSISTENCY_ATTEMPTS) { attempt ->
+        currentCoroutineContext().ensureActive()
+        if (attempt > 0) {
+            stopAppAndWait()
+        }
+        val before = snapshot() ?: return ArchiveOperationResultParcelable(STATUS_ERROR, "Cannot verify app data before backup")
+        currentCoroutineContext().ensureActive()
+        var isCommitted = false
+        var failure: Throwable? = null
+        try {
+            val result = write()
+            currentCoroutineContext().ensureActive()
+            val after = snapshot()
+            currentCoroutineContext().ensureActive()
+            if (before.contentEquals(after) && result.hasTarFileChangeWarning().not()) {
+                if (result.mExitCode == 0) {
+                    commit()
+                    isCommitted = true
+                }
+                return result
+            }
+        } catch (error: Throwable) {
+            failure = error
+            throw error
+        } finally {
+            if (isCommitted.not()) {
+                withContext(NonCancellable) {
+                    runCatching { check(discard()) { "Cannot remove unverified archive" } }.onFailure { cleanupError ->
+                        failure?.addSuppressed(cleanupError) ?: throw cleanupError
+                    }
+                }
+            }
+        }
+    }
+    return ArchiveOperationResultParcelable(STATUS_DIRTY_DATA, "App data changed or could not be verified during backup. Archive discarded.")
 }

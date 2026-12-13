@@ -13,7 +13,7 @@ internal class RusticRestoreInternalDataHelper {
         app: ApplicationInfo,
         seInfo: String,
         sources: Map<Boolean, String>,
-        stopApp: () -> Unit,
+        stopAppAndWait: () -> Unit,
     ) {
         requireFullSnapshotId(snapshotId)
         RestoreInternalDataHelper().restore(
@@ -30,7 +30,7 @@ internal class RusticRestoreInternalDataHelper {
                     options = RusticWrapper.RestoreOptions(numericId = true, verifyExisting = true),
                 )
             },
-            stopApp = stopApp,
+            stopAppAndWait = stopAppAndWait,
         )
     }
 }

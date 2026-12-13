@@ -566,4 +566,10 @@
     <string name="view_active_task">查看目前工作</string>
     <string name="detailed_app_data_selection">擴充資料項目</string>
     <string name="detailed_app_data_selection_summary">在應用程式清單中，可為每個應用程式分別選取內部資料、外部資料及額外資料。</string>
+    <string name="backup_zygisk_guard_available">應用程式啟動攔截可用\n備份期間可阻止應用程式重新啟動。</string>
+    <string name="backup_zygisk_guard_unavailable">應用程式啟動攔截不可用\n備份期間應用程式可能會重新啟動。</string>
+    <string name="backup_affected_apps">受影響的應用程式</string>
+    <string name="copy_full_snapshot_id">複製完整 ID</string>
+    <string name="backup_archive_dirty_data">資料驗證失敗，已捨棄相關封存檔案。請關閉受影響的應用程式後重試。</string>
+    <string name="backup_rustic_dirty_data">快照已保留，但部分資料可能不一致。請重新備份後再復原。</string>
 </resources>

@@ -12,7 +12,7 @@ internal class RusticRestoreExternalDataHelper {
         snapshotId: String,
         app: ApplicationInfo,
         sources: Map<String, String>,
-        stopApp: () -> Unit,
+        stopAppAndWait: () -> Unit,
     ) {
         requireFullSnapshotId(snapshotId)
         RestoreExternalDataHelper().restore(
@@ -21,7 +21,7 @@ internal class RusticRestoreExternalDataHelper {
             sources = sources,
             validate = { RusticWrapper.validateExternalSnapshot(repositoryPath, password, "$snapshotId:$it") },
             extract = { path, target -> RusticWrapper.restoreExternalSnapshot(repositoryPath, password, "$snapshotId:$path", target.path) },
-            stopApp = stopApp,
+            stopAppAndWait = stopAppAndWait,
         )
     }
 }
