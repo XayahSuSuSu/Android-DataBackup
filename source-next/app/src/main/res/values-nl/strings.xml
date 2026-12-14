@@ -566,4 +566,18 @@
     <string name="view_active_task">Bekijk huidige taak</string>
     <string name="detailed_app_data_selection">Uitgebreide gegevensopties</string>
     <string name="detailed_app_data_selection_summary">Toon losse opties voor interne, externe en extra gegevens voor elke app in de lijst.</string>
+    <string name="backup_zygisk_guard_available">App opstart blokkeren beschikbaar\nHet kan voorkomen worden dat apps opnieuw opstarten tijdens back-up.</string>
+    <string name="backup_zygisk_guard_unavailable">App opstart blokkeren niet beschikbaar\nApps kunnen tijdens een back-up herstarten.</string>
+    <string name="backup_affected_apps">Getroffen apps</string>
+    <string name="copy_full_snapshot_id">Kopieer volledig ID</string>
+    <string name="backup_archive_dirty_data">Ongeverifieerde archieven zijn weggegooid. Sluit de getroffen apps en probeer opnieuw.</string>
+    <string name="backup_rustic_dirty_data">De opgeslagen momentopname kan incosistente gegevens bevatten. Back-up opnieuw voordat u herstelt.</string>
+    <string name="zygisk_guard_module_name" tools:ignore="UnusedResources">%1$s Zygisk Guard</string>
+    <string name="zygisk_guard_module_description" tools:ignore="UnusedResources">Voorkomt tijdelijk dat apps herstarten tijdens back-up of herstel. Vereist Zygisk.</string>
+    <string name="zygisk_guard_module_unsupported_android" tools:ignore="UnusedResources">Android 7.0 of hoger is vereist.</string>
+    <string name="zygisk_guard_module_unsupported_arch" tools:ignore="UnusedResources">Niet-ondersteunde apparaatarchitectuur</string>
+    <string name="zygisk_guard_module_missing_libraries" tools:ignore="UnusedResources">Incompleet pakket: ontbrekende Zygisk-modulebestanden.</string>
+    <string name="zygisk_guard_module_update_failed" tools:ignore="UnusedResources">Updaten van module-metadata mislukt (module.prop).</string>
+    <string name="zygisk_guard_module_enable_zygisk" tools:ignore="UnusedResources">Zorg ervoor dat Zygisk (of een geschikte Zygisk-module) is ingeschakelt voordat u opnieuw opstart.</string>
+    <string name="zygisk_guard_module_session_locks" tools:ignore="UnusedResources">Opstart blokkeren is alleen actief tijdens back-up of herstel en stopt automatisch wanneer dit is afgerond of na een herstart.</string>
 </resources>
