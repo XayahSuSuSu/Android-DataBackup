@@ -566,4 +566,18 @@
     <string name="view_active_task">현재 작업 보기</string>
     <string name="detailed_app_data_selection">데이터 옵션 확장</string>
     <string name="detailed_app_data_selection_summary">목록 내 각 앱의 내장, 외장, 추가 데이터에 대한 옵션을 따로 표시합니다.</string>
+    <string name="backup_zygisk_guard_available">앱 실행 차단 사용 가능\n앱이 백업 중에 다시 시작하지 못하도록 막을 수 있습니다.</string>
+    <string name="backup_zygisk_guard_unavailable">앱 실행 차단 사용 불가\n앱이 백업 중에 다시 시작할 수 있습니다.</string>
+    <string name="backup_affected_apps">영향받는 앱</string>
+    <string name="copy_full_snapshot_id">전체 ID 복사</string>
+    <string name="backup_archive_dirty_data">확인되지 않은 아카이브는 버려졌습니다. 영향받는 앱을 닫고 다시 시도하세요.</string>
+    <string name="backup_rustic_dirty_data">저장된 스냅샷에 일관되지 않은 데이터가 포함되었을 수 있습니다. 복원하기 전 다시 백업하세요.</string>
+    <string name="zygisk_guard_module_name" tools:ignore="UnusedResources">%1$s Zygisk Guard</string>
+    <string name="zygisk_guard_module_description" tools:ignore="UnusedResources">앱이 백업이나 복원 시 다시 시작하지 않도록 잠시 막습니다. Zygisk가 필요합니다.</string>
+    <string name="zygisk_guard_module_unsupported_android" tools:ignore="UnusedResources">Android 7.0 이상이 필요합니다.</string>
+    <string name="zygisk_guard_module_unsupported_arch" tools:ignore="UnusedResources">미지원 기기 아키텍처</string>
+    <string name="zygisk_guard_module_missing_libraries" tools:ignore="UnusedResources">불완전한 패키지: Zygisk 모듈 파일이 누락되었습니다.</string>
+    <string name="zygisk_guard_module_update_failed" tools:ignore="UnusedResources">모듈 메타데이터(module.prop)를 변경하지 못했습니다.</string>
+    <string name="zygisk_guard_module_enable_zygisk" tools:ignore="UnusedResources">기기를 다시 시작하기 전 Zygisk(또는 호환 Zygisk 모듈)이 켜져 있는지 확인하세요.</string>
+    <string name="zygisk_guard_module_session_locks" tools:ignore="UnusedResources">실행 차단은 백업 또는 복원 중에만 활성화되며 설치를 마치거나 다시 시작한 후에는 자동으로 꺼집니다.</string>
 </resources>
