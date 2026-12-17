@@ -6,7 +6,43 @@ import com.xayah.core.util.SymbolUtil
 import com.xayah.core.util.model.ShellResult
 
 object Tar {
-    private suspend fun execute(vararg args: String): ShellResult = BaseUtil.execute("tar", *args)
+    /**
+     * Whether the tar found on PATH understands GNU tar's --totals.
+     *
+     * The bundled GNU tar does, but when the shell environment is off and the
+     * command falls back to a stripped system tar (e.g. ColorOS 16), every
+     * pack/unpack fails with "Unknown option 'totals'". --totals only prints
+     * byte statistics to stderr, so retry once without it instead of failing
+     * the whole backup, and remember the answer for the rest of the process.
+     */
+    @Volatile
+    private var totalsSupported = true
+
+    private fun isTotalsUnsupported(out: String): Boolean {
+        val lower = out.lowercase()
+        return "totals" in lower &&
+            ("unknown option" in lower || "unrecognized option" in lower || "invalid option" in lower)
+    }
+
+    private suspend fun runWithTotalsFallback(
+        args: Array<String>,
+        runner: suspend (Array<String>) -> ShellResult,
+    ): ShellResult {
+        val effective = if (totalsSupported) args else args.filter { it != "--totals" }.toTypedArray()
+        val result = runner(effective)
+        if (!result.isSuccess && totalsSupported && "--totals" in effective && isTotalsUnsupported(result.outString)) {
+            totalsSupported = false
+            return runner(effective.filter { it != "--totals" }.toTypedArray())
+        }
+        return result
+    }
+
+    private suspend fun execute(vararg args: String): ShellResult =
+        runWithTotalsFallback(arrayOf("tar", *args)) { BaseUtil.execute(*it) }
+
+    /** For pipelines where tar is not the first command (zstd -d -c ... | tar ...). */
+    private suspend fun executePipeline(vararg args: String): ShellResult =
+        runWithTotalsFallback(arrayOf(*args)) { BaseUtil.execute(*it) }
 
     suspend fun compressInCur(cur: String, src: String, dst: String, extra: String): ShellResult {
         // Move to $cur path.
@@ -117,7 +153,7 @@ object Tar {
             )
         } else {
             // zstd -d -c "$src" | tar --totals -xmpf - -C "$dst"
-            BaseUtil.execute(
+            executePipeline(
                 "zstd",
                 "-d",
                 "-c",
@@ -148,7 +184,7 @@ object Tar {
             )
         } else {
             // zstd -d -c "$src" | tar --totals "$exclusion" $clear -xmpf - -C "$dst"
-            BaseUtil.execute(
+            executePipeline(
                 "zstd",
                 "-d",
                 "-c",
