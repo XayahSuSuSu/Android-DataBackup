@@ -486,4 +486,98 @@
     <string name="created_at">ساخته شده در</string>
     <string name="updated_at">به‌روزرسانی شده در</string>
     <string name="edit_name">ویرایش نام</string>
+    <string name="canceled">لغو شده</string>
+    <string name="save_backup_failed">ذخیره پشتیبان ناموفق بود.</string>
+    <string name="selected_first">انتخاب‌شده‌ها اول</string>
+    <string name="rustic">Rustic</string>
+    <string name="rustic_backup_backend_desc">استفاده از مخزن Rustic برای این پشتیبان</string>
+    <string name="rustic_backup">پشتیبان Rustic</string>
+    <string name="repository">مخزن</string>
+    <string name="repository_path">مسیر مخزن</string>
+    <string name="snapshot">اسنپ‌شات</string>
+    <string name="snapshot_id">شناسه اسنپ‌شات</string>
+    <string name="bytes_written">بایت‌های نوشته‌شده</string>
+    <string name="transfer_speed">سرعت انتقال</string>
+    <string name="source_queue">صف منبع</string>
+    <string name="current_stage">مرحله کنونی</string>
+    <string name="step_count">گام %1$d از %2$d</string>
+    <string name="snapshot_steps">مراحل اسنپ‌شات</string>
+    <string name="prepare_repository">آماده‌سازی مخزن</string>
+    <string name="collect_sources">جمع‌آوری منابع</string>
+    <string name="create_snapshot">ساخت اسنپ‌شات</string>
+    <string name="finalize_snapshot">نهایی‌سازی اسنپ‌شات</string>
+    <string name="backup_in_progress">پشتیبان‌گیری در حال انجام</string>
+    <string name="rustic_backup_leave_blocked">پیش از ترک این صفحه، منتظر اتمام اسنپ‌شات Rustic بمانید</string>
+    <string name="rustic_backup_failed">پشتیبان‌گیری Rustic ناموفق بود. برای جزئیات گزارش‌ها را بررسی کنید</string>
+    <string name="pending">در انتظار</string>
+    <string name="password_protected">محافظت‌شده با گذرواژه</string>
+    <string name="anonymous_repository">مخزن ناشناس</string>
+    <string name="waiting_to_start">در انتظار آغاز</string>
+    <string name="no_snapshot_yet">هنوز اسنپ‌شاتی نیست</string>
+    <string name="archive">بایگانی</string>
+    <string name="archive_backup_backend_desc">استفاده از پرونده‌های بایگانی مستقل برای این پشتیبان</string>
+    <string name="backup_backend">پشتیبانی پشتیبان‌گیری</string>
+    <string name="advanced_settings">تنظیمات پیشرفته</string>
+    <string name="app_theme_settings">تنظیمات تم برنامه</string>
+    <string name="model">مدل</string>
+    <string name="update">به‌روزرسانی</string>
+    <string name="check_updates">بررسی به‌روزرسانی‌ها</string>
+    <string name="checking_updates">در حال بررسی به‌روزرسانی‌ها</string>
+    <string name="new_version_available">نگارش جدیدی در دسترس است</string>
+    <string name="version_up_to_date">شما روی آخرین نگارش هستید</string>
+    <string name="latest">آخرین</string>
+    <string name="current">کنونی</string>
+    <string name="github_api_rate_limited">محدودیت نرخ API گیت‌هاب رسیده است. لطفاً پس از %1$s دوباره تلاش کنید.</string>
+    <string name="retry_after">تلاش دوباره پس از: %1$s</string>
+    <string name="all">همه</string>
+    <string name="no_backups">هنوز پشتیبانی نیست</string>
+    <string name="recent_backups">پشتیبان‌های اخیر</string>
+    <string name="view_all">مشاهده همه</string>
+    <string name="no_backups_desc">برای شروع، نخستین پشتیبان خود را بسازید.</string>
+    <string name="last_backup_value">آخرین پشتیبان: %1$s</string>
+    <string name="back_up_now">همین حالا پشتیبان بگیرید</string>
+    <string name="no_matching_backups">هیچ پشتیبان منطبقی نیست</string>
+    <string name="no_matching_backups_desc">جست‌وجو یا پالایش‌ها را تنظیم کنید.</string>
+    <string name="clear_filters">پاک‌سازی پالایش‌ها</string>
+    <string name="snapshots">اسنپ‌شات‌ها</string>
+    <string name="snapshot_summary">%1$s · %2$s</string>
+    <string name="delete_snapshot">پاک کردن اسنپ‌شات</string>
+    <string name="delete_snapshot_description">پاک کردن اسنپ‌شات %1$s (%2$s)</string>
+    <string name="confirm_delete_snapshot">دیگر نمی‌توانید از این اسنپ‌شات بازیابی کنید.</string>
+    <string name="delete_snapshot_failed">نمی‌توان اسنپ‌شات را پاک کرد. دسترسی به مخزن را بررسی کنید و دوباره تلاش کنید.</string>
+    <string name="restore_snapshot">بازیابی اسنپ‌شات</string>
+    <string name="restore_snapshot_description">بازیابی اسنپ‌شات %1$s (%2$s)</string>
+    <string name="restore_snapshot_load_failed">بارگذاری اسنپ‌شات ناموفق بود</string>
+    <string name="restore_session_expired">کار بازیابی دیگر در دسترس نیست. اسنپ‌شات را دوباره انتخاب کنید.</string>
+    <string name="restore_cancel_description">بازیابی همین حالا متوقف شود؟ داده‌های بازیابی‌شده نگه داشته می‌شوند. مورد کنونی ممکن است فقط به‌صورت جزئی بازیابی شده باشد.</string>
+    <string name="restore_process_failed">بازیابی به‌طور غیرمنتظره متوقف شد. ممکن است برخی داده‌ها از پیش بازیابی شده باشند.</string>
+    <string name="restore_finished_with_errors">بازیابی با خطا پایان یافت</string>
+    <string name="restore_result_restored">بازیابی‌شده</string>
+    <string name="restore_result_skipped">ردشده</string>
+    <string name="restore_result_not_processed">پردازش‌نشده</string>
+    <string name="restore_skipped_count">%1$s · %2$d ردشده</string>
+    <string name="restore_result_counts">%1$s · %2$d ناموفق · %3$d ردشده</string>
+    <string name="backup_interrupted">پشتیبان‌گیری قطع شد</string>
+    <string name="backup_partial_failure">برخی موارد پشتیبان ناموفق بودند یا پردازش نشدند</string>
+    <string name="backup_start_failed">شروع پشتیبان‌گیری ناموفق بود</string>
+    <string name="restore_interrupted">بازیابی قطع شد</string>
+    <string name="restore_background_description">بازیابی در پس‌زمینه ادامه می‌یابد. برای بازگشت به پیشرفت، آگاه‌ساز را باز کنید.</string>
+    <string name="backup_restore_busy">یک پشتیبان‌گیری یا بازیابی در حال اجرا یا توقف است. پیش از شروع کار دیگر، منتظر اتمام آن بمانید.</string>
+    <string name="view_active_task">مشاهده کار کنونی</string>
+    <string name="detailed_app_data_selection">گزینه‌های داده گسترده</string>
+    <string name="detailed_app_data_selection_summary">نمایش گزینه‌های جداگانه برای داده داخلی، خارجی و افزوده برای هر برنامه در فهرست.</string>
+    <string name="backup_zygisk_guard_available">مسدودسازی اجرای برنامه در دسترس است\nمی‌توان از راه‌اندازی دوباره برنامه‌ها هنگام پشتیبان‌گیری جلوگیری کرد.</string>
+    <string name="backup_zygisk_guard_unavailable">مسدودسازی اجرای برنامه در دسترس نیست\nبرنامه‌ها ممکن است هنگام پشتیبان‌گیری دوباره راه‌اندازی شوند.</string>
+    <string name="backup_affected_apps">برنامه‌های تحت تأثیر</string>
+    <string name="copy_full_snapshot_id">رونوشت شناسه کامل</string>
+    <string name="backup_archive_dirty_data">بایگانی‌های تأییدنشده دور انداخته شدند. برنامه‌های تحت تأثیر را ببندید و دوباره تلاش کنید.</string>
+    <string name="backup_rustic_dirty_data">اسنپ‌شات ذخیره‌شده ممکن است داده‌های ناسازگار داشته باشد. پیش از بازیابی دوباره پشتیبان بگیرید.</string>
+    <string name="zygisk_guard_module_name" tools:ignore="UnusedResources">محافظ Zygisk %1$s</string>
+    <string name="zygisk_guard_module_description" tools:ignore="UnusedResources">به‌طور موقت از راه‌اندازی دوباره برنامه‌ها هنگام پشتیبان‌گیری یا بازیابی جلوگیری می‌کند. نیاز به Zygisk دارد.</string>
+    <string name="zygisk_guard_module_unsupported_android" tools:ignore="UnusedResources">اندروید ۷.۰ یا بالاتر لازم است.</string>
+    <string name="zygisk_guard_module_unsupported_arch" tools:ignore="UnusedResources">معماری دستگاه پشتیبانی‌نشده</string>
+    <string name="zygisk_guard_module_missing_libraries" tools:ignore="UnusedResources">بسته ناقص: پرونده‌های ماژول Zygisk موجود نیست.</string>
+    <string name="zygisk_guard_module_update_failed" tools:ignore="UnusedResources">به‌روزرسانی فراداده ماژول (module.prop) ناموفق بود.</string>
+    <string name="zygisk_guard_module_enable_zygisk" tools:ignore="UnusedResources">پیش از راه‌اندازی دوباره، مطمئن شوید Zygisk (یا یک ماژول سازگار Zygisk) روشن است.</string>
+    <string name="zygisk_guard_module_session_locks" tools:ignore="UnusedResources">مسدودسازی اجرا فقط هنگام پشتیبان‌گیری یا بازیابی فعال است و پس از اتمام یا راه‌اندازی دوباره به‌طور خودکار پاک می‌شود.</string>
 </resources>
