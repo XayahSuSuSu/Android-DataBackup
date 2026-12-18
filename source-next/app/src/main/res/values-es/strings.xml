@@ -124,7 +124,7 @@
     <string name="reset_restore_list_desc">Anula la selección tras restaurar</string>
     <string name="reset_backup_list_desc">Deshace la selección actual tras respaldar</string>
     <string name="reset_restore_list">Restablecer lista de restauración</string>
-    <string name="compatible_mode_desc" tools:ignore="TypographyDashes">Utilizar «|» en vez de un parámetro para la entrada de datos en «tar». Cámbialo cuando veas errores como «tar: zstd -r -T0 --ultra -1 -q --priority=rt: No se puede ejecutar: no existe el archivo o carpeta»</string>
+    <string name="compatible_mode_desc" tools:ignore="TypographyDashes">Utilizar conducto, «|», en vez de un parámetro para la entrada de datos en «tar». Cámbialo cuando veas errores como «tar: zstd -r -T0 --ultra -1 -q --priority=rt: No se puede ejecutar: no existe el archivo o carpeta»</string>
     <string name="clean_restoring">Limpiar antes de restaurar</string>
     <string name="confirm_delete_selected_restoring_items">¿Borrar los elementos seleccionados de la base de datos y de los archivos locales?</string>
     <string name="custom_storage">Almacenamiento personalizado</string>
@@ -528,7 +528,7 @@
     <string name="anonymous_repository">Repositorio anónimo</string>
     <string name="waiting_to_start">Esperando inicio</string>
     <string name="no_snapshot_yet">Todavía no hay instantáneas</string>
-    <string name="save_backup_failed">No se pudo guardar la copia de seguridad.</string>
+    <string name="save_backup_failed">No se pudo guardar la copia de respaldo.</string>
     <string name="all">Todo</string>
     <string name="no_backups">Ninguna copia de seguridad todavía</string>
     <string name="no_backups_desc">Crear tu primera copia de seguridad para empezar.</string>
@@ -566,4 +566,18 @@
     <string name="view_active_task">Ver tarea actual</string>
     <string name="detailed_app_data_selection">Opciones de datos ampliadas</string>
     <string name="detailed_app_data_selection_summary">Muestre opciones separadas para datos internos, externos y adicionales para cada aplicación en la lista.</string>
+    <string name="backup_zygisk_guard_available">Posibilidad de bloquear el inicio de aplicaciones\nSe puede evitar que las aplicaciones se reinicien durante la copia de respaldo.</string>
+    <string name="backup_zygisk_guard_unavailable">No es posible bloquear el inicio de aplicaciones.\nEs posible que las aplicaciones se reinicien durante la copia de respaldo.</string>
+    <string name="backup_affected_apps">Aplicaciones afectadas</string>
+    <string name="copy_full_snapshot_id">Copiar ID completo</string>
+    <string name="backup_archive_dirty_data">Se descartaron los archivos no verificados. Cierra las aplicaciones afectadas y vuelve a intentarlo.</string>
+    <string name="backup_rustic_dirty_data">La instantánea guardada puede contener datos inconsistentes. Realice una nueva copia de respaldo antes de restaurar.</string>
+    <string name="zygisk_guard_module_name" tools:ignore="UnusedResources">%1$s Zygisk Guard</string>
+    <string name="zygisk_guard_module_description" tools:ignore="UnusedResources">Impide temporalmente que las aplicaciones se reinicien durante la copia de respaldo o la restauración. Requiere Zygisk.</string>
+    <string name="zygisk_guard_module_unsupported_android" tools:ignore="UnusedResources">Se requiere Android 7.0 o posterior.</string>
+    <string name="zygisk_guard_module_unsupported_arch" tools:ignore="UnusedResources">Arquitectura de dispositivo no compatible</string>
+    <string name="zygisk_guard_module_missing_libraries" tools:ignore="UnusedResources">Paquete incompleto: faltan archivos del módulo Zygisk.</string>
+    <string name="zygisk_guard_module_update_failed" tools:ignore="UnusedResources">No se pudo actualizar los metadatos del módulo (module.prop).</string>
+    <string name="zygisk_guard_module_enable_zygisk" tools:ignore="UnusedResources">Asegúrate de que Zygisk (o un módulo de Zygisk compatible) esté habilitado antes de reiniciar.</string>
+    <string name="zygisk_guard_module_session_locks" tools:ignore="UnusedResources">El bloqueo de inicio solo está activo durante la copia de respaldo o la restauración, y se elimina automáticamente al finalizar el proceso o tras un reinicio.</string>
 </resources>
