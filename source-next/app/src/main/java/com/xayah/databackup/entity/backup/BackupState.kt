@@ -85,6 +85,7 @@ data class BackupState(
     val result: BackupResult = BackupResult(),
     // Null until the first check. Once false, it stays false for this backup, even after a retry.
     val isZygiskGuardAvailable: Boolean? = null,
+    val snapshotRead: BackupEvent.SnapshotRead? = null,
     val currentAppIndex: Int = -1,
     val totalAppWeightBytes: Long = 0L,
     val processedAppWeightBytes: Double = 0.0,
@@ -174,7 +175,12 @@ fun BackupState.reduce(event: BackupEvent): BackupState {
     }
     return when (event) {
         is BackupEvent.ZygiskGuardChecked -> copy(isZygiskGuardAvailable = isZygiskGuardAvailable != false && event.isAvailable)
-        is BackupEvent.StageChanged -> copy(stage = event.stage)
+        is BackupEvent.StageChanged -> if (event.stage == BackupStage.RetrySnapshot) {
+            copy(stage = event.stage, snapshotRead = null, bytes = 0L, speed = 0L, progress = 0f)
+        } else {
+            copy(stage = event.stage)
+        }
+        is BackupEvent.SnapshotRead -> copy(snapshotRead = event)
         is BackupEvent.Progress -> copy(
             bytes = event.bytes.coerceAtLeast(0),
             speed = event.speed.coerceAtLeast(0),
@@ -184,7 +190,7 @@ fun BackupState.reduce(event: BackupEvent): BackupState {
                 progress
             }
         )
-        is BackupEvent.SnapshotCreated -> copy(result = result.copy(snapshotId = event.id))
+        is BackupEvent.SnapshotCreated -> copy(result = result.copy(snapshotId = event.id), speed = 0L)
         is BackupEvent.CategoryStarted -> copy(categoryProgress = categoryProgress.map {
             if (it.category == event.category) {
                 it.copy(outcome = BackupOutcome.Running)
@@ -296,6 +302,7 @@ private fun BackupState.updateApp(index: Int, updatedApp: BackupAppProgress): Ba
 
 fun BackupState.finish(status: BackupStatus): BackupState = copy(
     status = status,
+    snapshotRead = null,
     progress = if (status == BackupStatus.Completed) {
         1f
     } else {
@@ -396,7 +403,8 @@ fun BackupState.calculateOverallProgressPercent(): Int {
     if (status == BackupStatus.Completed) {
         return MAX_PROGRESS_PERCENT
     }
-    val maximum = if (isActive) MAX_ACTIVE_PROGRESS_PERCENT else MAX_PROGRESS_PERCENT
+    val hasNoSnapshot = backendType == BackupBackendType.Rustic && result.snapshotId.isBlank()
+    val maximum = if (isActive || hasNoSnapshot) MAX_ACTIVE_PROGRESS_PERCENT else MAX_PROGRESS_PERCENT
     return (calculateOverallProgress() * MAX_PROGRESS_PERCENT).toInt().coerceIn(MIN_PROGRESS_PERCENT, maximum)
 }
 

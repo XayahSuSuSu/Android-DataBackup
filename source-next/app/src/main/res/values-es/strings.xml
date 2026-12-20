@@ -566,8 +566,10 @@
     <string name="view_active_task">Ver tarea actual</string>
     <string name="detailed_app_data_selection">Opciones de datos ampliadas</string>
     <string name="detailed_app_data_selection_summary">Muestre opciones separadas para datos internos, externos y adicionales para cada aplicación en la lista.</string>
-    <string name="backup_zygisk_guard_available">Posibilidad de bloquear el inicio de aplicaciones\nSe puede evitar que las aplicaciones se reinicien durante la copia de respaldo.</string>
-    <string name="backup_zygisk_guard_unavailable">No es posible bloquear el inicio de aplicaciones.\nEs posible que las aplicaciones se reinicien durante la copia de respaldo.</string>
+    <string name="backup_zygisk_guard_available_title">Posibilidad de bloquear el inicio de aplicaciones</string>
+    <string name="backup_zygisk_guard_available_desc">Se puede evitar que las aplicaciones se reinicien durante la copia de respaldo.</string>
+    <string name="backup_zygisk_guard_unavailable_title">No es posible bloquear el inicio de aplicaciones.</string>
+    <string name="backup_zygisk_guard_unavailable_desc">Es posible que las aplicaciones se reinicien durante la copia de respaldo.</string>
     <string name="backup_affected_apps">Aplicaciones afectadas</string>
     <string name="copy_full_snapshot_id">Copiar ID completo</string>
     <string name="backup_archive_dirty_data">Se descartaron los archivos no verificados. Cierra las aplicaciones afectadas y vuelve a intentarlo.</string>

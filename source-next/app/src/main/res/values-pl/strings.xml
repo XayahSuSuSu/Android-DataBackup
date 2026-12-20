@@ -566,12 +566,14 @@
     <string name="restore_interrupted">Przywracanie przerwane</string>
     <string name="detailed_app_data_selection_summary">Dla każdej aplikacji na liście wyświetl osobne opcje dotyczące danych wewnętrznych, zewnętrznych oraz dodatkowych.</string>
     <string name="detailed_app_data_selection">Rozszerzone opcje danych</string>
-    <string name="backup_zygisk_guard_unavailable">Blokowanie uruchamiania aplikacji jest niedostępne.\nPodczas tworzenia kopii zapasowej aplikacje mogą zostać uruchomione ponownie.</string>
+    <string name="backup_zygisk_guard_unavailable_title">Blokowanie uruchamiania aplikacji jest niedostępne.</string>
+    <string name="backup_zygisk_guard_unavailable_desc">Podczas tworzenia kopii zapasowej aplikacje mogą zostać uruchomione ponownie.</string>
     <string name="backup_affected_apps">Aplikacje, których to dotyczy</string>
     <string name="copy_full_snapshot_id">Skopiuj pełny identyfikator</string>
     <string name="backup_archive_dirty_data">Niezweryfikowane archiwa zostały odrzucone. Zamknij odpowiednie aplikacje i spróbuj ponownie.</string>
     <string name="backup_rustic_dirty_data">Pominięto aplikacje, których danych nie udało się zweryfikować. Zamknij je i spróbuj ponownie.</string>
-    <string name="backup_zygisk_guard_available">Możliwość blokowania uruchamiania aplikacji\nMożna zapobiec ponownemu uruchamianiu aplikacji podczas tworzenia kopii zapasowej.</string>
+    <string name="backup_zygisk_guard_available_title">Możliwość blokowania uruchamiania aplikacji</string>
+    <string name="backup_zygisk_guard_available_desc">Można zapobiec ponownemu uruchamianiu aplikacji podczas tworzenia kopii zapasowej.</string>
     <string name="zygisk_guard_module_name" tools:ignore="UnusedResources">Strażnik Zygisk %1$s</string>
     <string name="zygisk_guard_module_description" tools:ignore="UnusedResources">Chwilowo zapobiega ponownemu uruchamianiu aplikacji podczas tworzenia lub przywracania kopii zapasowej. Wymaga narzędzia Zygisk.</string>
     <string name="zygisk_guard_module_unsupported_android" tools:ignore="UnusedResources">Wymagany jest system Android 7.0 lub nowszy.</string>

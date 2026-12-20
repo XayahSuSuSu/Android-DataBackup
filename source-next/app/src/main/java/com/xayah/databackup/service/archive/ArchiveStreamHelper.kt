@@ -7,7 +7,7 @@ import android.system.OsConstants
 import android.system.StructPollfd
 import com.github.luben.zstd.ZstdInputStream
 import com.github.luben.zstd.ZstdOutputStream
-import com.xayah.databackup.rootservice.ICallback
+import com.xayah.databackup.rootservice.IArchiveBackupCallback
 import com.xayah.databackup.util.PathHelper.TMP_FIFO_PREFIX
 import com.xayah.databackup.util.PathHelper.TMP_STDERR_PREFIX
 import com.xayah.databackup.util.PathHelper.TMP_SUFFIX
@@ -51,7 +51,7 @@ internal object ArchiveStreamHelper {
     suspend fun packageAndCompress(
         outputPath: String,
         workDir: File,
-        callback: ICallback? = null,
+        callback: IArchiveBackupCallback? = null,
         vararg inputArgs: String,
     ): Pair<Int, String> = withContext(Dispatchers.IO) {
         val operationContext = currentCoroutineContext()
@@ -125,7 +125,14 @@ internal object ArchiveStreamHelper {
         null
     }
 
-    private suspend fun compress(input: InputStream, archive: File, workDir: File, inputArgs: Array<out String>, level: Int, callback: ICallback?) {
+    private suspend fun compress(
+        input: InputStream,
+        archive: File,
+        workDir: File,
+        inputArgs: Array<out String>,
+        level: Int,
+        callback: IArchiveBackupCallback?,
+    ) {
         val tarBytes = AtomicLong()
         val estimatedTarBytes = AtomicLong()
         var previousArchiveBytes = 0L

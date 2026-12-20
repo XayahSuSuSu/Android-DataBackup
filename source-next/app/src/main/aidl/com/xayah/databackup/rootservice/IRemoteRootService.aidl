@@ -5,8 +5,9 @@ import com.xayah.databackup.parcelables.BytesParcelable;
 import com.xayah.databackup.parcelables.FilePathParcelable;
 import com.xayah.databackup.parcelables.StatFsParcelable;
 import com.xayah.databackup.rootservice.IApkInstallerConnection;
-import com.xayah.databackup.rootservice.ICallback;
+import com.xayah.databackup.rootservice.IArchiveBackupCallback;
 import com.xayah.databackup.rootservice.IRestoreCallback;
+import com.xayah.databackup.rootservice.IRusticBackupCallback;
 
 interface IRemoteRootService {
     void testConnection();
@@ -21,7 +22,7 @@ interface IRemoteRootService {
     void writeText(String path, in ParcelFileDescriptor pfd);
     long calculateTreeSize(String path);
     List<String> getPackageSourceDir(String packageName, int userId);
-    ArchiveOperationResultParcelable packageAndCompressArchive(String outputPath, in String[] inputArgs, ICallback callback);
+    ArchiveOperationResultParcelable packageAndCompressArchive(String outputPath, in String[] inputArgs, IArchiveBackupCallback callback);
     boolean mkdirs(String path);
     boolean exists(String path);
     boolean deleteRecursively(String path);
@@ -31,7 +32,7 @@ interface IRemoteRootService {
     void initRusticRepository(String repositoryPath, String password);
     boolean rusticRepositoryExists(String repositoryPath);
     void validateRusticRepository(String repositoryPath, String password);
-    ParcelFileDescriptor createRusticSnapshot(String repositoryPath, String password, in ParcelFileDescriptor sources, in List<String> tags, IBinder owner, ICallback callback);
+    ParcelFileDescriptor createRusticSnapshot(String repositoryPath, String password, in ParcelFileDescriptor sources, in List<String> tags, IRusticBackupCallback callback);
     ParcelFileDescriptor readRusticSnapshotTextFiles(String repositoryPath, String password, String snapshotId, in List<String> paths);
     ParcelFileDescriptor deleteRusticSnapshot(String repositoryPath, String password, String snapshotId);
     ParcelFileDescriptor listRusticSnapshots(String repositoryPath, String password);

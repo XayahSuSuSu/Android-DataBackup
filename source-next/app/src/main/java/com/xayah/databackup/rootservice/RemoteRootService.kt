@@ -461,8 +461,7 @@ object RemoteRootService {
                 if (!metadata.shared && (metadata.creatorUid < 0 || UserHandleHidden.getUserId(metadata.creatorUid) != userId)) {
                     continue
                 }
-                val bytes = config.marshall()
-                networks.add(BytesParcelable(bytes.size, bytes))
+                networks.add(BytesParcelable(config.marshall()))
             }
             requireWifiUser(userId)
             return networks
@@ -554,7 +553,7 @@ object RemoteRootService {
         override fun packageAndCompressArchive(
             outputPath: String,
             inputArgs: Array<String>,
-            callback: ICallback?,
+            callback: IArchiveBackupCallback?,
         ): ArchiveOperationResultParcelable = synchronized(mLock) {
             val workDir = File(PathHelper.getCacheDir("archive-backup", mContext.cacheDir), UUID.randomUUID().toString())
             check(workDir.mkdir()) { "Cannot create archive working directory" }
@@ -606,8 +605,7 @@ object RemoteRootService {
             password: String,
             sources: ParcelFileDescriptor,
             tags: List<String>,
-            owner: IBinder,
-            callback: ICallback?,
+            callback: IRusticBackupCallback,
         ): ParcelFileDescriptor {
             val (sourcePaths, guardedSources) = readFromParcel(sources) { parcel ->
                 val paths = buildMap {
@@ -623,7 +621,6 @@ object RemoteRootService {
                 sourcePaths = sourcePaths,
                 guardedSources = guardedSources,
                 tags = tags,
-                owner = owner,
                 callback = callback,
             )
             return writeToParcel(mContext) { parcel -> result.writeToParcel(parcel = parcel, flags = 0) }
@@ -635,8 +632,7 @@ object RemoteRootService {
             sourcePaths: Map<String, String>,
             guardedSources: List<RusticGuardedSourceParcelable>,
             tags: List<String>,
-            owner: IBinder,
-            callback: ICallback?,
+            callback: IRusticBackupCallback,
         ): RusticSnapshotResultParcelable {
             val (excludedAppSources, includedAppSources) = guardedSources.partition { it.mIsExcluded }
             val apkPaths = includedAppSources.filter { it.mIsApk }.mapTo(mutableSetOf()) { it.mSourcePath }
@@ -671,6 +667,7 @@ object RemoteRootService {
                 },
                 mGetFingerprint = { path -> NativeLib.snapshotDirectoryState(path) },
             )
+            val owner = callback.asBinder()
             val death = IBinder.DeathRecipient { guard.abort() }
             synchronized(mRusticSourceGuards) {
                 mRusticSourceGuards += guard
@@ -692,7 +689,7 @@ object RemoteRootService {
                         tags = tags,
                         callback = callback,
                         guardedPaths = includedAppSources.map { it.mSourcePath }.distinct(),
-                        lifecycleCallback = guard,
+                        lifecycleCallback = guard.observeReads(callback),
                     )
                 } catch (error: RuntimeException) {
                     if (error is CancellationException || guard.isAborted || guard.isRetryRequested.not()) {
@@ -1300,11 +1297,7 @@ object RemoteRootService {
     }
 
     suspend fun addNetworks(configs: List<WifiConfiguration>): IntArray {
-        val networks = mutableListOf<BytesParcelable>()
-        configs.forEach {
-            val bytes = it.marshall()
-            networks.add(BytesParcelable(bytes.size, bytes))
-        }
+        val networks = configs.map { BytesParcelable(it.marshall()) }
         return getService()?.addNetworks(networks) ?: intArrayOf()
     }
 
@@ -1341,7 +1334,7 @@ object RemoteRootService {
     suspend fun packageAndCompressArchive(
         outputPath: String,
         inputArgs: Array<String>,
-        callback: ICallback?,
+        callback: IArchiveBackupCallback?,
     ): ArchiveOperationResultParcelable = withContext(Dispatchers.IO) {
         requireService().packageAndCompressArchive(outputPath, inputArgs, callback)
     }
@@ -1380,7 +1373,7 @@ object RemoteRootService {
         sourcePaths: Map<String, String>,
         guardedSources: List<RusticGuardedSourceParcelable> = emptyList(),
         tags: List<String> = emptyList(),
-        callback: ICallback? = null,
+        callback: IRusticBackupCallback,
     ): RusticSnapshotResultParcelable = withContext(Dispatchers.IO) {
         val service = requireService()
         // Use file descriptors to avoid Binder transaction size limits.
@@ -1392,7 +1385,7 @@ object RemoteRootService {
             }
             parcel.writeTypedList(guardedSources)
         }
-        val result = sources.use { service.createRusticSnapshot(repositoryPath, password, it, tags, Binder(), callback) }
+        val result = sources.use { service.createRusticSnapshot(repositoryPath, password, it, tags, callback) }
         readFromParcel(pfd = result, block = RusticSnapshotResultParcelable.CREATOR::createFromParcel)
     }
 

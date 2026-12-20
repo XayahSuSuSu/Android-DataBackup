@@ -581,8 +581,10 @@
     <string name="view_active_task">View current task</string>
     <string name="detailed_app_data_selection">Extended data options</string>
     <string name="detailed_app_data_selection_summary">Show separate options for internal, external, and additional data for each app in the list.</string>
-    <string name="backup_zygisk_guard_available">App launch blocking available\nApps can be prevented from restarting during backup.</string>
-    <string name="backup_zygisk_guard_unavailable">App launch blocking unavailable\nApps may restart during backup.</string>
+    <string name="backup_zygisk_guard_available_title">App launch blocking available</string>
+    <string name="backup_zygisk_guard_available_desc">Apps can be prevented from restarting during backup.</string>
+    <string name="backup_zygisk_guard_unavailable_title">App launch blocking unavailable</string>
+    <string name="backup_zygisk_guard_unavailable_desc">Apps may restart during backup.</string>
     <string name="backup_affected_apps">Affected apps</string>
     <string name="copy_full_snapshot_id">Copy full ID</string>
     <string name="backup_archive_dirty_data">Unverified archives were discarded. Close the affected apps and retry.</string>
@@ -597,4 +599,6 @@
     <string name="zygisk_guard_module_update_failed" tools:ignore="UnusedResources">Failed to update module metadata (module.prop).</string>
     <string name="zygisk_guard_module_enable_zygisk" tools:ignore="UnusedResources">Make sure Zygisk (or a compatible Zygisk module) is enabled before rebooting.</string>
     <string name="zygisk_guard_module_session_locks" tools:ignore="UnusedResources">Launch blocking is only active during backup or restore and clears automatically when finished or after a reboot.</string>
+    <string name="backup_saving_snapshot">Saving snapshot…</string>
+    <string name="backup_retrying">Retrying backup…</string>
 </resources>

@@ -21,7 +21,6 @@ import kotlin.math.roundToInt
 
 internal data class RestoreCurrentApp(
     val title: String,
-    val status: RestoreRecordStatus,
     val currentPart: BackupSourceCategory?,
     val progress: Float,
 )
@@ -76,10 +75,8 @@ internal fun RestoreProcessState.toRestoreProcessUiState(): RestoreProcessUiStat
     ) * 100).roundToInt().toString(),
     isExpired = isExpired,
     items = items.filter { it.totalCount > 0 }.map { item ->
-        val currentApp = if (item.category == RestoreCategory.Apps && isActive) {
-            item.records.firstOrNull { it.status == RestoreRecordStatus.Processing }
-                ?: item.records.lastOrNull { it.status != RestoreRecordStatus.Pending && it.status != RestoreRecordStatus.NotProcessed }
-                ?: item.records.firstOrNull()
+        val currentApp = if (isActive && item.category == RestoreCategory.Apps && item.status == RestoreItemStatus.Processing) {
+            item.records.firstOrNull { it.status == RestoreRecordStatus.Processing }?.toCurrentApp()
         } else {
             null
         }
@@ -91,21 +88,18 @@ internal fun RestoreProcessState.toRestoreProcessUiState(): RestoreProcessUiStat
             failedCount = item.failedCount,
             status = item.status,
             progress = calculateRestoreProgress(item.completedCount.toLong(), item.totalCount.toLong()).toFloat(),
-            currentApp = currentApp?.toCurrentApp(),
+            currentApp = currentApp,
         )
     },
 )
 
 private fun RestoreRecordResult.toCurrentApp(): RestoreCurrentApp = RestoreCurrentApp(
     title = title,
-    status = status,
-    currentPart = (parts.entries.firstOrNull { it.value == RestoreRecordStatus.Processing }
-        ?: parts.entries.lastOrNull { it.value != RestoreRecordStatus.Pending && it.value != RestoreRecordStatus.NotProcessed }
-        ?: parts.entries.firstOrNull())?.key,
-    progress = when {
-        status == RestoreRecordStatus.Restored || status == RestoreRecordStatus.Skipped -> 1f
-        parts.isEmpty() -> 0f
-        else -> parts.values.count {
+    currentPart = parts.entries.firstOrNull { it.value == RestoreRecordStatus.Processing }?.key,
+    progress = if (parts.isEmpty()) {
+        0f
+    } else {
+        parts.values.count {
             it == RestoreRecordStatus.Restored || it == RestoreRecordStatus.Skipped ||
                 it == RestoreRecordStatus.Failed || it == RestoreRecordStatus.Interrupted
         }.toFloat() / parts.size

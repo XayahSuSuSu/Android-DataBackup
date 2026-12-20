@@ -566,8 +566,10 @@
     <string name="view_active_task">Bekijk huidige taak</string>
     <string name="detailed_app_data_selection">Uitgebreide gegevensopties</string>
     <string name="detailed_app_data_selection_summary">Toon losse opties voor interne, externe en extra gegevens voor elke app in de lijst.</string>
-    <string name="backup_zygisk_guard_available">App opstart blokkeren beschikbaar\nHet kan voorkomen worden dat apps opnieuw opstarten tijdens back-up.</string>
-    <string name="backup_zygisk_guard_unavailable">App opstart blokkeren niet beschikbaar\nApps kunnen tijdens een back-up herstarten.</string>
+    <string name="backup_zygisk_guard_available_title">App opstart blokkeren beschikbaar</string>
+    <string name="backup_zygisk_guard_available_desc">Het kan voorkomen worden dat apps opnieuw opstarten tijdens back-up.</string>
+    <string name="backup_zygisk_guard_unavailable_title">App opstart blokkeren niet beschikbaar</string>
+    <string name="backup_zygisk_guard_unavailable_desc">Apps kunnen tijdens een back-up herstarten.</string>
     <string name="backup_affected_apps">Getroffen apps</string>
     <string name="copy_full_snapshot_id">Kopieer volledig ID</string>
     <string name="backup_archive_dirty_data">Ongeverifieerde archieven zijn weggegooid. Sluit de getroffen apps en probeer opnieuw.</string>

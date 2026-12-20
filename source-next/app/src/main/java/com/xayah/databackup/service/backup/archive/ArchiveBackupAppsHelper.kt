@@ -9,7 +9,7 @@ import com.xayah.databackup.entity.backup.BackupSourceCategory
 import com.xayah.databackup.entity.backup.STATUS_DIRTY_DATA
 import com.xayah.databackup.entity.backup.STATUS_ERROR
 import com.xayah.databackup.parcelables.ArchiveOperationResultParcelable
-import com.xayah.databackup.rootservice.ICallback
+import com.xayah.databackup.rootservice.IArchiveBackupCallback
 import com.xayah.databackup.rootservice.RemoteRootService
 import com.xayah.databackup.service.backup.BackupAppSourceHelper
 import com.xayah.databackup.util.LogHelper
@@ -114,14 +114,14 @@ class ArchiveBackupAppsHelper(private val mSourceHelper: BackupAppSourceHelper) 
         part: BackupSourceCategory,
         index: Int,
         onEvent: (BackupEvent) -> Unit,
-        write: suspend (ICallback) -> ArchiveOperationResultParcelable?,
+        write: suspend (IArchiveBackupCallback) -> ArchiveOperationResultParcelable?,
     ): Boolean {
         currentCoroutineContext().ensureActive()
         val running = BackupEvent.PartChanged(key = app.pkgUserKey, category = part, index = index, outcome = BackupOutcome.Running)
         onEvent(running)
         var bytes = 0L
         val result = runCatching {
-            write(object : ICallback.Stub() {
+            write(object : IArchiveBackupCallback.Stub() {
                 override fun onProgress(bytesWritten: Long, speed: Long, progress: Float) {
                     bytes = bytesWritten
                     onEvent(running.copy(bytes = bytesWritten, speed = speed, progress = progress))
@@ -153,7 +153,7 @@ class ArchiveBackupAppsHelper(private val mSourceHelper: BackupAppSourceHelper) 
         return outcome == BackupOutcome.Failed
     }
 
-    private suspend fun backupApk(app: App, outputPath: String, callback: ICallback): ArchiveOperationResultParcelable {
+    private suspend fun backupApk(app: App, outputPath: String, callback: IArchiveBackupCallback): ArchiveOperationResultParcelable {
         val inputs = RemoteRootService.getPackageSourceDir(app.packageName, app.userId)
         check(inputs.isNotEmpty()) { "Failed to get APK sources" }
         check(RemoteRootService.mkdirs(PathHelper.getParentPath(outputPath))) { "Cannot create archive directory" }

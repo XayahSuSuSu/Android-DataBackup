@@ -47,10 +47,11 @@ Design constraints:
 - **Opt-ins**: declare experimental API opt-ins in module Gradle `compilerOptions`, not source-level `@OptIn`.
 - **Naming**: `mFoo` for stored instance dependencies/internal held objects; `_foo` for mutable Flow backing fields; boolean names as predicates (`is`/`has`/`can`); descriptive verb prefixes (`get`, `load`, `read`, `serialize`/`deserialize`, `start`/`restore`, `validate`, `toXxx`); Compose UI functions as `PascalCase` noun phrases named for domain scope; Android snake_case for resources.
 - **Error handling & logging**: prefer `runCatching` over `try/catch` when equivalent (always rethrow `CancellationException` before fallback; keep `try/finally` for cleanup and `try/catch` for distinct exception types). Use class/object `TAG` + `LogHelper`; never log repository passwords, private records, or full restore requests.
+- **AIDL**: keep each method declaration on a single line (exempt from the 150-character line width limit).
 - Follow upstream/source conventions for Rust, AOSP stubs, vendored libraries, and generated code.
 
 ## Compatibility & Native
-- Preserve configuration keys, JSON/enum wire names, manifest versions, directory layouts, Room schemas, snapshot IDs, and AIDL/parcel contracts. Pin wire names explicitly when renaming serialized properties.
+- Preserve configuration keys, JSON/enum wire names, manifest versions, directory layouts, Room schemas, and snapshot IDs. Pin wire names explicitly when renaming serialized properties.
 - Preserve restore order, user IDs, partial failure handling, ownership/permission/SELinux repair, and cleanup on both success and failure.
 - For JNI changes, update Kotlin declarations, JNI exported symbols/class descriptors, linker export maps (kept as linker dependencies for incremental relinks), call sites, and JNI tests together.
 

@@ -112,10 +112,8 @@ class RusticBackupHelper(
         }
 
         private suspend fun collectSources(): RusticBackupSources {
-            if (mExcludedAppKeys.isNotEmpty()) {
-                mOnEvent(BackupEvent.Progress(bytes = 0L, speed = 0L, progress = 0f))
-            }
-            mOnEvent(BackupEvent.StageChanged(BackupStage.CollectSources))
+            val stage = if (mExcludedAppKeys.isEmpty()) BackupStage.CollectSources else BackupStage.RetrySnapshot
+            mOnEvent(BackupEvent.StageChanged(stage))
             val remainingSelection = mSelection.copy(apps = mSelection.apps?.filterNot { it.pkgUserKey in mExcludedAppKeys })
             return mSourceHelper.collectSources(
                 selection = remainingSelection,
@@ -136,12 +134,21 @@ class RusticBackupHelper(
                 mOnEvent(BackupEvent.ZygiskGuardChecked(RemoteRootService.isZygiskGuardAvailable()))
             }
             mOnEvent(BackupEvent.StageChanged(BackupStage.WriteBackup))
+            val reads = RusticAppReads(apps = sources.apps, mOnEvent = mOnEvent)
+            // All selected categories are written in the same snapshot and finish together.
+            for (item in mInitialState.categoryProgress) {
+                if (item.isSelected && item.totalCount > 0) {
+                    mOnEvent(BackupEvent.CategoryStarted(item.category))
+                }
+            }
             val snapshotResult = mRusticRepo.createSnapshot(
                 repositoryPath = mRepositoryPath,
                 password = mPassword,
                 sourcePaths = sources.sourcePaths,
                 tags = RusticSnapshot.createBackupTags(mSelection.config.uuidString),
                 guardedSources = includedAppSources + mExcludedAppSources,
+                onSourceChanged = reads::onSourceChanged,
+                onCommitting = reads::onCommitting,
             ) { bytes, speed, progress ->
                 mOnEvent(BackupEvent.Progress(bytes = bytes, speed = speed, progress = progress))
             }
@@ -277,6 +284,66 @@ internal fun getPartResult(
             } else {
                 "App excluded because an application source failed."
             },
+        )
+    }
+}
+
+// One tracker per attempt. Readers can overlap and one APK may belong to several Android users.
+class RusticAppReads(apps: List<BackupAppSources>, private val mOnEvent: (BackupEvent) -> Unit) {
+    private class AppRead(val key: String, val total: Int) {
+        var remaining = total
+    }
+
+    private class Source(val category: BackupSourceCategory) {
+        val owners = mutableListOf<AppRead>()
+    }
+
+    private val mSources = mutableMapOf<String, Source>()
+    private val mActive = linkedMapOf<String, Source>()
+    private var mReadCount = 0
+
+    init {
+        for (app in apps) {
+            val paths = app.included.distinctBy { it.path }
+            val owner = AppRead(key = app.key, total = paths.size)
+            for ((path1, category) in paths) {
+                mSources.getOrPut(path1) { Source(category) }.owners.add(owner)
+            }
+        }
+    }
+
+    @Synchronized
+    fun onSourceChanged(path: String, isReading: Boolean) {
+        if (isReading) {
+            mActive[path] = mSources[path] ?: return
+        } else {
+            val source = mActive.remove(path) ?: return
+            mSources.remove(path)
+            for (owner in source.owners) {
+                owner.remaining--
+                if (owner.remaining == 0) {
+                    mReadCount++
+                }
+            }
+        }
+        reportProgress()
+    }
+
+    @Synchronized
+    fun onCommitting() {
+        mOnEvent(BackupEvent.SnapshotRead(readCount = mReadCount, isCommitting = true))
+    }
+
+    private fun reportProgress() {
+        val source = mActive.values.lastOrNull()
+        val app = source?.owners?.first()
+        mOnEvent(
+            BackupEvent.SnapshotRead(
+                readCount = mReadCount,
+                appKey = app?.key,
+                category = source?.category,
+                appProgress = if (app == null) 0f else (app.total - app.remaining).toFloat() / app.total,
+            )
         )
     }
 }

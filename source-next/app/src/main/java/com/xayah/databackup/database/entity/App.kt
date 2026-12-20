@@ -1,7 +1,6 @@
 package com.xayah.databackup.database.entity
 
 import android.content.pm.ApplicationInfo
-import android.os.Build
 import android.os.Parcel
 import android.os.Parcelable
 import androidx.compose.ui.state.ToggleableState
@@ -62,11 +61,7 @@ data class AppInfo(
     constructor(parcel: Parcel) : this(
         packageName = parcel.readString() ?: "",
         userId = parcel.readInt(),
-        info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            parcel.readParcelable(Info.CREATOR::class.java.classLoader, Info::class.java)
-        } else {
-            parcel.readParcelable(Info.CREATOR::class.java.classLoader)
-        } ?: Info(),
+        info = Info.CREATOR.createFromParcel(parcel),
     )
 
     override fun describeContents(): Int = 0
@@ -74,7 +69,7 @@ data class AppInfo(
     override fun writeToParcel(dest: Parcel, flags: Int) {
         dest.writeString(packageName)
         dest.writeInt(userId)
-        dest.writeParcelable(info, flags)
+        info.writeToParcel(dest = dest, flags = flags)
     }
 
     companion object CREATOR : Parcelable.Creator<AppInfo> {
@@ -96,11 +91,7 @@ data class AppStorage(
     constructor(parcel: Parcel) : this(
         packageName = parcel.readString() ?: "",
         userId = parcel.readInt(),
-        storage = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            parcel.readParcelable(Storage.CREATOR::class.java.classLoader, Storage::class.java)
-        } else {
-            parcel.readParcelable(Storage.CREATOR::class.java.classLoader)
-        } ?: Storage(),
+        storage = Storage.CREATOR.createFromParcel(parcel),
     )
 
     override fun describeContents(): Int = 0
@@ -108,7 +99,7 @@ data class AppStorage(
     override fun writeToParcel(dest: Parcel, flags: Int) {
         dest.writeString(packageName)
         dest.writeInt(userId)
-        dest.writeParcelable(storage, flags)
+        storage.writeToParcel(dest = dest, flags = flags)
     }
 
     companion object CREATOR : Parcelable.Creator<AppStorage> {

@@ -566,8 +566,10 @@
     <string name="view_active_task">Voir la tâche actuelle</string>
     <string name="detailed_app_data_selection">Options de données étendues</string>
     <string name="detailed_app_data_selection_summary">Afficher les options séparées pour les données internes, externes et supplémentaires pour chaque application dans la liste.</string>
-    <string name="backup_zygisk_guard_available">Arrêt de lancement de l\'application disponible\nLes applications peuvent être empêchées de redémarrer pendant la sauvegarde.</string>
-    <string name="backup_zygisk_guard_unavailable">Blocage du lancement de l\'application non disponible\nLes applications peuvent redémarrer pendant la sauvegarde.</string>
+    <string name="backup_zygisk_guard_available_title">Arrêt de lancement de l\'application disponible</string>
+    <string name="backup_zygisk_guard_available_desc">Les applications peuvent être empêchées de redémarrer pendant la sauvegarde.</string>
+    <string name="backup_zygisk_guard_unavailable_title">Blocage du lancement de l\'application non disponible</string>
+    <string name="backup_zygisk_guard_unavailable_desc">Les applications peuvent redémarrer pendant la sauvegarde.</string>
     <string name="backup_affected_apps">Applications touchées</string>
     <string name="copy_full_snapshot_id">Copier l\'id complet</string>
     <string name="backup_archive_dirty_data">Les archives non vérifiées ont été supprimées. Fermez les applications touchées et réessayez.</string>

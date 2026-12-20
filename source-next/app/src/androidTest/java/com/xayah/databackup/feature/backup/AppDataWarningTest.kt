@@ -3,10 +3,10 @@ package com.xayah.databackup.feature.backup
 import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
-import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.test.espresso.Espresso.pressBack
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.xayah.databackup.R
@@ -42,16 +42,21 @@ class AppDataWarningTest {
         compose.setContent {
             DataBackupTheme(dynamicColor = false) { BackupProcessContent(state, {}, {}) }
         }
-        compose.onNodeWithContentDescription(context.getString(R.string.backup_zygisk_guard_available)).assertDoesNotExist()
-        compose.onNodeWithContentDescription(context.getString(R.string.backup_zygisk_guard_unavailable)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.backup_zygisk_guard_available_title)).assertDoesNotExist()
+        compose.onNodeWithText(context.getString(R.string.backup_zygisk_guard_unavailable_title)).assertDoesNotExist()
     }
 
     private fun checkWarning(backend: BackupBackendType, isAvailable: Boolean, warning: Int) {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val zygiskGuardStatus = if (isAvailable) {
-            context.getString(R.string.backup_zygisk_guard_available)
+        val guardTitle = if (isAvailable) {
+            context.getString(R.string.backup_zygisk_guard_available_title)
         } else {
-            context.getString(R.string.backup_zygisk_guard_unavailable)
+            context.getString(R.string.backup_zygisk_guard_unavailable_title)
+        }
+        val guardBody = if (isAvailable) {
+            context.getString(R.string.backup_zygisk_guard_available_desc)
+        } else {
+            context.getString(R.string.backup_zygisk_guard_unavailable_desc)
         }
         val state = BackupProcessUiState(
             backendType = backend,
@@ -59,7 +64,11 @@ class AppDataWarningTest {
             overallProgress = "100",
             items = listOf(
                 BackupProcessItem(
-                    BackupCategory.Apps, 2, 2, 1, BackupOutcome.Failed, 1f,
+                    category = BackupCategory.Apps,
+                    totalCount = 2,
+                    completedCount = 2,
+                    outcome = BackupOutcome.Failed,
+                    progress = 1f,
                 )
             ),
             isZygiskGuardAvailable = isAvailable,
@@ -73,25 +82,26 @@ class AppDataWarningTest {
         val app = compose.onNodeWithText("Calendar", substring = true)
         val snapshot = compose.onNodeWithText(context.getString(R.string.snapshot_id), substring = true)
         val copyId = compose.onNodeWithText(context.getString(R.string.copy_full_snapshot_id))
-        notice.performScrollTo().assertIsDisplayed()
+        notice.assertIsDisplayed()
         app.assertDoesNotExist()
         snapshot.assertDoesNotExist()
         notice.performClick()
         app.assertIsDisplayed()
         compose.onNodeWithText("${context.getString(R.string.user)} 10 · ${context.getString(R.string.internal_data)}").assertIsDisplayed()
         if (backend == BackupBackendType.Rustic) {
-            compose.onNodeWithText("${context.getString(R.string.snapshot_id)} · aaaaaaaa").assertIsDisplayed()
+            snapshot.assertIsDisplayed()
+            compose.onNodeWithText("aaaaaaaa").assertIsDisplayed()
             compose.onNodeWithText("a".repeat(64), substring = true).assertDoesNotExist()
             copyId.assertIsDisplayed().assertHasClickAction()
         } else {
             snapshot.assertDoesNotExist()
             copyId.assertDoesNotExist()
         }
-        compose.onNodeWithText(context.getString(R.string.close)).performClick()
+        pressBack()
         app.assertDoesNotExist()
         compose.onNodeWithText(context.getString(R.string.failed)).performScrollTo().assertIsDisplayed()
-        compose.onNodeWithText(zygiskGuardStatus).assertDoesNotExist()
-        compose.onNodeWithContentDescription(zygiskGuardStatus).assertIsDisplayed().performClick()
-        compose.onNodeWithText(zygiskGuardStatus).assertIsDisplayed()
+        compose.onNodeWithText(guardBody).assertDoesNotExist()
+        compose.onNodeWithText(guardTitle).assertIsDisplayed().assertHasClickAction().performClick()
+        compose.onNodeWithText(guardBody).assertIsDisplayed()
     }
 }

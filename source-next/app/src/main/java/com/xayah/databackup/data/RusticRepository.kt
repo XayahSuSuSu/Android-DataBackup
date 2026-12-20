@@ -9,7 +9,7 @@ import com.xayah.databackup.entity.restore.RestoreSourceInfo
 import com.xayah.databackup.entity.restore.RestoreState
 import com.xayah.databackup.entity.rustic.RusticSnapshot
 import com.xayah.databackup.parcelables.RusticGuardedSourceParcelable
-import com.xayah.databackup.rootservice.ICallback
+import com.xayah.databackup.rootservice.IRusticBackupCallback
 import com.xayah.databackup.rootservice.RemoteRootService
 import com.xayah.databackup.service.restore.rustic.RusticRestoreMetadataHelper
 import com.xayah.databackup.util.PathHelper
@@ -108,6 +108,8 @@ class RusticRepository {
         sourcePaths: Map<String, String>,
         tags: List<String>,
         guardedSources: List<RusticGuardedSourceParcelable> = emptyList(),
+        onSourceChanged: (String, Boolean) -> Unit,
+        onCommitting: () -> Unit,
         onProgress: (Long, Long, Float) -> Unit,
     ): RusticSnapshotResult {
         val cachePath = PathHelper.getRusticSnapshotsCacheFile(PathHelper.getParentPath(repositoryPath))
@@ -120,10 +122,10 @@ class RusticRepository {
             sourcePaths = sourcePaths,
             guardedSources = guardedSources,
             tags = tags,
-            callback = object : ICallback.Stub() {
-                override fun onProgress(bytesWritten: Long, speed: Long, progress: Float) {
-                    onProgress(bytesWritten, speed, progress)
-                }
+            callback = object : IRusticBackupCallback.Stub() {
+                override fun onSourceChanged(sourcePath: String, isReading: Boolean) = onSourceChanged.invoke(sourcePath, isReading)
+                override fun onCommitting() = onCommitting.invoke()
+                override fun onProgress(bytesWritten: Long, speed: Long, progress: Float) = onProgress.invoke(bytesWritten, speed, progress)
             },
         )
         return RusticSnapshotResult(

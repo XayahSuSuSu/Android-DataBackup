@@ -29,20 +29,20 @@ val Long.formatToStorageSize: String
 
 val Long.formatToStorageSizePerSecond: String
     get() {
-        var unit = "Bytes/S"
+        var unit = "Bytes/s"
         var size = this.toFloat()
         val gb = UNIT.pow(3)
         val mb = UNIT.pow(2)
         val kb = UNIT
         if (this > gb) {
             size = this / gb
-            unit = "GB/S"
+            unit = "GB/s"
         } else if (this > mb) {
             size = this / mb
-            unit = "MB/S"
+            unit = "MB/s"
         } else if (this > kb) {
             size = this / kb
-            unit = "KB/S"
+            unit = "KB/s"
         }
         return if (size == 0F) "0.00 $unit" else "${DecimalFormat("#.00").format(size)} $unit"
     }

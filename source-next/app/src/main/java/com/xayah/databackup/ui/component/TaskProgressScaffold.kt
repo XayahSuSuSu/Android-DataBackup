@@ -3,6 +3,7 @@ package com.xayah.databackup.ui.component
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -20,6 +21,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
@@ -41,10 +43,12 @@ internal fun TaskProgressScaffold(
     isCanceling: Boolean,
     isTerminal: Boolean,
     isBackEnabled: Boolean,
-    notice: String,
     onBack: () -> Unit,
     onFinish: () -> Unit,
+    headerVisualState: TaskProgressVisualState = TaskProgressVisualState.Pending,
+    speedLabel: String? = null,
     actions: @Composable RowScope.() -> Unit = {},
+    notice: (@Composable () -> Unit)? = null,
     content: @Composable ColumnScope.() -> Unit,
 ) {
     // Consume system back even while navigation is blocked during startup or cleanup.
@@ -61,7 +65,10 @@ internal fun TaskProgressScaffold(
                 title = {},
                 navigationIcon = {
                     IconButton(onClick = onBack, enabled = isBackEnabled) {
-                        Icon(ImageVector.vectorResource(R.drawable.ic_arrow_left), stringResource(R.string.back))
+                        Icon(
+                            imageVector = ImageVector.vectorResource(R.drawable.ic_arrow_left),
+                            contentDescription = stringResource(R.string.back),
+                        )
                     }
                 },
                 actions = actions,
@@ -78,27 +85,34 @@ internal fun TaskProgressScaffold(
             TaskProgressHeader(
                 progress = overallProgress,
                 statusLabel = statusLabel,
+                speedLabel = speedLabel,
                 isLoading = isProcessing,
+                visualState = headerVisualState,
             )
             AnimatedVisibility(visible = isCanceling) {
                 InlineNotice(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 12.dp),
                     text = stringResource(R.string.wait_for_remaining_data_processing),
                     icon = ImageVector.vectorResource(R.drawable.ic_badge_info),
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 ) {
                     LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
                 }
             }
-            AnimatedVisibility(visible = notice.isNotEmpty()) {
-                InlineNotice(
+            AnimatedVisibility(visible = notice != null) {
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp),
-                    text = notice,
-                    icon = ImageVector.vectorResource(R.drawable.ic_circle_x),
-                )
+                        .padding(horizontal = 16.dp)
+                        .padding(bottom = 12.dp),
+                    propagateMinConstraints = true,
+                ) {
+                    notice?.invoke()
+                }
             }
             val scrollState = rememberScrollState()
             Column(
@@ -106,8 +120,8 @@ internal fun TaskProgressScaffold(
                     .weight(1f)
                     .verticalScroll(scrollState)
                     .verticalFadingEdges(scrollState)
-                    .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 content()
             }
@@ -115,8 +129,7 @@ internal fun TaskProgressScaffold(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp)
-                        .padding(top = 8.dp),
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Spacer(modifier = Modifier.weight(1f))

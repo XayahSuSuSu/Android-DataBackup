@@ -566,8 +566,10 @@
     <string name="view_active_task">查看目前工作</string>
     <string name="detailed_app_data_selection">擴展資料項目</string>
     <string name="detailed_app_data_selection_summary">在應用程式列表中，可為每個應用程式分別選擇內部資料、外部資料及額外資料。</string>
-    <string name="backup_zygisk_guard_available">應用程式啟動攔截可用\n備份期間可阻止應用程式重新啟動。</string>
-    <string name="backup_zygisk_guard_unavailable">應用程式啟動攔截不可用\n備份期間應用程式可能會重新啟動。</string>
+    <string name="backup_zygisk_guard_available_title">應用程式啟動攔截可用</string>
+    <string name="backup_zygisk_guard_available_desc">備份期間可阻止應用程式重新啟動。</string>
+    <string name="backup_zygisk_guard_unavailable_title">應用程式啟動攔截不可用</string>
+    <string name="backup_zygisk_guard_unavailable_desc">備份期間應用程式可能會重新啟動。</string>
     <string name="backup_affected_apps">受影響的應用程式</string>
     <string name="copy_full_snapshot_id">複製完整 ID</string>
     <string name="backup_archive_dirty_data">資料驗證失敗，已捨棄相關封存檔案。請關閉受影響的應用程式後重試。</string>
@@ -582,4 +584,6 @@
     <string name="zygisk_guard_module_update_failed">無法更新模組資訊（module.prop）。</string>
     <string name="zygisk_guard_module_enable_zygisk">請在重新啟動前確保已啟用 Zygisk（或已安裝兼容的 Zygisk 模組）。</string>
     <string name="zygisk_guard_module_session_locks">啟動攔截只會在備份或恢復期間暫時生效，工作結束或重新啟動後會自動解除。</string>
+    <string name="backup_saving_snapshot">正在提交快照……</string>
+    <string name="backup_retrying">正在重試備份……</string>
 </resources>

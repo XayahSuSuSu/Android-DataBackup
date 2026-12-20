@@ -7,6 +7,7 @@ import com.xayah.databackup.entity.BackupBackendType
 import com.xayah.databackup.entity.backup.BackupCategory
 import com.xayah.databackup.entity.backup.BackupOutcome
 import com.xayah.databackup.entity.backup.BackupSourceCategory
+import com.xayah.databackup.entity.backup.BackupStage
 import com.xayah.databackup.entity.backup.BackupState
 import com.xayah.databackup.entity.backup.BackupStatus
 import com.xayah.databackup.entity.backup.STATUS_DIRTY_DATA
@@ -31,14 +32,18 @@ internal data class BackupCurrentApp(
 internal data class BackupProcessItem(
     val category: BackupCategory,
     val totalCount: Int,
-    val availableCount: Int,
     val completedCount: Int,
     val outcome: BackupOutcome,
     val progress: Float,
     val currentApp: BackupCurrentApp? = null,
 )
 
-internal data class DirtyAppData(val label: String, val userId: Int, val categories: List<BackupSourceCategory>)
+internal data class DirtyAppData(
+    val label: String,
+    val userId: Int,
+    val categories: List<BackupSourceCategory>,
+    val packageName: String = "",
+)
 
 internal data class BackupProcessUiState(
     val backendType: BackupBackendType,
@@ -48,6 +53,9 @@ internal data class BackupProcessUiState(
     val isZygiskGuardAvailable: Boolean? = null,
     val dirtyApps: List<DirtyAppData> = emptyList(),
     val snapshotId: String = "",
+    val speed: Long = 0L,
+    val isCommitting: Boolean = false,
+    val isRetrying: Boolean = false,
 ) {
     val isProcessing: Boolean get() = status == BackupStatus.Pending || status == BackupStatus.Running
     val isCanceling: Boolean get() = status == BackupStatus.Canceling
@@ -72,24 +80,28 @@ internal class BackupProcessViewModel(private val mProcessRepo: BackupProcessRep
 }
 
 internal fun BackupState.toBackupProcessUiState(): BackupProcessUiState {
-    val isArchive = backendType == BackupBackendType.Archive
     val appsCategory = categoryProgress.firstOrNull { it.category == BackupCategory.Apps }
-    val currentApp = if (isArchive && status == BackupStatus.Running && appsCategory?.outcome == BackupOutcome.Running) {
-        val activeApp = appsProgress.getOrNull(currentAppIndex) ?: appsProgress.firstOrNull()
-        activeApp?.let { app ->
-            val currentPart = app.parts.firstOrNull { it.outcome == BackupOutcome.Running }
-                ?: app.parts.lastOrNull { it.outcome != BackupOutcome.Pending && it.outcome != BackupOutcome.Unprocessed }
-                ?: app.parts.firstOrNull()
-            BackupCurrentApp(
-                packageName = app.packageName,
-                userId = app.userId,
-                label = app.label,
-                currentPart = currentPart?.category,
-                progress = app.calculateProgress(),
-            )
-        }
-    } else {
-        null
+    val isBackingUpApps = status == BackupStatus.Running && appsCategory?.outcome == BackupOutcome.Running
+    val read = snapshotRead?.takeIf { isBackingUpApps }
+    val activeApp = when {
+        isBackingUpApps.not() -> null
+        backendType == BackupBackendType.Archive -> appsProgress.getOrNull(currentAppIndex) ?: appsProgress.firstOrNull()
+        read?.appKey != null -> appsProgress.firstOrNull { it.key == read.appKey }
+        else -> null
+    }
+    val runningPart = activeApp?.parts?.firstOrNull { it.outcome == BackupOutcome.Running }
+    val currentApp = activeApp?.let { app ->
+        val currentPart = read?.category
+            ?: runningPart?.category
+            ?: app.parts.lastOrNull { it.outcome != BackupOutcome.Pending && it.outcome != BackupOutcome.Unprocessed }?.category
+            ?: app.parts.firstOrNull()?.category
+        BackupCurrentApp(
+            packageName = app.packageName,
+            userId = app.userId,
+            label = app.label,
+            currentPart = currentPart,
+            progress = read?.appProgress ?: app.calculateProgress(),
+        )
     }
     return BackupProcessUiState(
         backendType = backendType,
@@ -97,6 +109,12 @@ internal fun BackupState.toBackupProcessUiState(): BackupProcessUiState {
         overallProgress = calculateOverallProgressPercent().toString(),
         isZygiskGuardAvailable = isZygiskGuardAvailable,
         snapshotId = result.snapshotId,
+        speed = when {
+            status != BackupStatus.Running || read?.isCommitting == true -> 0L
+            else -> runningPart?.speed ?: speed
+        },
+        isCommitting = read?.isCommitting == true && result.snapshotId.isEmpty(),
+        isRetrying = stage == BackupStage.RetrySnapshot && status == BackupStatus.Running,
         dirtyApps = if (isActive) {
             emptyList()
         } else {
@@ -105,18 +123,24 @@ internal fun BackupState.toBackupProcessUiState(): BackupProcessUiState {
                 if (categories.isEmpty()) {
                     null
                 } else {
-                    DirtyAppData(app.label.ifBlank { app.packageName }, app.userId, categories)
+                    DirtyAppData(
+                        label = app.label.ifBlank { app.packageName },
+                        userId = app.userId,
+                        categories = categories,
+                        packageName = app.packageName,
+                    )
                 }
             }
         },
         items = categoryProgress.filter { it.isSelected && it.totalCount > 0 }.map { item ->
+            // Keep the original selection as denominator, including apps excluded on retry.
+            val appRead = read?.takeIf { item.category == BackupCategory.Apps }
             BackupProcessItem(
                 category = item.category,
                 totalCount = item.totalCount,
-                availableCount = item.availableCount,
-                completedCount = item.completedCount,
+                completedCount = appRead?.readCount ?: item.completedCount,
                 outcome = item.outcome,
-                progress = if (isArchive) calculateCategoryProgress(item) else 0f,
+                progress = if (appRead == null) calculateCategoryProgress(item) else appRead.readCount.toFloat() / item.totalCount,
                 currentApp = currentApp.takeIf { item.category == BackupCategory.Apps },
             )
         },

@@ -54,7 +54,7 @@
     <string name="selected_apks">已选安装包</string>
     <string name="selected_data">已选数据</string>
     <string name="idle">空闲</string>
-    <string name="backing_up">备份中……</string>
+    <string name="backing_up">备份中</string>
     <string name="failed_and_terminated">失败, 终止</string>
     <string name="not_exist">不存在</string>
     <string name="not_exist_and_skip">不存在, 跳过</string>
@@ -64,7 +64,7 @@
     <string name="export">导出</string>
     <string name="simplify">精简</string>
     <string name="integral">完整</string>
-    <string name="wait_for_remaining_data_processing">请稍等, 正在处理余下数据🦖</string>
+    <string name="wait_for_remaining_data_processing">请稍等，正在处理余下数据</string>
     <string name="restore">恢复</string>
     <string name="last_restore">上次恢复</string>
     <string name="restore_dir">恢复目录</string>
@@ -566,8 +566,10 @@
     <string name="view_active_task">查看当前任务</string>
     <string name="detailed_app_data_selection">扩展数据项</string>
     <string name="detailed_app_data_selection_summary">扩展应用列表中单个应用可选择的数据项为内部数据、外部数据以及额外数据</string>
-    <string name="backup_zygisk_guard_available">应用启动拦截可用\n备份期间可阻止应用重新启动。</string>
-    <string name="backup_zygisk_guard_unavailable">应用启动拦截不可用\n备份期间应用可能重新启动。</string>
+    <string name="backup_zygisk_guard_available_title">应用启动拦截可用</string>
+    <string name="backup_zygisk_guard_available_desc">备份期间可阻止应用重新启动。</string>
+    <string name="backup_zygisk_guard_unavailable_title">应用启动拦截不可用</string>
+    <string name="backup_zygisk_guard_unavailable_desc">备份期间应用可能重新启动。</string>
     <string name="backup_affected_apps">受影响的应用</string>
     <string name="copy_full_snapshot_id">复制完整 ID</string>
     <string name="backup_archive_dirty_data">数据校验失败，相关归档已丢弃。请关闭受影响的应用后重试。</string>
@@ -582,4 +584,6 @@
     <string name="zygisk_guard_module_update_failed">无法更新模块信息（module.prop）。</string>
     <string name="zygisk_guard_module_enable_zygisk">请在重启前确保已启用 Zygisk（或已安装兼容的 Zygisk 模块）。</string>
     <string name="zygisk_guard_module_session_locks">启动拦截仅在备份或恢复期间临时生效，任务结束或重启后会自动解除。</string>
+    <string name="backup_saving_snapshot">正在提交快照</string>
+    <string name="backup_retrying">正在重试备份</string>
 </resources>

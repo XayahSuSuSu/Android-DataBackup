@@ -23,15 +23,18 @@ import com.xayah.databackup.entity.backup.BackupSourceCategory
 import com.xayah.databackup.entity.restore.RestoreCategory
 import com.xayah.databackup.entity.restore.RestoreItemStatus
 import com.xayah.databackup.entity.restore.RestoreProcessStatus
-import com.xayah.databackup.entity.restore.RestoreRecordStatus
 import com.xayah.databackup.ui.component.DataBackupDialog
 import com.xayah.databackup.ui.component.DialogActionButton
 import com.xayah.databackup.ui.component.DialogDestructiveButton
 import com.xayah.databackup.ui.component.DialogDismissButton
 import com.xayah.databackup.ui.component.DialogIcon
+import com.xayah.databackup.ui.component.InlineNotice
+import com.xayah.databackup.ui.component.PreferenceGroup
+import com.xayah.databackup.ui.component.TaskProgressAppState
 import com.xayah.databackup.ui.component.TaskProgressCard
 import com.xayah.databackup.ui.component.TaskProgressCardState
 import com.xayah.databackup.ui.component.TaskProgressScaffold
+import com.xayah.databackup.ui.component.TaskProgressVisualState
 import com.xayah.databackup.ui.theme.DataBackupTheme
 
 @Composable
@@ -59,6 +62,11 @@ internal fun RestoreProcessContent(
         RestoreProcessStatus.FinishedWithErrors -> stringResource(R.string.restore_finished_with_errors)
         RestoreProcessStatus.Failed -> stringResource(R.string.failed)
     }
+    val noticeRes = when {
+        uiState.isExpired -> R.string.restore_session_expired
+        uiState.isFailed -> R.string.restore_process_failed
+        else -> null
+    }
     TaskProgressScaffold(
         overallProgress = uiState.overallProgress,
         statusLabel = statusLabel,
@@ -66,17 +74,30 @@ internal fun RestoreProcessContent(
         isCanceling = uiState.isCanceling,
         isTerminal = uiState.isTerminal,
         isBackEnabled = uiState.isBackEnabled,
-        notice = when {
-            uiState.isExpired -> stringResource(R.string.restore_session_expired)
-            uiState.isFailed -> stringResource(R.string.restore_process_failed)
-            else -> ""
-        },
+        headerVisualState = uiState.status.toVisualState(),
         onBack = onBack,
         onFinish = onFinish,
+        notice = if (noticeRes != null) {
+            {
+                InlineNotice(
+                    text = stringResource(noticeRes),
+                    icon = ImageVector.vectorResource(R.drawable.ic_circle_x),
+                )
+            }
+        } else {
+            null
+        },
     ) {
-        uiState.items.forEach { item ->
-            key(item.category) {
-                RestoreProcessItemCard(item = item, isTerminal = uiState.isTerminal)
+        if (uiState.items.isNotEmpty()) {
+            PreferenceGroup {
+                uiState.items.forEach { item ->
+                    key(item.category) {
+                        RestoreProcessItemCard(
+                            item = item,
+                            isTerminal = uiState.isTerminal,
+                        )
+                    }
+                }
             }
         }
     }
@@ -120,7 +141,10 @@ internal fun RestoreProcessContent(
 }
 
 @Composable
-private fun RestoreProcessItemCard(item: RestoreProcessItemUiState, isTerminal: Boolean) {
+private fun RestoreProcessItemCard(
+    item: RestoreProcessItemUiState,
+    isTerminal: Boolean,
+) {
     val (titleRes, iconRes) = when (item.category) {
         RestoreCategory.Apps -> R.string.apps to R.drawable.ic_layout_grid
         RestoreCategory.Networks -> R.string.networks to R.drawable.ic_wifi
@@ -151,31 +175,34 @@ private fun RestoreProcessItemCard(item: RestoreProcessItemUiState, isTerminal: 
             },
             progress = item.progress,
             isProcessing = item.status == RestoreItemStatus.Processing,
+            visualState = item.toVisualState(),
         ),
         isTerminal = isTerminal,
         currentApp = item.currentApp?.let { app ->
-            TaskProgressCardState(
-                icon = ImageVector.vectorResource(R.drawable.ic_resource_package),
+            TaskProgressAppState(
                 title = app.title.ifBlank { stringResource(R.string.unknown) },
                 label = app.currentPart?.let { stringResource(it.restoreTitleRes) } ?: stringResource(R.string.apps),
-                subtitle = stringResource(app.status.titleRes),
                 progress = app.progress,
-                isProcessing = app.status == RestoreRecordStatus.Processing,
             )
         },
     )
 }
 
-private val RestoreRecordStatus.titleRes: Int
-    get() = when (this) {
-        RestoreRecordStatus.Pending -> R.string.waiting_to_start
-        RestoreRecordStatus.Processing -> R.string.restoring
-        RestoreRecordStatus.Restored -> R.string.restore_result_restored
-        RestoreRecordStatus.Skipped -> R.string.restore_result_skipped
-        RestoreRecordStatus.Failed -> R.string.failed
-        RestoreRecordStatus.Interrupted -> R.string.restore_interrupted
-        RestoreRecordStatus.NotProcessed -> R.string.restore_result_not_processed
-    }
+private fun RestoreProcessStatus.toVisualState(): TaskProgressVisualState = when (this) {
+    RestoreProcessStatus.Pending -> TaskProgressVisualState.Pending
+    RestoreProcessStatus.Processing, RestoreProcessStatus.Canceling -> TaskProgressVisualState.Active
+    RestoreProcessStatus.Finished -> TaskProgressVisualState.Success
+    RestoreProcessStatus.FinishedWithErrors, RestoreProcessStatus.Failed, RestoreProcessStatus.Interrupted -> TaskProgressVisualState.Error
+    RestoreProcessStatus.Canceled -> TaskProgressVisualState.Muted
+}
+
+private fun RestoreProcessItemUiState.toVisualState(): TaskProgressVisualState = when {
+    status == RestoreItemStatus.Failed || failedCount > 0 -> TaskProgressVisualState.Error
+    status == RestoreItemStatus.Pending -> TaskProgressVisualState.Pending
+    status == RestoreItemStatus.Processing -> TaskProgressVisualState.Active
+    status == RestoreItemStatus.Finished -> TaskProgressVisualState.Success
+    else -> TaskProgressVisualState.Muted
+}
 
 private val BackupSourceCategory.restoreTitleRes: Int
     get() = when (this) {
@@ -279,19 +306,25 @@ private fun createRestoreProcessPreviewState(backendType: BackupBackendType, sta
 private fun RestoreAppsCardPreview() {
     DataBackupTheme(dynamicColor = false) {
         Column(modifier = Modifier.padding(16.dp)) {
-            RestoreProcessItemCard(
-                item = RestoreProcessItemUiState(
-                    category = RestoreCategory.Apps,
-                    totalCount = 10,
-                    completedCount = 3,
-                    skippedCount = 0,
-                    failedCount = 0,
-                    status = RestoreItemStatus.Processing,
-                    progress = 0.3f,
-                    currentApp = RestoreCurrentApp("Calendar", RestoreRecordStatus.Processing, BackupSourceCategory.InternalData, 0.25f),
-                ),
-                isTerminal = false,
-            )
+            PreferenceGroup {
+                RestoreProcessItemCard(
+                    item = RestoreProcessItemUiState(
+                        category = RestoreCategory.Apps,
+                        totalCount = 10,
+                        completedCount = 3,
+                        skippedCount = 0,
+                        failedCount = 0,
+                        status = RestoreItemStatus.Processing,
+                        progress = 0.3f,
+                        currentApp = RestoreCurrentApp(
+                            title = "Calendar",
+                            currentPart = BackupSourceCategory.InternalData,
+                            progress = 0.25f,
+                        ),
+                    ),
+                    isTerminal = false,
+                )
+            }
         }
     }
 }

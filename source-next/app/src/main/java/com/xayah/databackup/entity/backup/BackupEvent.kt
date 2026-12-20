@@ -1,7 +1,7 @@
 package com.xayah.databackup.entity.backup
 
 enum class BackupCategory { Apps, Files, Networks, Contacts, CallLogs, Messages }
-enum class BackupStage { PrepareDestination, CollectSources, WriteBackup, FinalizeBackup }
+enum class BackupStage { PrepareDestination, CollectSources, WriteBackup, FinalizeBackup, RetrySnapshot }
 enum class BackupOutcome { Pending, Running, Completed, Skipped, Failed, Canceled, Unprocessed }
 enum class BackupStatus { Pending, Running, Canceling, Completed, PartialFailure, Failed, Canceled, Interrupted }
 
@@ -24,6 +24,14 @@ sealed interface BackupEvent {
         val progress: Float = 0f,
     ) : BackupEvent
     data class AppCompleted(val key: String) : BackupEvent
+    // Source reads are provisional until the snapshot has been committed.
+    data class SnapshotRead(
+        val readCount: Int,
+        val appKey: String? = null,
+        val category: BackupSourceCategory? = null,
+        val appProgress: Float = 0f,
+        val isCommitting: Boolean = false,
+    ) : BackupEvent
     data class SnapshotCreated(val id: String) : BackupEvent
 }
 

@@ -8,8 +8,10 @@ import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
@@ -61,11 +63,15 @@ fun DataBackupTheme(
         surfaceContainer = materialColorScheme.surfaceBright,
     )
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = Typography,
-        content = content
-    )
+    CompositionLocalProvider(
+        LocalGreenColorScheme provides if (darkTheme) GreenDarkColorScheme else GreenLightColorScheme,
+    ) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = Typography,
+            content = content,
+        )
+    }
 }
 
 @Immutable
@@ -105,11 +111,9 @@ private val GreenLightColorScheme = SchemeContent(
     )
 }
 
+private val LocalGreenColorScheme = staticCompositionLocalOf { GreenLightColorScheme }
+
 object DataBackupTheme {
     val greenColorScheme: CustomColorScheme
-        @Composable @ReadOnlyComposable get() = if (isSystemInDarkTheme()) {
-            GreenDarkColorScheme
-        } else {
-            GreenLightColorScheme
-        }
+        @Composable @ReadOnlyComposable get() = LocalGreenColorScheme.current
 }

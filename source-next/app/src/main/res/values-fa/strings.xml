@@ -566,8 +566,10 @@
     <string name="view_active_task">مشاهده کار کنونی</string>
     <string name="detailed_app_data_selection">گزینه‌های داده گسترده</string>
     <string name="detailed_app_data_selection_summary">نمایش گزینه‌های جداگانه برای داده داخلی، خارجی و افزوده برای هر برنامه در فهرست.</string>
-    <string name="backup_zygisk_guard_available">مسدودسازی اجرای برنامه در دسترس است\nمی‌توان از راه‌اندازی دوباره برنامه‌ها هنگام پشتیبان‌گیری جلوگیری کرد.</string>
-    <string name="backup_zygisk_guard_unavailable">مسدودسازی اجرای برنامه در دسترس نیست\nبرنامه‌ها ممکن است هنگام پشتیبان‌گیری دوباره راه‌اندازی شوند.</string>
+    <string name="backup_zygisk_guard_available_title">مسدودسازی اجرای برنامه در دسترس است</string>
+    <string name="backup_zygisk_guard_available_desc">می‌توان از راه‌اندازی دوباره برنامه‌ها هنگام پشتیبان‌گیری جلوگیری کرد.</string>
+    <string name="backup_zygisk_guard_unavailable_title">مسدودسازی اجرای برنامه در دسترس نیست</string>
+    <string name="backup_zygisk_guard_unavailable_desc">برنامه‌ها ممکن است هنگام پشتیبان‌گیری دوباره راه‌اندازی شوند.</string>
     <string name="backup_affected_apps">برنامه‌های تحت تأثیر</string>
     <string name="copy_full_snapshot_id">رونوشت شناسه کامل</string>
     <string name="backup_archive_dirty_data">بایگانی‌های تأییدنشده دور انداخته شدند. برنامه‌های تحت تأثیر را ببندید و دوباره تلاش کنید.</string>

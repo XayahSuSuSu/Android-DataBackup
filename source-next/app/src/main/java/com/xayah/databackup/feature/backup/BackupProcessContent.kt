@@ -1,36 +1,27 @@
 package com.xayah.databackup.feature.backup
 
-import android.content.ClipData
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.Icon
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.PlainTooltip
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import androidx.compose.material3.TooltipAnchorPosition
-import androidx.compose.material3.TooltipBox
-import androidx.compose.material3.TooltipDefaults
-import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.ImageVector
-import androidx.compose.ui.platform.ClipEntry
-import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.res.vectorResource
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import com.xayah.databackup.R
@@ -44,12 +35,14 @@ import com.xayah.databackup.ui.component.DialogActionButton
 import com.xayah.databackup.ui.component.DialogDestructiveButton
 import com.xayah.databackup.ui.component.DialogDismissButton
 import com.xayah.databackup.ui.component.DialogIcon
-import com.xayah.databackup.ui.component.InlineNotice
+import com.xayah.databackup.ui.component.PreferenceGroup
+import com.xayah.databackup.ui.component.TaskProgressAppState
 import com.xayah.databackup.ui.component.TaskProgressCard
 import com.xayah.databackup.ui.component.TaskProgressCardState
 import com.xayah.databackup.ui.component.TaskProgressScaffold
+import com.xayah.databackup.ui.component.TaskProgressVisualState
 import com.xayah.databackup.ui.theme.DataBackupTheme
-import kotlinx.coroutines.launch
+import com.xayah.databackup.util.formatToStorageSizePerSecond
 
 @Composable
 internal fun BackupProcessContent(
@@ -62,7 +55,11 @@ internal fun BackupProcessContent(
     val statusLabel = stringResource(
         when (uiState.status) {
             BackupStatus.Pending -> R.string.waiting_to_start
-            BackupStatus.Running -> R.string.backing_up
+            BackupStatus.Running -> when {
+                uiState.isCommitting -> R.string.backup_saving_snapshot
+                uiState.isRetrying -> R.string.backup_retrying
+                else -> R.string.backing_up
+            }
             BackupStatus.Canceling -> R.string.processing
             BackupStatus.Completed -> R.string.finished
             BackupStatus.PartialFailure -> R.string.backup_partial_failure
@@ -71,18 +68,15 @@ internal fun BackupProcessContent(
             BackupStatus.Interrupted -> R.string.backup_interrupted
         }
     )
-    val notice = when (uiState.status) {
-        BackupStatus.Failed, BackupStatus.PartialFailure, BackupStatus.Interrupted -> statusLabel
-        else -> ""
-    }
     TaskProgressScaffold(
         overallProgress = uiState.overallProgress,
         statusLabel = statusLabel,
+        speedLabel = uiState.speed.takeIf { it > 0L }?.formatToStorageSizePerSecond,
         isProcessing = uiState.isProcessing,
         isCanceling = uiState.isCanceling,
         isTerminal = uiState.isTerminal,
         isBackEnabled = uiState.isBackEnabled,
-        notice = notice.takeIf { uiState.dirtyApps.isEmpty() }.orEmpty(),
+        headerVisualState = uiState.status.toVisualState(),
         onBack = {
             when {
                 uiState.isTerminal -> onFinish()
@@ -96,13 +90,23 @@ internal fun BackupProcessContent(
                 ZygiskGuardStatusButton(isAvailable = isAvailable)
             }
         },
+        notice = if (uiState.dirtyApps.isNotEmpty()) {
+            { AppDataWarning(uiState = uiState) }
+        } else {
+            null
+        },
     ) {
-        if (uiState.dirtyApps.isNotEmpty()) {
-            AppDataWarning(uiState)
-        }
-        uiState.items.forEach { item ->
-            key(item.category) {
-                BackupProcessItemCard(item, uiState.backendType, uiState.isTerminal)
+        if (uiState.items.isNotEmpty()) {
+            PreferenceGroup {
+                uiState.items.forEach { item ->
+                    key(item.category) {
+                        BackupProcessItemCard(
+                            item = item,
+                            isTerminal = uiState.isTerminal,
+                            isCommitting = uiState.isCommitting,
+                        )
+                    }
+                }
             }
         }
     }
@@ -141,95 +145,78 @@ internal fun BackupProcessContent(
 
 @Composable
 private fun ZygiskGuardStatusButton(isAvailable: Boolean) {
-    val description = if (isAvailable) {
-        stringResource(R.string.backup_zygisk_guard_available)
+    var isDialogVisible by rememberSaveable { mutableStateOf(false) }
+    val title = if (isAvailable) {
+        stringResource(R.string.backup_zygisk_guard_available_title)
     } else {
-        stringResource(R.string.backup_zygisk_guard_unavailable)
+        stringResource(R.string.backup_zygisk_guard_unavailable_title)
+    }
+    val body = if (isAvailable) {
+        stringResource(R.string.backup_zygisk_guard_available_desc)
+    } else {
+        stringResource(R.string.backup_zygisk_guard_unavailable_desc)
     }
     val iconRes = if (isAvailable) R.drawable.ic_shield_check else R.drawable.ic_shield_minus
-    val tint = if (isAvailable) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-    val tooltipState = rememberTooltipState(isPersistent = true)
-    val scope = rememberCoroutineScope()
-    TooltipBox(
-        positionProvider = TooltipDefaults.rememberTooltipPositionProvider(TooltipAnchorPosition.Below),
-        tooltip = { PlainTooltip { Text(description) } },
-        state = tooltipState,
-    ) {
-        IconButton(onClick = { scope.launch { tooltipState.show() } }) {
-            Icon(imageVector = ImageVector.vectorResource(iconRes), contentDescription = description, tint = tint)
-        }
+    val containerColor = if (isAvailable) {
+        DataBackupTheme.greenColorScheme.primary.copy(alpha = 0.16f)
+    } else {
+        MaterialTheme.colorScheme.surfaceContainerHighest
     }
-}
-
-@Composable
-private fun AppDataWarning(uiState: BackupProcessUiState) {
-    var isDetailsVisible by rememberSaveable { mutableStateOf(false) }
-    val message = if (uiState.backendType == BackupBackendType.Archive) R.string.backup_archive_dirty_data else R.string.backup_rustic_dirty_data
-    InlineNotice(
-        modifier = Modifier
-            .clip(MaterialTheme.shapes.large)
-            .clickable(role = Role.Button, onClickLabel = stringResource(R.string.visit_details)) { isDetailsVisible = true },
-        text = stringResource(message),
-        icon = ImageVector.vectorResource(R.drawable.ic_circle_x),
-        action = {
+    val contentColor = if (isAvailable) {
+        DataBackupTheme.greenColorScheme.primary
+    } else {
+        MaterialTheme.colorScheme.onSurfaceVariant
+    }
+    Surface(
+        modifier = Modifier.padding(end = 12.dp),
+        onClick = { isDialogVisible = true },
+        shape = CircleShape,
+        color = containerColor,
+        contentColor = contentColor,
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
             Icon(
-                modifier = Modifier.size(18.dp),
-                imageVector = ImageVector.vectorResource(R.drawable.ic_chevron_right),
+                modifier = Modifier.size(16.dp),
+                imageVector = ImageVector.vectorResource(iconRes),
                 contentDescription = null,
             )
-        },
-    )
-    if (isDetailsVisible) {
-        AppDataWarningDialog(uiState.dirtyApps, uiState.snapshotId, onDismissRequest = { isDetailsVisible = false })
+            Text(
+                text = title,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+    if (isDialogVisible) {
+        DataBackupDialog(
+            title = title,
+            onDismissRequest = { isDialogVisible = false },
+            icon = { DialogIcon(imageVector = ImageVector.vectorResource(iconRes)) },
+            iconContainerColor = containerColor,
+            iconContentColor = contentColor,
+            content = { Text(text = body) },
+            confirmButton = {
+                DialogActionButton(
+                    text = stringResource(R.string.close),
+                    onClick = { isDialogVisible = false },
+                )
+            },
+        )
     }
 }
 
 @Composable
-private fun AppDataWarningDialog(dirtyApps: List<DirtyAppData>, snapshotId: String, onDismissRequest: () -> Unit) {
-    DataBackupDialog(
-        title = stringResource(R.string.backup_affected_apps),
-        onDismissRequest = onDismissRequest,
-        content = {
-            LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                items(dirtyApps) { app ->
-                    val categories = app.categories.map { stringResource(it.titleRes) }.joinToString(" · ")
-                    Column {
-                        Text(app.label, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
-                        Text("${stringResource(R.string.user)} ${app.userId} · $categories", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-                if (snapshotId.isNotBlank()) {
-                    item {
-                        Text("${stringResource(R.string.snapshot_id)} · ${snapshotId.take(8)}", style = MaterialTheme.typography.bodySmall)
-                    }
-                }
-            }
-        },
-        confirmButton = {
-            DialogActionButton(text = stringResource(R.string.close), onClick = onDismissRequest)
-        },
-        dismissButton = {
-            if (snapshotId.isNotBlank()) {
-                val clipboard = LocalClipboard.current
-                val scope = rememberCoroutineScope()
-                val label = stringResource(R.string.snapshot_id)
-                DialogDismissButton(
-                    text = stringResource(R.string.copy_full_snapshot_id),
-                    onClick = {
-                        scope.launch {
-                            clipboard.setClipEntry(ClipEntry(ClipData.newPlainText(label, snapshotId)))
-                        }
-                    },
-                )
-            }
-        },
-    )
-}
-
-@Composable
-private fun BackupProcessItemCard(item: BackupProcessItem, backendType: BackupBackendType, isTerminal: Boolean) {
-    val isArchive = backendType == BackupBackendType.Archive
-    val hasFailed = isTerminal && item.outcome == BackupOutcome.Failed
+private fun BackupProcessItemCard(
+    item: BackupProcessItem,
+    isTerminal: Boolean,
+    isCommitting: Boolean,
+) {
     val (titleRes, iconRes) = when (item.category) {
         BackupCategory.Apps -> R.string.apps to R.drawable.ic_layout_grid
         BackupCategory.Files -> R.string.files to R.drawable.ic_folder
@@ -242,33 +229,39 @@ private fun BackupProcessItemCard(item: BackupProcessItem, backendType: BackupBa
         category = TaskProgressCardState(
             icon = ImageVector.vectorResource(iconRes),
             title = stringResource(titleRes),
-            label = if (isArchive || (hasFailed && item.category == BackupCategory.Apps)) {
-                "${item.completedCount}/${item.totalCount}"
-            } else {
-                stringResource(R.string.items_selected, item.totalCount, item.availableCount)
-            },
-            subtitle = if (isArchive || hasFailed) {
-                stringResource(item.outcome.titleRes)
-            } else {
-                ""
-            },
+            label = "${item.completedCount}/${item.totalCount}",
+            subtitle = stringResource(item.outcome.titleRes),
             progress = item.progress,
-            isProcessing = isArchive && item.outcome == BackupOutcome.Running,
-            isProgressIndeterminate = isArchive && item.progress == 0f,
+            isProcessing = item.outcome == BackupOutcome.Running,
+            isProgressIndeterminate = item.progress == 0f || isCommitting,
+            visualState = item.outcome.toVisualState(),
         ),
         isTerminal = isTerminal,
-        currentApp = item.currentApp?.takeIf { isArchive }?.let { app ->
-            TaskProgressCardState(
-                icon = ImageVector.vectorResource(R.drawable.ic_resource_package),
-                title = app.label.ifBlank { stringResource(R.string.unknown) },
+        currentApp = item.currentApp?.let { app ->
+            TaskProgressAppState(
+                title = app.label.ifBlank { app.packageName },
+                packageName = app.packageName,
                 label = stringResource(app.currentPart.titleRes),
-                subtitle = stringResource(R.string.backing_up),
                 progress = app.progress,
-                isProcessing = true,
-                isProgressIndeterminate = app.progress == 0f,
             )
         },
     )
+}
+
+private fun BackupStatus.toVisualState(): TaskProgressVisualState = when (this) {
+    BackupStatus.Pending -> TaskProgressVisualState.Pending
+    BackupStatus.Running, BackupStatus.Canceling -> TaskProgressVisualState.Active
+    BackupStatus.Completed -> TaskProgressVisualState.Success
+    BackupStatus.PartialFailure, BackupStatus.Failed, BackupStatus.Interrupted -> TaskProgressVisualState.Error
+    BackupStatus.Canceled -> TaskProgressVisualState.Muted
+}
+
+private fun BackupOutcome.toVisualState(): TaskProgressVisualState = when (this) {
+    BackupOutcome.Pending -> TaskProgressVisualState.Pending
+    BackupOutcome.Running -> TaskProgressVisualState.Active
+    BackupOutcome.Completed -> TaskProgressVisualState.Success
+    BackupOutcome.Failed -> TaskProgressVisualState.Error
+    BackupOutcome.Skipped, BackupOutcome.Canceled, BackupOutcome.Unprocessed -> TaskProgressVisualState.Muted
 }
 
 private val BackupOutcome.titleRes: Int
@@ -282,7 +275,7 @@ private val BackupOutcome.titleRes: Int
         BackupOutcome.Unprocessed -> R.string.restore_result_not_processed
     }
 
-private val BackupSourceCategory?.titleRes: Int
+internal val BackupSourceCategory?.titleRes: Int
     get() = when (this) {
         BackupSourceCategory.Apk -> R.string.apk
         BackupSourceCategory.InternalData -> R.string.internal_data
@@ -355,9 +348,17 @@ private fun BackupProcessPreviewContent(backendType: BackupBackendType, status: 
                 backendType = backendType,
                 status = status,
                 overallProgress = if (status == BackupStatus.Completed) "100" else "30",
-                isZygiskGuardAvailable = backendType == BackupBackendType.Archive,
+                isZygiskGuardAvailable = true,
+                speed = if (status == BackupStatus.Running) 8_000_000L else 0L,
                 dirtyApps = if (status == BackupStatus.PartialFailure) {
-                    listOf(DirtyAppData("Calendar", 0, listOf(BackupSourceCategory.InternalData)))
+                    listOf(
+                        DirtyAppData(
+                            label = "Calendar",
+                            userId = 0,
+                            categories = listOf(BackupSourceCategory.InternalData),
+                            packageName = "com.example.calendar",
+                        )
+                    )
                 } else {
                     emptyList()
                 },
@@ -366,7 +367,6 @@ private fun BackupProcessPreviewContent(backendType: BackupBackendType, status: 
                     BackupProcessItem(
                         category = category,
                         totalCount = 10,
-                        availableCount = 20,
                         completedCount = if (status == BackupStatus.Completed) 10 else 3,
                         outcome = outcome,
                         progress = if (status == BackupStatus.Completed) 1f else 0.3f,

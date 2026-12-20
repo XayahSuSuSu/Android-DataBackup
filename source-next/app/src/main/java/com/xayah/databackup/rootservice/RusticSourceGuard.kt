@@ -310,3 +310,27 @@ internal class RusticSourceGuard(
         }
     }
 }
+
+// Keep UI notifications outside guard locks and signal commit only after verification succeeds.
+internal fun RusticSourceGuard.observeReads(callback: IRusticBackupCallback): RusticWrapper.SourceLifecycleCallback {
+    val guard = this
+    return object : RusticWrapper.SourceLifecycleCallback by guard {
+        override fun tryEnterSource(sourcePath: String): Boolean {
+            val entered = guard.tryEnterSource(sourcePath)
+            if (entered) {
+                callback.onSourceChanged(sourcePath, true)
+            }
+            return entered
+        }
+
+        override fun onLeaveSource(sourcePath: String) {
+            guard.onLeaveSource(sourcePath)
+            callback.onSourceChanged(sourcePath, false)
+        }
+
+        override fun validateBeforeCommit() {
+            guard.validateBeforeCommit()
+            callback.onCommitting()
+        }
+    }
+}
