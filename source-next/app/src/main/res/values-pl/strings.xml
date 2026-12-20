@@ -582,4 +582,6 @@
     <string name="zygisk_guard_module_update_failed" tools:ignore="UnusedResources">Nie udało się zaktualizować metadanych modułu (module.prop).</string>
     <string name="zygisk_guard_module_enable_zygisk" tools:ignore="UnusedResources">Upewnij się, że Zygisk (lub zgodny z nim moduł) jest włączony, zanim ponownie uruchomisz urządzenie.</string>
     <string name="zygisk_guard_module_session_locks" tools:ignore="UnusedResources">Blokada uruchamiania jest aktywna tylko podczas tworzenia lub przywracania kopii zapasowej; wyłącza się ona automatycznie po zakończeniu tych operacji lub po ponownym uruchomieniu urządzenia.</string>
+    <string name="backup_saving_snapshot">Zapisywanie migawki…</string>
+    <string name="backup_retrying">Ponawianie kopii zapasowej…</string>
 </resources>
