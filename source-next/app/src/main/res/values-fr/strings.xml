@@ -582,4 +582,6 @@
     <string name="zygisk_guard_module_update_failed" tools:ignore="UnusedResources">Échec de la mise à jour des métadonnées du module (module.prop).</string>
     <string name="zygisk_guard_module_enable_zygisk" tools:ignore="UnusedResources">Assurez-vous que Zygisk (ou un module compatible Zygisk) est activé avant de redémarrer.</string>
     <string name="zygisk_guard_module_session_locks" tools:ignore="UnusedResources">Le blocage du lancement n\'est actif que lors de la sauvegarde ou de la restauration et s\'arrête automatiquement après l\'opération ou après un redémarrage.</string>
+    <string name="backup_saving_snapshot">Sauvegarde de la snapshot…</string>
+    <string name="backup_retrying">Nouvelle tentative de sauvegarde…</string>
 </resources>
