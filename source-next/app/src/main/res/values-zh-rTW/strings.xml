@@ -571,7 +571,7 @@
     <string name="backup_affected_apps">受影響的應用程式</string>
     <string name="copy_full_snapshot_id">複製完整 ID</string>
     <string name="backup_archive_dirty_data">資料驗證失敗，已捨棄相關封存檔案。請關閉受影響的應用程式後重試。</string>
-    <string name="backup_rustic_dirty_data">快照已保留，但部分資料可能不一致。請重新備份後再復原。</string>
+    <string name="backup_rustic_dirty_data">資料驗證失敗的應用程式已從本次備份中排除。請關閉這些應用程式後重試。</string>
 
     <!-- Used by the standalone Zygisk Guard installer. %1$s is the localized app name. -->
     <string name="zygisk_guard_module_name">%1$s Zygisk Guard</string>

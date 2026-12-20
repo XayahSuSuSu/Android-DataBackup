@@ -1,3 +1,5 @@
+use std::sync::Arc;
+
 use jni::errors::ThrowRuntimeExAndDefault;
 use jni::objects::{JObject, JObjectArray, JString};
 use jni::sys::jboolean;
@@ -6,8 +8,11 @@ use jni::{EnvUnowned, jni_sig, jni_str};
 use crate::SourceMapping;
 use crate::error::NativeError;
 use crate::jni_progress::JniProgressCallback;
+use crate::jni_source_lifecycle::JniSourceLifecycleCallback;
+use crate::mapped_source::SourceLifecycleCallback;
 use crate::repository::{
-    check_repository, create_snapshot, create_snapshot_with_progress, delete_snapshot,
+    check_repository, create_snapshot, create_snapshot_with_lifecycle,
+    create_snapshot_with_progress, create_snapshot_with_progress_and_lifecycle, delete_snapshot,
     init_repository, list_snapshots, read_snapshot_text_files, repository_exists,
     validate_repository,
 };
@@ -45,9 +50,7 @@ pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeRepositoryEx
 ) -> jboolean {
     unowned_env
         .with_env(|_env| -> Result<jboolean, NativeError> {
-            repository_exists(&repository_path.to_string())
-                .map(jboolean::from)
-                .map_err(NativeError::from)
+            repository_exists(&repository_path.to_string()).map_err(NativeError::from)
         })
         .resolve::<ThrowRuntimeExAndDefault>()
 }
@@ -77,12 +80,15 @@ pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeCreateSnapsh
     snapshot_paths: JObjectArray<'local, JString<'local>>,
     tags: JObjectArray<'local, JString<'local>>,
     callback: JObject<'local>,
+    guarded_paths: JObjectArray<'local, JString<'local>>,
+    source_lifecycle_callback: JObject<'local>,
 ) -> JString<'local> {
     unowned_env
         .with_env(|env| -> Result<JString<'local>, NativeError> {
             let source_paths = string_array_to_vec(env, &source_paths)?;
             let snapshot_paths = string_array_to_vec(env, &snapshot_paths)?;
             let tags = string_array_to_vec(env, &tags)?;
+            let guarded_paths = string_array_to_vec(env, &guarded_paths)?;
             let repository_path = repository_path.to_string();
             let password = password.to_string();
             if source_paths.len() != snapshot_paths.len() {
@@ -98,22 +104,60 @@ pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeCreateSnapsh
                     snapshot_path,
                 })
                 .collect();
-            let snapshot_id = if callback.as_raw().is_null() {
-                create_snapshot(&repository_path, &password, &source_paths, &tags)
-                    .map_err(NativeError::from)?
-            } else {
-                let vm = env.get_java_vm()?;
-                // Keep the callback accessible from Rustic worker threads.
-                let callback = env.new_global_ref(&callback)?;
-                let callback = JniProgressCallback::new(env, vm, callback)?;
-                create_snapshot_with_progress(
+            let source_lifecycle: Option<Arc<dyn SourceLifecycleCallback>> =
+                if source_lifecycle_callback.as_raw().is_null() {
+                    None
+                } else {
+                    let vm = env.get_java_vm()?;
+                    let source_lifecycle_ref = env.new_global_ref(&source_lifecycle_callback)?;
+                    Some(Arc::new(JniSourceLifecycleCallback::new(
+                        env,
+                        vm,
+                        source_lifecycle_ref,
+                    )?))
+                };
+            let snapshot_id = match (callback.as_raw().is_null(), source_lifecycle) {
+                (true, None) => create_snapshot(&repository_path, &password, &source_paths, &tags)
+                    .map_err(NativeError::from)?,
+                (true, Some(source_lifecycle)) => create_snapshot_with_lifecycle(
                     &repository_path,
                     &password,
                     &source_paths,
                     &tags,
-                    callback,
+                    &guarded_paths,
+                    source_lifecycle,
                 )
-                .map_err(NativeError::from)?
+                .map_err(NativeError::from)?,
+                (false, None) => {
+                    let vm = env.get_java_vm()?;
+                    // Keep the callback accessible from Rustic worker threads.
+                    let callback = env.new_global_ref(&callback)?;
+                    let callback = JniProgressCallback::new(env, vm, callback)?;
+                    create_snapshot_with_progress(
+                        &repository_path,
+                        &password,
+                        &source_paths,
+                        &tags,
+                        callback,
+                    )
+                    .map_err(NativeError::from)?
+                }
+                (false, Some(source_lifecycle)) => {
+                    let vm = env.get_java_vm()?;
+                    // Keep the callback accessible from Rustic worker threads.
+                    let callback = env.new_global_ref(&callback)?;
+                    let callback = JniProgressCallback::new(env, vm, callback)?;
+                    create_snapshot_with_progress_and_lifecycle(
+                        &repository_path,
+                        &password,
+                        &source_paths,
+                        &tags,
+                        callback,
+                        &guarded_paths,
+                        source_lifecycle,
+                    )
+                    .map_err(NativeError::from)?
+                }
             };
 
             env.new_string(snapshot_id).map_err(NativeError::from)
@@ -152,7 +196,9 @@ pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeRestoreSnaps
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeValidateExternalSnapshot<'local>(
+pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeValidateExternalSnapshot<
+    'local,
+>(
     mut unowned_env: EnvUnowned<'local>,
     _this: JObject<'local>,
     repository_path: JString<'local>,
@@ -172,7 +218,9 @@ pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeValidateExte
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeRestoreExternalSnapshot<'local>(
+pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeRestoreExternalSnapshot<
+    'local,
+>(
     mut unowned_env: EnvUnowned<'local>,
     _this: JObject<'local>,
     repository_path: JString<'local>,
@@ -194,7 +242,9 @@ pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeRestoreExter
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeReadSnapshotDirectoryUid<'local>(
+pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeReadSnapshotDirectoryUid<
+    'local,
+>(
     mut unowned_env: EnvUnowned<'local>,
     _this: JObject<'local>,
     repository_path: JString<'local>,
@@ -257,7 +307,9 @@ fn string_array_to_vec<'local>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeReadSnapshotTextFiles<'local>(
+pub extern "system" fn Java_com_xayah_libnative_RusticWrapper_nativeReadSnapshotTextFiles<
+    'local,
+>(
     mut unowned_env: EnvUnowned<'local>,
     _this: JObject<'local>,
     repository_path: JString<'local>,

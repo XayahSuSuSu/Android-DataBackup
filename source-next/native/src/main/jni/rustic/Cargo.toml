@@ -8,6 +8,7 @@ name = "rustic"
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
+bytes = "1"
 android_logger = "0.15.1"
 ignore = "0.4.25"
 jni = "0.22.4"

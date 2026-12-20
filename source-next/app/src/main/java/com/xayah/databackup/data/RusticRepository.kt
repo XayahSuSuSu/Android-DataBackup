@@ -8,6 +8,7 @@ import com.xayah.databackup.entity.restore.RestoreSource
 import com.xayah.databackup.entity.restore.RestoreSourceInfo
 import com.xayah.databackup.entity.restore.RestoreState
 import com.xayah.databackup.entity.rustic.RusticSnapshot
+import com.xayah.databackup.parcelables.RusticGuardedSourceParcelable
 import com.xayah.databackup.rootservice.ICallback
 import com.xayah.databackup.rootservice.RemoteRootService
 import com.xayah.databackup.service.restore.rustic.RusticRestoreMetadataHelper
@@ -15,6 +16,14 @@ import com.xayah.databackup.util.PathHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+/** Result of creating a Rustic snapshot along with per-source consistency verification. */
+data class RusticSnapshotResult(
+    val snapshotId: String,
+    val dirtyPaths: Set<String>,
+    val isGuardLost: Boolean,
+    val failedPaths: Set<String>,
+)
 
 /** Provides privileged Rustic repository and snapshot operations through [RemoteRootService]. */
 class RusticRepository {
@@ -98,22 +107,30 @@ class RusticRepository {
         password: String,
         sourcePaths: Map<String, String>,
         tags: List<String>,
+        guardedSources: List<RusticGuardedSourceParcelable> = emptyList(),
         onProgress: (Long, Long, Float) -> Unit,
-    ): String {
+    ): RusticSnapshotResult {
         val cachePath = PathHelper.getRusticSnapshotsCacheFile(PathHelper.getParentPath(repositoryPath))
         if (RemoteRootService.exists(cachePath)) {
             check(RemoteRootService.deleteRecursively(cachePath)) { "Failed to invalidate snapshot cache" }
         }
-        return RemoteRootService.createRusticSnapshot(
+        val result = RemoteRootService.createRusticSnapshot(
             repositoryPath = repositoryPath,
             password = password,
             sourcePaths = sourcePaths,
+            guardedSources = guardedSources,
             tags = tags,
             callback = object : ICallback.Stub() {
                 override fun onProgress(bytesWritten: Long, speed: Long, progress: Float) {
                     onProgress(bytesWritten, speed, progress)
                 }
             },
+        )
+        return RusticSnapshotResult(
+            snapshotId = result.mSnapshotId,
+            dirtyPaths = result.mDirtyPaths.toSet(),
+            isGuardLost = result.mIsGuardLost,
+            failedPaths = result.mFailedPaths.toSet(),
         )
     }
 

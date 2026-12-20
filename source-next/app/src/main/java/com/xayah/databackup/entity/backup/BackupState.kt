@@ -83,7 +83,7 @@ data class BackupState(
     val speed: Long = 0,
     val progress: Float = 0f,
     val result: BackupResult = BackupResult(),
-    // Null until a backup that includes app data checks Zygisk Guard.
+    // Null until the first check. Once false, it stays false for this backup, even after a retry.
     val isZygiskGuardAvailable: Boolean? = null,
     val currentAppIndex: Int = -1,
     val totalAppWeightBytes: Long = 0L,
@@ -173,7 +173,7 @@ fun BackupState.reduce(event: BackupEvent): BackupState {
         return this
     }
     return when (event) {
-        is BackupEvent.ZygiskGuardChecked -> copy(isZygiskGuardAvailable = event.isAvailable)
+        is BackupEvent.ZygiskGuardChecked -> copy(isZygiskGuardAvailable = isZygiskGuardAvailable != false && event.isAvailable)
         is BackupEvent.StageChanged -> copy(stage = event.stage)
         is BackupEvent.Progress -> copy(
             bytes = event.bytes.coerceAtLeast(0),

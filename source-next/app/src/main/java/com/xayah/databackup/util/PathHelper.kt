@@ -25,7 +25,13 @@ object PathHelper {
     const val EXTERNAL_OBB_DIR_NAME = "obb"
     const val EXTERNAL_MEDIA_DIR_NAME = "media"
 
-    const val DEFAULT_BACKUP_PATH = "/storage/emulated/0/DataBackup"
+    const val EMULATED_STORAGE_ROOT = "/storage/emulated"
+    const val BACKING_STORAGE_ROOT = "/data/media"
+    const val LEGACY_APP_DATA_ROOT = "/data/data"
+    private const val USER_DATA_ROOT = "/data/user"
+    const val USER_ZERO_DATA_ROOT = "$USER_DATA_ROOT/0"
+
+    const val DEFAULT_BACKUP_PATH = "$EMULATED_STORAGE_ROOT/0/DataBackup"
 
     private const val SUBDIR_BACKUPS = "backups"
     private const val SUBDIR_APPS = "apps"
@@ -72,11 +78,11 @@ object PathHelper {
         return path.substring(path.lastIndexOf('/') + 1)
     }
 
-    fun getAppUserDir(userId: Int, packageName: String): String = "/data/user/$userId/$packageName"
+    fun getAppUserDir(userId: Int, packageName: String): String = "$USER_DATA_ROOT/$userId/$packageName"
     fun getAppUserDeDir(userId: Int, packageName: String): String = "/data/user_de/$userId/$packageName"
-    fun getAppDataDir(userId: Int, packageName: String): String = "/data/media/${userId}/Android/$EXTERNAL_DATA_DIR_NAME/$packageName"
-    fun getAppObbDir(userId: Int, packageName: String): String = "/data/media/${userId}/Android/$EXTERNAL_OBB_DIR_NAME/$packageName"
-    fun getAppMediaDir(userId: Int, packageName: String): String = "/data/media/${userId}/Android/$EXTERNAL_MEDIA_DIR_NAME/$packageName"
+    fun getAppDataDir(userId: Int, packageName: String): String = "$BACKING_STORAGE_ROOT/$userId/Android/$EXTERNAL_DATA_DIR_NAME/$packageName"
+    fun getAppObbDir(userId: Int, packageName: String): String = "$BACKING_STORAGE_ROOT/$userId/Android/$EXTERNAL_OBB_DIR_NAME/$packageName"
+    fun getAppMediaDir(userId: Int, packageName: String): String = "$BACKING_STORAGE_ROOT/$userId/Android/$EXTERNAL_MEDIA_DIR_NAME/$packageName"
 
     fun getBackupConfigFile(parent: String): String = "$parent/$CONFIG_FILE_SUFFIX"
     fun getBackupAppsDir(parent: String): String = "$parent/$SUBDIR_APPS"

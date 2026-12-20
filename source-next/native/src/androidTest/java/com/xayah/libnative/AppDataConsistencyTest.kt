@@ -10,6 +10,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -18,7 +19,9 @@ import java.io.File
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 @RunWith(AndroidJUnit4::class)
 class AppDataConsistencyTest {
@@ -224,5 +227,202 @@ class AppDataConsistencyTest {
             child.waitFor()
         }
         assertEquals(0, NativeLib.hasActiveProcessForUid(uid))
+    }
+
+    @Test
+    fun rusticLifecycleCallbacksGuardEachRootAcrossJni() {
+        System.loadLibrary("rustic")
+        val repoDir = File(mFixtureDir, "repo")
+        val app1Dir = File(mFixtureDir, "app1").apply { assertTrue(mkdirs()) }
+        val app2Dir = File(mFixtureDir, "app2").apply { assertTrue(mkdirs()) }
+        val sharedDir = File(mFixtureDir, "shared").apply { assertTrue(mkdirs()) }
+        val restoreDir = File(mFixtureDir, "restore")
+        val app1File = File(app1Dir, "db.wal").apply { writeText("initial") }
+        File(app2Dir, "prefs.xml").writeText("prefs")
+        File(sharedDir, "note.txt").writeText("shared")
+        RusticWrapper.initRepository(repositoryPath = repoDir.path, password = "password")
+
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val baselines = ConcurrentHashMap<String, ByteArray>()
+        val mismatches = ConcurrentHashMap.newKeySet<String>()
+        val snapshotId = RusticWrapper.createSnapshot(
+            repositoryPath = repoDir.path,
+            password = "password",
+            sourcePaths = mapOf(
+                app1Dir.path to "1-app1",
+                sharedDir.path to "2-shared",
+                app2Dir.path to "3-app2",
+            ),
+            guardedPaths = listOf(app1Dir.path, app2Dir.path),
+            lifecycleCallback = object : RusticWrapper.SourceLifecycleCallback {
+                override fun tryEnterSource(sourcePath: String): Boolean {
+                    events += "enter:$sourcePath"
+                    baselines[sourcePath] = requireNotNull(NativeLib.snapshotDirectoryState(sourcePath))
+                    if (sourcePath == app1Dir.path) {
+                        app1File.writeText("changed")
+                    }
+                    return true
+                }
+
+                override fun onSourceReadError(sourcePath: String) {
+                    error("Unexpected source read error")
+                }
+
+                override fun onLeaveSource(sourcePath: String) {
+                    events += "leave:$sourcePath"
+                    val before = requireNotNull(baselines[sourcePath])
+                    val after = NativeLib.snapshotDirectoryState(sourcePath)
+                    if (before.contentEquals(after).not()) {
+                        mismatches += sourcePath
+                    }
+                }
+
+                override fun validateBeforeCommit() {
+                    events += "validate"
+                }
+            },
+        )
+
+        assertTrue(snapshotId.isNotBlank())
+        assertEquals("validate", events.last())
+        assertFalse(events.any { it.contains(sharedDir.path) })
+        assertTrue(events.indexOf("enter:${app1Dir.path}") in 0 until events.indexOf("leave:${app1Dir.path}"))
+        assertTrue(events.indexOf("enter:${app2Dir.path}") in 0 until events.indexOf("leave:${app2Dir.path}"))
+        assertEquals(setOf(app1Dir.path), mismatches)
+
+        RusticWrapper.restoreSnapshot(
+            repositoryPath = repoDir.path,
+            password = "password",
+            snapshotId = snapshotId,
+            destinationPath = restoreDir.path,
+        )
+        assertEquals("changed", File(restoreDir, "1-app1/db.wal").readText())
+        assertEquals("prefs", File(restoreDir, "3-app2/prefs.xml").readText())
+        assertEquals("shared", File(restoreDir, "2-shared/note.txt").readText())
+    }
+
+    @Test
+    fun unreadableFileWithStableMetadataPreventsSnapshotPublication() {
+        System.loadLibrary("rustic")
+        val repo = File(mFixtureDir, "repo-unreadable").path
+        RusticWrapper.initRepository(repositoryPath = repo, password = "password")
+        mDatabase.writeText("private")
+        Os.chmod(mDatabase.path, OsConstants.S_IWUSR)
+        try {
+            val failed = mutableListOf<String>()
+            val before = requireNotNull(NativeLib.snapshotDirectoryState(mDataDir.path))
+            assertThrows(RuntimeException::class.java) {
+                RusticWrapper.createSnapshot(
+                    repositoryPath = repo,
+                    password = "password",
+                    sourcePaths = mapOf(mDataDir.path to "data"),
+                    guardedPaths = listOf(mDataDir.path),
+                    lifecycleCallback = object : RusticWrapper.SourceLifecycleCallback {
+                        override fun tryEnterSource(sourcePath: String): Boolean = true
+                        override fun onSourceReadError(sourcePath: String) {
+                            failed += sourcePath
+                        }
+                        override fun onLeaveSource(sourcePath: String) = Unit
+                        override fun validateBeforeCommit() = Unit
+                    },
+                )
+            }
+            assertEquals(listOf(mDataDir.path), failed)
+            assertArrayEquals(before, NativeLib.snapshotDirectoryState(mDataDir.path))
+            assertEquals("[]", RusticWrapper.listSnapshots(repositoryPath = repo, password = "password"))
+        } finally {
+            Os.chmod(mDatabase.path, OsConstants.S_IRUSR or OsConstants.S_IWUSR)
+        }
+    }
+
+    @Test
+    fun cancellationAfterLastReaderVetoesPublicationAcrossJni() {
+        System.loadLibrary("rustic")
+        val repo = File(mFixtureDir, "repo-veto").path
+        RusticWrapper.initRepository(repositoryPath = repo, password = "password")
+        mDatabase.writeText("content")
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val error = assertThrows(RuntimeException::class.java) {
+            RusticWrapper.createSnapshot(
+                repositoryPath = repo,
+                password = "password",
+                sourcePaths = mapOf(mDataDir.path to "data"),
+                guardedPaths = listOf(mDataDir.path),
+                lifecycleCallback = object : RusticWrapper.SourceLifecycleCallback {
+                    override fun tryEnterSource(sourcePath: String): Boolean {
+                        events += "enter"
+                        return true
+                    }
+
+                    override fun onSourceReadError(sourcePath: String) {
+                        error("Unexpected source read error")
+                    }
+
+                    override fun onLeaveSource(sourcePath: String) {
+                        events += "leave"
+                    }
+
+                    override fun validateBeforeCommit() {
+                        events += "validate"
+                        error("owner died")
+                    }
+                },
+            )
+        }
+        assertEquals(listOf("enter", "leave", "validate"), events)
+        assertTrue(error.message.orEmpty().contains("owner died"))
+        assertEquals("[]", RusticWrapper.listSnapshots(repositoryPath = repo, password = "password"))
+    }
+
+    @Test
+    fun rusticLifecycleEnterExceptionPreventsSnapshotPublication() {
+        System.loadLibrary("rustic")
+        val repoDir = File(mFixtureDir, "repo-abort")
+        val app1Dir = File(mFixtureDir, "abort-app1").apply { assertTrue(mkdirs()) }
+        val app2Dir = File(mFixtureDir, "abort-app2").apply { assertTrue(mkdirs()) }
+        File(app1Dir, "data").writeText("one")
+        File(app2Dir, "data").writeText("two")
+        RusticWrapper.initRepository(repositoryPath = repoDir.path, password = "password")
+
+        val events = Collections.synchronizedList(mutableListOf<String>())
+        val error = assertThrows(RuntimeException::class.java) {
+            RusticWrapper.createSnapshot(
+                repositoryPath = repoDir.path,
+                password = "password",
+                sourcePaths = mapOf(
+                    app1Dir.path to "1-app1",
+                    app2Dir.path to "2-app2",
+                ),
+                guardedPaths = listOf(app1Dir.path, app2Dir.path),
+                lifecycleCallback = object : RusticWrapper.SourceLifecycleCallback {
+                    override fun tryEnterSource(sourcePath: String): Boolean {
+                        events += "enter:$sourcePath"
+                        if (sourcePath == app2Dir.path) {
+                            throw IllegalStateException("baseline failed")
+                        }
+                        return true
+                    }
+
+                    override fun onSourceReadError(sourcePath: String) {
+                        error("Unexpected source read error")
+                    }
+
+                    override fun onLeaveSource(sourcePath: String) {
+                        events += "leave:$sourcePath"
+                    }
+
+                    override fun validateBeforeCommit() {
+                        error("Commit after failed entry")
+                    }
+                },
+            )
+        }
+
+        assertTrue(error.message.orEmpty().contains("baseline failed"))
+        assertEquals(1, events.count { it == "enter:${app1Dir.path}" })
+        assertEquals(1, events.count { it == "leave:${app1Dir.path}" })
+        assertEquals(1, events.count { it == "enter:${app2Dir.path}" })
+        assertEquals(0, events.count { it == "leave:${app2Dir.path}" })
+        assertEquals("[]", RusticWrapper.listSnapshots(repositoryPath = repoDir.path, password = "password"))
     }
 }

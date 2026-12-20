@@ -11,6 +11,8 @@ import android.system.Os
 import android.system.OsConstants
 import androidx.annotation.RequiresApi
 import androidx.annotation.WorkerThread
+import com.xayah.databackup.util.PathHelper.BACKING_STORAGE_ROOT
+import com.xayah.databackup.util.PathHelper.EMULATED_STORAGE_ROOT
 import com.xayah.databackup.util.PathHelper.EXTERNAL_OBB_DIR_NAME
 import com.xayah.libnative.NativeLib
 import com.xayah.libnative.NativeLib.SELINUX_ANDROID_RESTORECON_FORCE
@@ -46,9 +48,7 @@ internal class RestoreExternalDataHelper {
         val EMULATED_FILESYSTEMS = DERIVED_FILESYSTEMS + FILESYSTEM_FUSE
         const val MOUNT_OPTION_UNSHARED_OBB = "unshared_obb"
 
-        const val BACKING_STORAGE_ROOT = "/data/media"
         const val RUNTIME_STORAGE_ROOT = "/mnt/runtime/default/emulated"
-        const val EMULATED_STORAGE_ROOT = "/storage/emulated"
         const val USER_MOUNT_ROOT = "/mnt/user"
         const val EMULATED_DIRECTORY = "emulated"
         const val ANDROID_DIRECTORY = "Android"

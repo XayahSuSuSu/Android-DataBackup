@@ -571,7 +571,7 @@
     <string name="backup_affected_apps">برنامه‌های تحت تأثیر</string>
     <string name="copy_full_snapshot_id">رونوشت شناسه کامل</string>
     <string name="backup_archive_dirty_data">بایگانی‌های تأییدنشده دور انداخته شدند. برنامه‌های تحت تأثیر را ببندید و دوباره تلاش کنید.</string>
-    <string name="backup_rustic_dirty_data">اسنپ‌شات ذخیره‌شده ممکن است داده‌های ناسازگار داشته باشد. پیش از بازیابی دوباره پشتیبان بگیرید.</string>
+    <string name="backup_rustic_dirty_data">برنامه‌هایی با داده‌های تأییدنشده از پشتیبان حذف شدند. آن‌ها را ببندید و دوباره تلاش کنید.</string>
     <string name="zygisk_guard_module_name" tools:ignore="UnusedResources">محافظ Zygisk %1$s</string>
     <string name="zygisk_guard_module_description" tools:ignore="UnusedResources">به‌طور موقت از راه‌اندازی دوباره برنامه‌ها هنگام پشتیبان‌گیری یا بازیابی جلوگیری می‌کند. نیاز به Zygisk دارد.</string>
     <string name="zygisk_guard_module_unsupported_android" tools:ignore="UnusedResources">اندروید ۷.۰ یا بالاتر لازم است.</string>

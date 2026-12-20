@@ -6,9 +6,11 @@ use rustic_core::{
     SnapshotOptions,
 };
 use std::path::{Component, Path};
+use std::sync::Arc;
 
 use crate::Result;
-use crate::mapped_source::{MappedSource, SourceMapping};
+use crate::mapped_source::{MappedSource, SourceLifecycleCallback, SourceMapping};
+use crate::snapshot_backend::SnapshotBackend;
 
 use crate::progress::{AndroidProgressBars, RusticProgressCallback};
 
@@ -50,10 +52,34 @@ pub fn create_snapshot(
     source_paths: &[SourceMapping],
     tags: &[String],
 ) -> Result<String> {
-    create_snapshot_from_repository(
-        open_repository(repository_path, password)?,
+    archive_sources(
+        repository_path,
+        password,
+        None,
         source_paths,
         tags,
+        &[],
+        None,
+    )
+}
+
+/// Backs up the source paths with per-source lifecycle callbacks for guarded roots.
+pub fn create_snapshot_with_lifecycle(
+    repository_path: &str,
+    password: &str,
+    source_paths: &[SourceMapping],
+    tags: &[String],
+    guarded_paths: &[String],
+    lifecycle: Arc<dyn SourceLifecycleCallback>,
+) -> Result<String> {
+    archive_sources(
+        repository_path,
+        password,
+        None,
+        source_paths,
+        tags,
+        guarded_paths,
+        Some(lifecycle),
     )
 }
 
@@ -67,33 +93,86 @@ pub fn create_snapshot_with_progress<C: RusticProgressCallback>(
     tags: &[String],
     callback: C,
 ) -> Result<String> {
-    create_snapshot_from_repository(
-        open_repository_with_progress(repository_path, password, callback)?,
+    archive_sources(
+        repository_path,
+        password,
+        Some(AndroidProgressBars::new(callback)),
         source_paths,
         tags,
+        &[],
+        None,
     )
 }
 
-fn create_snapshot_from_repository(
-    repo: Repository<OpenStatus>,
+/// Backs up the source paths while reporting byte progress and invoking lifecycle callbacks for guarded roots.
+pub fn create_snapshot_with_progress_and_lifecycle<C: RusticProgressCallback>(
+    repository_path: &str,
+    password: &str,
     source_paths: &[SourceMapping],
     tags: &[String],
+    callback: C,
+    guarded_paths: &[String],
+    lifecycle: Arc<dyn SourceLifecycleCallback>,
 ) -> Result<String> {
-    let repo = repo.to_indexed_ids()?;
-    let source = MappedSource::new(source_paths)?;
+    archive_sources(
+        repository_path,
+        password,
+        Some(AndroidProgressBars::new(callback)),
+        source_paths,
+        tags,
+        guarded_paths,
+        Some(lifecycle),
+    )
+}
+
+fn archive_sources(
+    repository_path: &str,
+    password: &str,
+    progress: Option<AndroidProgressBars>,
+    source_paths: &[SourceMapping],
+    tags: &[String],
+    guarded_paths: &[String],
+    lifecycle: Option<Arc<dyn SourceLifecycleCallback>>,
+) -> Result<String> {
+    let source = Arc::new(MappedSource::new_with_lifecycle(
+        source_paths,
+        guarded_paths,
+        lifecycle,
+    )?);
+    let backends = SnapshotBackend::wrap(backends(repository_path)?, source.clone());
+    let options = RepositoryOptions::default();
+    let repo = match progress {
+        Some(progress) => Repository::new_with_progress(&options, &backends, progress)?,
+        None => Repository::new(&options, &backends)?,
+    }
+    .open(&Credentials::password(password))?
+    .to_indexed_ids()?;
     let snapshot_options = tags
         .iter()
         .try_fold(SnapshotOptions::default(), |options, tag| {
             options.add_tags(tag)
         })?;
-    let snapshot = repo.archive(
+    let paths = source.snapshot_paths();
+    // Rustic indexes the first path. All guarded roots may have failed preparation.
+    if paths.is_empty() {
+        let validation = source.validate_before_commit();
+        if let Some(message) = source.take_abort_error() {
+            return Err(message.into());
+        }
+        validation?;
+        return Err("No available Rustic backup sources".into());
+    }
+    let archive_result = repo.archive(
         &BackupOptions::default(),
-        &source,
+        source.as_ref(),
         snapshot_options.to_snapshot()?,
-        &source.snapshot_paths(),
-    )?;
+        &paths,
+    );
+    if let Some(abort_error) = source.take_abort_error() {
+        return Err(abort_error.into());
+    }
 
-    Ok(snapshot.id.to_hex().to_string())
+    Ok(archive_result?.id.to_hex().to_string())
 }
 
 /// Restores the selected snapshot to the destination path.
@@ -274,19 +353,6 @@ fn open_repository(repository_path: &str, password: &str) -> Result<Repository<O
         Repository::new(&RepositoryOptions::default(), &backends(repository_path)?)?
             .open(&Credentials::password(password))?,
     )
-}
-
-fn open_repository_with_progress<C: RusticProgressCallback>(
-    repository_path: &str,
-    password: &str,
-    callback: C,
-) -> Result<Repository<OpenStatus>> {
-    Ok(Repository::new_with_progress(
-        &RepositoryOptions::default(),
-        &backends(repository_path)?,
-        AndroidProgressBars::new(callback),
-    )?
-    .open(&Credentials::password(password))?)
 }
 
 fn backends(repository_path: &str) -> Result<RepositoryBackends> {

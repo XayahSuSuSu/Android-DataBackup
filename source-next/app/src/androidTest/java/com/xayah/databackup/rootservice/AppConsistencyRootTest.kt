@@ -19,6 +19,7 @@ import com.xayah.databackup.entity.backup.BackupOutcome
 import com.xayah.databackup.entity.backup.BackupRequest
 import com.xayah.databackup.entity.backup.BackupSelection
 import com.xayah.databackup.entity.backup.BackupSourceCategory
+import com.xayah.databackup.entity.backup.BackupStage
 import com.xayah.databackup.entity.backup.STATUS_DIRTY_DATA
 import com.xayah.databackup.service.backup.BackupAppSourceHelper
 import com.xayah.databackup.service.backup.BackupMetadataHelper
@@ -29,6 +30,8 @@ import com.xayah.databackup.service.backup.rustic.RusticBackupHelper
 import com.xayah.databackup.service.backup.rustic.RusticBackupSourceHelper
 import com.xayah.databackup.util.PathHelper
 import com.xayah.databackup.util.ShellHelper
+import com.xayah.libnative.NativeLib
+import com.xayah.libnative.RusticWrapper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
@@ -50,6 +53,55 @@ import com.xayah.databackup.database.entity.App as BackupApp
  */
 @RunWith(AndroidJUnit4::class)
 class AppConsistencyRootTest {
+    @Test
+    fun rusticRechecksEarlierDirectoryWhenSiblingEntersAfterUnlock() {
+        System.loadLibrary("nativelib")
+        System.loadLibrary("rustic")
+        val root = File(App.application.cacheDir, UUID.randomUUID().toString())
+        check(root.mkdir())
+        try {
+            // An empty first directory has no deferred readers. Its lease ends before the second enter callback.
+            val ce = File(root, "ce").apply { check(mkdir()) }
+            val de = File(root, "de").apply { check(mkdir()) }
+            val repository = File(root, "repo").path
+            val target = GuardedAppTarget(packageName = "fixture", userId = 0)
+            RusticWrapper.initRepository(repositoryPath = repository, password = "test")
+            val guard = RusticSourceGuard(
+                mSourcesByPath = mapOf(ce.path to target, de.path to target),
+                mOpenSession = { _, _ -> ZygiskGuardSession() },
+                mGetFingerprint = NativeLib::snapshotDirectoryState,
+                mApkPaths = emptySet(),
+            )
+            guard.use {
+                val callback = object : RusticWrapper.SourceLifecycleCallback by guard {
+                    override fun tryEnterSource(sourcePath: String): Boolean {
+                        if (sourcePath == de.path) {
+                            File(ce, "version").writeText("2")
+                            File(de, "version").writeText("2")
+                        }
+                        return guard.tryEnterSource(sourcePath)
+                    }
+                }
+                val failure = runCatching {
+                    RusticWrapper.createSnapshot(
+                        repositoryPath = repository,
+                        password = "test",
+                        sourcePaths = mapOf(ce.path to "data/user/0/fixture", de.path to "data/user_de/0/fixture"),
+                        guardedPaths = listOf(ce.path, de.path),
+                        lifecycleCallback = callback,
+                    )
+                }
+                assertTrue(failure.isFailure)
+                assertTrue(guard.isRetryRequested)
+                assertEquals("[]", RusticWrapper.listSnapshots(repositoryPath = repository, password = "test").trim())
+                assertEquals(setOf(ce.path), guard.dirtyPaths)
+                assertTrue(guard.failedPaths.isEmpty())
+            }
+        } finally {
+            check(root.deleteRecursively())
+        }
+    }
+
     @Test
     fun disposableAppBackupAndRestore() {
         val marker = InstrumentationRegistry.getArguments().getString("disposableFixture")
@@ -147,20 +199,19 @@ class AppConsistencyRootTest {
                 val config = BackupConfig(path = outputDir.path, backupBackend = backend)
                 val request = BackupRequest(BackupSelection(config, apps = listOf(app)))
                 val rusticEvents = mutableListOf<BackupEvent>()
-                val dirty = rustic.backup(request) { event ->
+                RemoteRootService.writeText(path = sourcePath, text = "rustic")
+                val clean = rustic.backup(request) { event ->
                     rusticEvents += event
                     if (event is BackupEvent.SnapshotCreated) {
-                        runBlocking(Dispatchers.IO) { RemoteRootService.writeText(sourcePath, "rustic") }
+                        // Phase 4 verifies and unlocks each source before SnapshotCreated is emitted.
+                        runBlocking(Dispatchers.IO) { RemoteRootService.writeText(path = sourcePath, text = "post-snapshot") }
                     }
                 }
-                assertTrue(dirty.hasFailures)
-                assertTrue(dirty.snapshotId.isNotBlank())
+                assertFalse(clean.hasFailures)
+                assertTrue(clean.snapshotId.isNotBlank())
                 assertEquals(1, rusticEvents.count { it is BackupEvent.ZygiskGuardChecked })
                 val parts = rusticEvents.filterIsInstance<BackupEvent.PartChanged>()
-                assertEquals(1, parts.count { it.exitCode == STATUS_DIRTY_DATA })
-                assertEquals(BackupOutcome.Completed, parts.single { it.category == BackupSourceCategory.ExternalData }.outcome)
-                val clean = rustic.backup(BackupRequest(request.getSelection())) {}
-                assertFalse(clean.hasFailures)
+                assertTrue(parts.all { it.outcome == BackupOutcome.Completed })
                 RemoteRootService.writeText(sourcePath, "modified")
                 RemoteRootService.restoreRusticAppInternalData(
                     PathHelper.getBackupRepoDir(outputDir.path), backend.password, clean.snapshotId, packageName, 0, 0, listOf(dataPath),
@@ -171,6 +222,44 @@ class AppConsistencyRootTest {
                     PathHelper.getBackupRepoDir(outputDir.path), backend.password, clean.snapshotId, packageName, 0, 0, listOf(externalPath),
                 )
                 assertEquals("external", RemoteRootService.readText(externalFile))
+
+                // Remove one selected source after collection. Its APK and readable CE must disappear too.
+                app.option.apk = true
+                val survivor = app.copy(
+                    packageName = InstrumentationRegistry.getInstrumentation().context.packageName,
+                    option = Option(apk = true, internalData = false, externalData = false, additionalData = false),
+                )
+                val retryEvents = mutableListOf<BackupEvent>()
+                var attempts = 0
+                val partial = rustic.backup(BackupRequest(BackupSelection(config = config, apps = listOf(app, survivor)))) { event ->
+                    retryEvents += event
+                    if (event == BackupEvent.StageChanged(BackupStage.WriteBackup) && ++attempts == 1) {
+                        runBlocking(Dispatchers.IO) { check(RemoteRootService.deleteRecursively(externalPath)) }
+                    }
+                }
+                assertTrue(partial.hasFailures)
+                assertEquals(2, attempts)
+                assertEquals(partial.snapshotId, retryEvents.filterIsInstance<BackupEvent.SnapshotCreated>().single().id)
+                val outcomes = retryEvents.filterIsInstance<BackupEvent.PartChanged>()
+                assertTrue(outcomes.any { it.key == survivor.pkgUserKey && it.outcome == BackupOutcome.Completed })
+                assertTrue(outcomes.any { it.key == app.pkgUserKey && it.category == BackupSourceCategory.Apk && it.outcome == BackupOutcome.Failed })
+                assertFalse(outcomes.any { it.key == app.pkgUserKey && it.outcome == BackupOutcome.Completed })
+                val repository = RusticRepository()
+                val repositoryPath = PathHelper.getBackupRepoDir(outputDir.path)
+                val snapshots = repository.listSnapshots(repositoryPath = repositoryPath, password = backend.password)
+                assertEquals(setOf(clean.snapshotId, partial.snapshotId), snapshots.map { it.id }.toSet())
+                val paths = snapshots.single { it.id == partial.snapshotId }.paths
+                assertFalse(paths.any { it.contains(packageName) })
+                assertTrue(paths.any { it.contains(survivor.packageName) })
+                val manifestPath = PathHelper.getRusticSnapshotMetadataFilePath(PathHelper.getRusticManifestFileRelativePath())
+                val manifest = repository.readSnapshotTextFiles(
+                    repositoryPath = repositoryPath,
+                    password = backend.password,
+                    snapshotId = partial.snapshotId,
+                    paths = listOf(manifestPath),
+                ).getValue(manifestPath)
+                assertFalse(manifest.contains(packageName))
+                assertTrue(manifest.contains(survivor.packageName))
             } finally {
                 check(RemoteRootService.deleteRecursively(outputDir.path))
                 if (RemoteRootService.exists(externalPath)) {

@@ -161,7 +161,8 @@ class ArchiveBackupAppsHelper(private val mSourceHelper: BackupAppSourceHelper) 
         check(directory.mkdir()) { "Cannot create APK metadata directory" }
         try {
             val metadata = File(directory, ApkInstallSource.FILE_NAME)
-            metadata.writeText(RemoteRootService.getApkInstallSource(app.packageName, app.userId).serialize())
+            val source = RemoteRootService.getApkInstallSource(packageName = app.packageName, userId = app.userId)
+            metadata.writeText(checkNotNull(source) { "Package no longer installed" }.serialize())
             val args = getArchiveArgs(inputs + metadata.path)
             return runCatching {
                 RemoteRootService.packageAndCompressArchive(outputPath, args, callback).also { currentCoroutineContext().ensureActive() }

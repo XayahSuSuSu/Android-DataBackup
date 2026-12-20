@@ -1,5 +1,6 @@
 package com.xayah.databackup.entity.backup
 
+import com.xayah.databackup.BuildConfig
 import com.xayah.databackup.entity.BackupBackend
 import com.xayah.databackup.entity.BackupBackendType
 import com.xayah.databackup.entity.BackupConfig
@@ -11,6 +12,11 @@ import kotlin.uuid.Uuid
  */
 class BackupRequest(selection: BackupSelection, val id: String = Uuid.random().toString(), val createdAt: Long = System.currentTimeMillis()) {
     private val mSelection = selection.deepCopy()
+
+    init {
+        require(mSelection.apps.orEmpty().none { it.packageName == BuildConfig.APPLICATION_ID }) { "Cannot back up DataBackup itself" }
+    }
+
     val backendType: BackupBackendType = when (mSelection.config.backupBackend) {
         is BackupBackend.Archive -> BackupBackendType.Archive
         is BackupBackend.Rustic -> BackupBackendType.Rustic

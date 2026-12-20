@@ -119,6 +119,9 @@ Use the Gradle wrapper from repository root:
   Record unrelated defects separately instead of mixing behavior changes into a structural refactor.
 
 ## Testing Guidelines
+- Do not expose internal state, widen visibility, or add callbacks, default arguments, or no-op implementations solely for tests.
+  Test observable behavior through production APIs. Keep mocks and test doubles in test sources or Rust `#[cfg(test)]` blocks.
+  When changing production APIs, update affected tests and rerun them after removing temporary helpers. Preserve coverage of failure paths.
 - Test classes are temporary verification tools only. After verification passes, remove them and their dedicated fixtures and helpers before
   delivery. Do not retain test classes in the final source tree or commits, including example tests and temporary test classes in production packages.
 - Keep a concise record of the checks and results. If a check fails or cannot run, record the unresolved limitation; cleanup does not mean it passed.

@@ -50,6 +50,8 @@ import com.xayah.databackup.entity.rustic.requireFullSnapshotId
 import com.xayah.databackup.parcelables.ArchiveOperationResultParcelable
 import com.xayah.databackup.parcelables.BytesParcelable
 import com.xayah.databackup.parcelables.FilePathParcelable
+import com.xayah.databackup.parcelables.RusticGuardedSourceParcelable
+import com.xayah.databackup.parcelables.RusticSnapshotResultParcelable
 import com.xayah.databackup.parcelables.StatFsParcelable
 import com.xayah.databackup.rootservice.install.ApkInstallConnection
 import com.xayah.databackup.rootservice.install.ApkInstallSession
@@ -128,26 +130,30 @@ object RemoteRootService {
 
     private fun writeToParcel(context: Context, block: (Parcel) -> Unit): ParcelFileDescriptor {
         val parcel = Parcel.obtain()
-        parcel.setDataPosition(0)
-        block(parcel)
-        val tmpFile = File.createTempFile(TMP_PARCEL_PREFIX, TMP_SUFFIX, context.cacheDir)
-        tmpFile.delete()
-        tmpFile.createNewFile()
-        tmpFile.writeBytes(parcel.marshall())
-        val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_WRITE)
-        tmpFile.delete()
-        parcel.recycle()
-        return pfd
+        try {
+            block(parcel)
+            val file = File.createTempFile(TMP_PARCEL_PREFIX, TMP_SUFFIX, context.cacheDir)
+            try {
+                file.writeBytes(parcel.marshall())
+                return ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
+            } finally {
+                file.delete()
+            }
+        } finally {
+            parcel.recycle()
+        }
     }
 
-    private fun readFromParcel(pfd: ParcelFileDescriptor, block: (Parcel) -> Unit) {
-        val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
-        val bytes = stream.readBytes()
+    private fun <T> readFromParcel(pfd: ParcelFileDescriptor, block: (Parcel) -> T): T {
+        val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
         val parcel = Parcel.obtain()
-        parcel.unmarshall(bytes, 0, bytes.size)
-        parcel.setDataPosition(0)
-        block(parcel)
-        parcel.recycle()
+        try {
+            parcel.unmarshall(bytes, 0, bytes.size)
+            parcel.setDataPosition(0)
+            return block(parcel)
+        } finally {
+            parcel.recycle()
+        }
     }
 
     private var mMutex = Mutex()
@@ -192,6 +198,7 @@ object RemoteRootService {
         private lateinit var mActivityManager: ActivityManagerHidden
         private lateinit var mZygiskGuardHelper: ZygiskGuardHelper
         private val mZygiskGuardSessions = ZygiskGuardSessions()
+        private val mRusticSourceGuards = mutableSetOf<RusticSourceGuard>()
         private val mLock = Any()
         private var mApkInstallSession: ApkInstallSession? = null
 
@@ -216,6 +223,10 @@ object RemoteRootService {
         }
 
         fun close() {
+            val guards = synchronized(mRusticSourceGuards) {
+                mRusticSourceGuards.toList().also { mRusticSourceGuards.clear() }
+            }
+            guards.forEach { it.abort() }
             mZygiskGuardSessions.close()
             closeApkInstallers()
         }
@@ -504,29 +515,40 @@ object RemoteRootService {
             return NativeLib.calculateTreeSize(path)
         }
 
-        override fun getApkInstallSource(packageName: String, userId: Int): String {
+        override fun getApkInstallSource(packageName: String, userId: Int): String? {
             val manager = mSystemContext.castTo<ContextHidden>()
                 .createPackageContextAsUser(SYSTEM_PACKAGE_NAME, 0, UserHandleHidden.of(userId)).packageManager
             val source = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                val info = manager.getInstallSourceInfo(packageName)
+                val info = try {
+                    manager.getInstallSourceInfo(packageName)
+                } catch (_: PackageManager.NameNotFoundException) {
+                    return null
+                }
                 ApkInstallSource(
                     initiatingPackageName = info.initiatingPackageName,
                     installingPackageName = info.installingPackageName,
                     originatingPackageName = info.originatingPackageName
                 )
             } else {
-                ApkInstallSource(installingPackageName = manager.getInstallerPackageName(packageName))
+                val installer = try {
+                    manager.getInstallerPackageName(packageName)
+                } catch (_: IllegalArgumentException) {
+                    // getInstallerPackageName throws IllegalArgumentException for unknown packages.
+                    return null
+                }
+                ApkInstallSource(installingPackageName = installer)
             }
             return source.serialize()
         }
 
         override fun getPackageSourceDir(packageName: String, userId: Int): List<String> {
-            val sourceDirList = mutableListOf<String>()
-            val packageInfo = mPackageManagerHidden.getPackageInfoAsUser(packageName, 0, userId)
-            packageInfo.applicationInfo?.sourceDir?.also { sourceDirList.add(it) }
-            val splitSourceDirs = packageInfo.applicationInfo?.splitSourceDirs
-            if (splitSourceDirs.isNullOrEmpty().not()) for (i in splitSourceDirs) sourceDirList.add(i)
-            return sourceDirList
+            val app = try {
+                mPackageManagerHidden.getPackageInfoAsUser(packageName, 0, userId).applicationInfo
+            } catch (_: PackageManager.NameNotFoundException) {
+                return emptyList()
+            }
+            val baseApk = app?.sourceDir ?: return emptyList()
+            return listOf(baseApk) + app.splitSourceDirs.orEmpty()
         }
 
         override fun packageAndCompressArchive(
@@ -582,11 +604,116 @@ object RemoteRootService {
         override fun createRusticSnapshot(
             repositoryPath: String,
             password: String,
-            sourcePaths: Map<String, String>,
+            sources: ParcelFileDescriptor,
             tags: List<String>,
-            callback: ICallback?
-        ): String {
-            return RusticWrapper.createSnapshot(repositoryPath, password, sourcePaths, tags, callback)
+            owner: IBinder,
+            callback: ICallback?,
+        ): ParcelFileDescriptor {
+            val (sourcePaths, guardedSources) = readFromParcel(sources) { parcel ->
+                val paths = buildMap {
+                    repeat(parcel.readInt()) {
+                        put(checkNotNull(parcel.readString()), checkNotNull(parcel.readString()))
+                    }
+                }
+                paths to checkNotNull(parcel.createTypedArrayList(RusticGuardedSourceParcelable.CREATOR))
+            }
+            val result = createSnapshot(
+                repositoryPath = repositoryPath,
+                password = password,
+                sourcePaths = sourcePaths,
+                guardedSources = guardedSources,
+                tags = tags,
+                owner = owner,
+                callback = callback,
+            )
+            return writeToParcel(mContext) { parcel -> result.writeToParcel(parcel = parcel, flags = 0) }
+        }
+
+        private fun createSnapshot(
+            repositoryPath: String,
+            password: String,
+            sourcePaths: Map<String, String>,
+            guardedSources: List<RusticGuardedSourceParcelable>,
+            tags: List<String>,
+            owner: IBinder,
+            callback: ICallback?,
+        ): RusticSnapshotResultParcelable {
+            val (excludedAppSources, includedAppSources) = guardedSources.partition { it.mIsExcluded }
+            val apkPaths = includedAppSources.filter { it.mIsApk }.mapTo(mutableSetOf()) { it.mSourcePath }
+            validateRusticExclusions(
+                sourcePaths = sourcePaths.keys,
+                excludedPaths = excludedAppSources.filterNot { it.mIsApk && it.mSourcePath in apkPaths }.map { it.mSourcePath },
+            )
+            if (includedAppSources.isEmpty()) {
+                // No app data or APKs to monitor, so we can skip the source guard.
+                val snapshotId = RusticWrapper.createSnapshot(
+                    repositoryPath = repositoryPath,
+                    password = password,
+                    sourcePaths = sourcePaths,
+                    tags = tags,
+                    callback = callback,
+                )
+                return RusticSnapshotResultParcelable(
+                    mSnapshotId = snapshotId,
+                    mDirtyPaths = emptyList(),
+                    mIsGuardLost = false,
+                )
+            }
+            val sourcesByPath = includedAppSources.filterNot { it.mIsApk }.associate { source ->
+                source.mSourcePath to GuardedAppTarget(packageName = source.mPackageName, userId = source.mUserId)
+            }
+            val guard = RusticSourceGuard(
+                mSourcesByPath = sourcesByPath,
+                mApkPaths = apkPaths,
+                mOpenSession = { packageName, userId ->
+                    // Backup can rely on directory fingerprints if the app cannot be stopped safely.
+                    mZygiskGuardHelper.openSession(packageName = packageName, userId = userId, requireStoppable = false)
+                },
+                mGetFingerprint = { path -> NativeLib.snapshotDirectoryState(path) },
+            )
+            val death = IBinder.DeathRecipient { guard.abort() }
+            synchronized(mRusticSourceGuards) {
+                mRusticSourceGuards += guard
+            }
+            runCatching {
+                owner.linkToDeath(death, 0)
+            }.onFailure {
+                synchronized(mRusticSourceGuards) {
+                    mRusticSourceGuards.remove(guard)
+                }
+                guard.close()
+            }.getOrThrow()
+            try {
+                val snapshotId = try {
+                    RusticWrapper.createSnapshot(
+                        repositoryPath = repositoryPath,
+                        password = password,
+                        sourcePaths = sourcePaths,
+                        tags = tags,
+                        callback = callback,
+                        guardedPaths = includedAppSources.map { it.mSourcePath }.distinct(),
+                        lifecycleCallback = guard,
+                    )
+                } catch (error: RuntimeException) {
+                    if (error is CancellationException || guard.isAborted || guard.isRetryRequested.not()) {
+                        throw error
+                    }
+                    ""
+                }
+                // Native code checks for cancellation and verifies app sources before saving the snapshot.
+                return RusticSnapshotResultParcelable(
+                    mSnapshotId = snapshotId,
+                    mDirtyPaths = guard.dirtyPaths.toList(),
+                    mFailedPaths = guard.failedPaths.toList(),
+                    mIsGuardLost = guard.isGuardLost,
+                )
+            } finally {
+                synchronized(mRusticSourceGuards) {
+                    mRusticSourceGuards.remove(guard)
+                }
+                guard.close()
+                runCatching { owner.unlinkToDeath(death, 0) }
+            }
         }
 
         override fun readRusticSnapshotTextFiles(
@@ -1196,23 +1323,19 @@ object RemoteRootService {
     }
 
     suspend fun writeText(path: String, text: String) {
-        getService()?.writeText(
-            path,
-            writeToParcel(App.application) { parcel ->
-                parcel.writeString(text)
-            }
-        )
+        val service = getService() ?: return
+        writeToParcel(App.application) { it.writeString(text) }.use { service.writeText(path, it) }
     }
 
     suspend fun calculateTreeSize(path: String): Long {
         return getService()?.calculateTreeSize(path) ?: 0
     }
 
-    suspend fun getApkInstallSource(packageName: String, userId: Int): ApkInstallSource =
-        ApkInstallSource.deserialize(requireService().getApkInstallSource(packageName, userId))
+    suspend fun getApkInstallSource(packageName: String, userId: Int): ApkInstallSource? =
+        requireService().getApkInstallSource(packageName, userId)?.let { ApkInstallSource.deserialize(it) }
 
     suspend fun getPackageSourceDir(packageName: String, userId: Int): List<String> {
-        return getService()?.getPackageSourceDir(packageName, userId) ?: listOf()
+        return requireService().getPackageSourceDir(packageName, userId)
     }
 
     suspend fun packageAndCompressArchive(
@@ -1255,10 +1378,22 @@ object RemoteRootService {
         repositoryPath: String,
         password: String,
         sourcePaths: Map<String, String>,
+        guardedSources: List<RusticGuardedSourceParcelable> = emptyList(),
         tags: List<String> = emptyList(),
         callback: ICallback? = null,
-    ): String {
-        return getService()?.createRusticSnapshot(repositoryPath, password, sourcePaths, tags, callback) ?: ""
+    ): RusticSnapshotResultParcelable = withContext(Dispatchers.IO) {
+        val service = requireService()
+        // Use file descriptors to avoid Binder transaction size limits.
+        val sources = writeToParcel(App.application) { parcel ->
+            parcel.writeInt(sourcePaths.size)
+            for ((source, destination) in sourcePaths) {
+                parcel.writeString(source)
+                parcel.writeString(destination)
+            }
+            parcel.writeTypedList(guardedSources)
+        }
+        val result = sources.use { service.createRusticSnapshot(repositoryPath, password, it, tags, Binder(), callback) }
+        readFromParcel(pfd = result, block = RusticSnapshotResultParcelable.CREATOR::createFromParcel)
     }
 
     suspend fun readRusticSnapshotTextFiles(repositoryPath: String, password: String, snapshotId: String, paths: List<String>): String {

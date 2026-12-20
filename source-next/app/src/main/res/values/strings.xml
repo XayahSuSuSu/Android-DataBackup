@@ -586,7 +586,7 @@
     <string name="backup_affected_apps">Affected apps</string>
     <string name="copy_full_snapshot_id">Copy full ID</string>
     <string name="backup_archive_dirty_data">Unverified archives were discarded. Close the affected apps and retry.</string>
-    <string name="backup_rustic_dirty_data">The saved snapshot may contain inconsistent data. Back up again before restoring.</string>
+    <string name="backup_rustic_dirty_data">Apps that failed data verification were excluded from this backup. Close them and try again.</string>
 
     <!-- Used by the standalone Zygisk Guard installer. %1$s is the localized app name. -->
     <string name="zygisk_guard_module_name" tools:ignore="UnusedResources">%1$s Zygisk Guard</string>

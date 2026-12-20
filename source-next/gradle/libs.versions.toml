@@ -22,6 +22,7 @@ ktor = "3.5.1"
 libsu = "6.0.0"
 lifecycleRuntimeKtx = "2.11.0"
 material3 = "1.5.0-alpha23"
+mockito = "5.20.0"
 moshi = "1.15.2"
 navigation3 = "1.1.4"
 refine = "4.4.0"
@@ -29,13 +30,13 @@ room = "2.8.4"
 workRuntimeKtx = "2.11.2"
 
 # Gradle
+cmakeVersion = "3.22.1"
 compileSdk = "37"
 minSdk = "24"
+ndkVersion = "30.0.16248370"
 targetSdk = "37"
 versionCode = "3501150" # __(API)____(version)_(abi)
 versionName = "3.0.0"
-ndkVersion = "30.0.16248370"
-cmakeVersion = "3.22.1"
 
 [libraries]
 accompanist-permissions = { module = "com.google.accompanist:accompanist-permissions", version.ref = "accompanistPermissions" }
@@ -49,8 +50,8 @@ androidx-datastore-preferences = { module = "androidx.datastore:datastore-prefer
 androidx-espresso-core = { group = "androidx.test.espresso", name = "espresso-core", version.ref = "espressoCore" }
 androidx-junit = { group = "androidx.test.ext", name = "junit", version.ref = "junitVersion" }
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycleRuntimeKtx" }
-androidx-material3 = { group = "androidx.compose.material3", name = "material3", version.ref = "material3" }
 androidx-lifecycle-viewmodel-navigation3 = { module = "androidx.lifecycle:lifecycle-viewmodel-navigation3", version.ref = "lifecycleRuntimeKtx" }
+androidx-material3 = { group = "androidx.compose.material3", name = "material3", version.ref = "material3" }
 androidx-navigation3-runtime = { module = "androidx.navigation3:navigation3-runtime", version.ref = "navigation3" }
 androidx-navigation3-ui = { module = "androidx.navigation3:navigation3-ui", version.ref = "navigation3" }
 androidx-room-compiler = { module = "androidx.room:room-compiler", version.ref = "room" }
@@ -77,6 +78,7 @@ ktor-client-content-negotiation = { module = "io.ktor:ktor-client-content-negoti
 ktor-serialization-kotlinx-json = { module = "io.ktor:ktor-serialization-kotlinx-json", version.ref = "ktor" }
 libsu-core = { module = "com.github.topjohnwu.libsu:core", version.ref = "libsu" }
 libsu-service = { module = "com.github.topjohnwu.libsu:service", version.ref = "libsu" }
+mockito-core = { group = "org.mockito", name = "mockito-core", version.ref = "mockito" }
 moshi = { module = "com.squareup.moshi:moshi", version.ref = "moshi" }
 moshi-adapters = { module = "com.squareup.moshi:moshi-adapters", version.ref = "moshi" }
 moshi-kotlin-codegen = { module = "com.squareup.moshi:moshi-kotlin-codegen", version.ref = "moshi" }

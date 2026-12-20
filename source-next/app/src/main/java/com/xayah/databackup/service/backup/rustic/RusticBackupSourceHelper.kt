@@ -2,6 +2,8 @@ package com.xayah.databackup.service.backup.rustic
 
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.adapter
+import com.xayah.databackup.database.entity.App
+import com.xayah.databackup.entity.backup.ApkInstallSource
 import com.xayah.databackup.entity.backup.BackupSelection
 import com.xayah.databackup.entity.backup.BackupSkippedSource
 import com.xayah.databackup.entity.backup.BackupSourceCategory
@@ -15,6 +17,7 @@ import com.xayah.databackup.service.backup.BackupAppSourceHelper
 import com.xayah.databackup.service.backup.BackupMetadataHelper
 import com.xayah.databackup.service.backup.BackupMmsSourceHelper
 import com.xayah.databackup.service.backup.BackupSerializationHelper
+import com.xayah.databackup.service.backup.MissingAppDataException
 import com.xayah.databackup.util.PathHelper
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -33,19 +36,42 @@ class RusticBackupSourceHelper(
         selection: BackupSelection,
         stagingPath: String,
         createdAt: Long,
+        onUnavailableApp: (App, List<String>) -> Unit,
     ): RusticBackupSources {
         // Resolve each app's enabled options into existing source paths and missing optional paths.
-        val appPlans = selection.apps.orEmpty().map { app ->
+        val installSources = mutableMapOf<Pair<String, Int>, ApkInstallSource>()
+        val appPlans = selection.apps.orEmpty().mapNotNull { app ->
             currentCoroutineContext().ensureActive()
-            mAppSourceHelper.getAppSources(
-                app = app,
-                apkPaths = if (app.option.apk) {
-                    RemoteRootService.getPackageSourceDir(app.packageName, app.userId)
-                } else {
-                    emptyList()
-                },
-                exists = RemoteRootService::exists,
-            )
+            val apkPaths = if (app.option.apk) {
+                RemoteRootService.getPackageSourceDir(packageName = app.packageName, userId = app.userId)
+            } else {
+                emptyList()
+            }
+            if (app.option.apk && apkPaths.none { it.isNotBlank() }) {
+                onUnavailableApp(app, apkPaths)
+                return@mapNotNull null
+            }
+            val plan = try {
+                mAppSourceHelper.getAppSources(app = app, apkPaths = apkPaths, exists = RemoteRootService::exists)
+            } catch (error: MissingAppDataException) {
+                check(RemoteRootService.checkService()) { "Root service unavailable" }
+                onUnavailableApp(app, apkPaths)
+                return@mapNotNull null
+            }
+            if (app.option.apk) {
+                if (plan.skipped.any { it.category == BackupSourceCategory.Apk }) {
+                    check(RemoteRootService.checkService()) { "Root service unavailable" }
+                    onUnavailableApp(app, apkPaths)
+                    return@mapNotNull null
+                }
+                val source = RemoteRootService.getApkInstallSource(packageName = app.packageName, userId = app.userId)
+                if (source == null) {
+                    onUnavailableApp(app, apkPaths)
+                    return@mapNotNull null
+                }
+                installSources[app.packageName to app.userId] = source
+            }
+            plan
         }
         val usersMap = if (appPlans.isEmpty()) emptyMap() else RemoteRootService.getUsers().associate { it.id to it.name }
         val included = appPlans.flatMap { it.included }.toMutableList()
@@ -88,11 +114,7 @@ class RusticBackupSourceHelper(
                     additionalData = plan.option.additionalData,
                     included = plan.included,
                     skipped = plan.skipped,
-                    installSource = if (plan.option.apk) {
-                        RemoteRootService.getApkInstallSource(plan.packageName, plan.userId)
-                    } else {
-                        null
-                    },
+                    installSource = installSources[plan.packageName to plan.userId],
                 )
             },
             included = included.distinctBy { it.path },

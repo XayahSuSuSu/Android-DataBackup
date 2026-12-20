@@ -31,7 +31,7 @@ interface IRemoteRootService {
     void initRusticRepository(String repositoryPath, String password);
     boolean rusticRepositoryExists(String repositoryPath);
     void validateRusticRepository(String repositoryPath, String password);
-    String createRusticSnapshot(String repositoryPath, String password, in Map<String, String> sourcePaths, in List<String> tags, ICallback callback);
+    ParcelFileDescriptor createRusticSnapshot(String repositoryPath, String password, in ParcelFileDescriptor sources, in List<String> tags, IBinder owner, ICallback callback);
     ParcelFileDescriptor readRusticSnapshotTextFiles(String repositoryPath, String password, String snapshotId, in List<String> paths);
     ParcelFileDescriptor deleteRusticSnapshot(String repositoryPath, String password, String snapshotId);
     ParcelFileDescriptor listRusticSnapshots(String repositoryPath, String password);
@@ -49,7 +49,7 @@ interface IRemoteRootService {
 
     IApkInstallerConnection openApkInstallSession(String action, IBinder owner);
     void closeApkInstallSession(String action);
-    String getApkInstallSource(String packageName, int userId);
+    @nullable String getApkInstallSource(String packageName, int userId);
 
     ParcelFileDescriptor readContacts();
     ParcelFileDescriptor readCallLogs();

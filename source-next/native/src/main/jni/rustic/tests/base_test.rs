@@ -122,7 +122,9 @@ fn restores_only_selected_snapshot_path() -> Result<(), Box<dyn Error>> {
         "password",
         &format!("{snapshot}:data/base.apk"),
         numeric_file.to_str().unwrap(),
-        &rustic_core::RestoreOptions::default().numeric_id(true).verify_existing(true),
+        &rustic_core::RestoreOptions::default()
+            .numeric_id(true)
+            .verify_existing(true),
     )?;
     assert_eq!(fs::read_to_string(numeric_file)?, "apk bytes");
     assert_eq!(fs::read_to_string(restore.join("settings"))?, "app data");
@@ -141,7 +143,9 @@ fn restores_only_selected_snapshot_path() -> Result<(), Box<dyn Error>> {
         "password",
         &format!("{snapshot}:data/app"),
         restore.to_str().unwrap(),
-        &rustic_core::RestoreOptions::default().numeric_id(true).verify_existing(true),
+        &rustic_core::RestoreOptions::default()
+            .numeric_id(true)
+            .verify_existing(true),
     )?;
     assert_eq!(fs::read_to_string(restore.join("settings"))?, "app data");
     #[cfg(unix)]
@@ -647,6 +651,227 @@ fn metadata_only_snapshot_supports_progress_and_validates_mapping() -> Result<()
         );
     }
     rustic::check_repository(repo, "password")?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[derive(Debug, Default)]
+struct RecordingLifecycle {
+    events: Mutex<Vec<String>>,
+    fail_on: Option<String>,
+}
+
+impl RecordingLifecycle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    fn failing_on(path: String) -> Arc<Self> {
+        Arc::new(Self {
+            events: Mutex::new(Vec::new()),
+            fail_on: Some(path),
+        })
+    }
+
+    fn events(&self) -> Vec<String> {
+        self.events.lock().unwrap().clone()
+    }
+}
+
+impl rustic::SourceLifecycleCallback for RecordingLifecycle {
+    fn on_enter(&self, source_path: &str) -> Result<bool, String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("enter:{source_path}"));
+        if self.fail_on.as_deref() == Some(source_path) {
+            return Err(format!("enter failed for {source_path}"));
+        }
+        Ok(true)
+    }
+
+    fn on_read_error(&self, source_path: &str) -> Result<(), String> {
+        Err(format!("unexpected read error for {source_path}"))
+    }
+
+    fn on_leave(&self, source_path: &str) -> std::result::Result<(), String> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("leave:{source_path}"));
+        Ok(())
+    }
+
+    fn validate_before_commit(&self) -> Result<(), String> {
+        self.events.lock().unwrap().push("validate".into());
+        Ok(())
+    }
+}
+
+#[test]
+fn snapshot_with_lifecycle_guards_each_root_and_restores_all_data() -> Result<(), Box<dyn Error>> {
+    let root = temp_path("lifecycle-snapshot")?;
+    let repository = root.join("repo");
+    let first = root.join("app_one");
+    let unguarded = root.join("shared");
+    let second = root.join("app_two");
+    let restore = root.join("restore");
+    fs::create_dir_all(&first)?;
+    fs::create_dir_all(&unguarded)?;
+    fs::create_dir_all(&second)?;
+    fs::write(first.join("db.wal"), vec![b'a'; 128 * 1024])?;
+    fs::write(unguarded.join("note.txt"), "shared")?;
+    fs::write(second.join("prefs.xml"), "prefs")?;
+
+    let repo = repository.to_str().unwrap();
+    rustic::init_repository(repo, "password")?;
+    let first_str = first.to_string_lossy().into_owned();
+    let second_str = second.to_string_lossy().into_owned();
+    let mappings = [
+        rustic::SourceMapping {
+            source_path: first_str.clone(),
+            snapshot_path: "1-app-one".into(),
+        },
+        rustic::SourceMapping {
+            source_path: unguarded.to_string_lossy().into_owned(),
+            snapshot_path: "2-shared".into(),
+        },
+        rustic::SourceMapping {
+            source_path: second_str.clone(),
+            snapshot_path: "3-app-two".into(),
+        },
+    ];
+    let lifecycle = RecordingLifecycle::new();
+    let progress_events = Arc::new(Mutex::new(Vec::new()));
+    let snapshot = rustic::create_snapshot_with_progress_and_lifecycle(
+        repo,
+        "password",
+        &mappings,
+        &["phase4".into()],
+        RecordingProgress {
+            events: progress_events.clone(),
+        },
+        &[first_str.clone(), second_str.clone()],
+        lifecycle.clone(),
+    )?;
+
+    let events = lifecycle.events();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events.last().map(String::as_str), Some("validate"));
+    assert!(events.contains(&format!("enter:{first_str}")));
+    assert!(events.contains(&format!("leave:{first_str}")));
+    assert!(events.contains(&format!("enter:{second_str}")));
+    assert!(events.contains(&format!("leave:{second_str}")));
+    let enter_first = events
+        .iter()
+        .position(|e| e == &format!("enter:{first_str}"))
+        .unwrap();
+    let leave_first = events
+        .iter()
+        .position(|e| e == &format!("leave:{first_str}"))
+        .unwrap();
+    let enter_second = events
+        .iter()
+        .position(|e| e == &format!("enter:{second_str}"))
+        .unwrap();
+    let leave_second = events
+        .iter()
+        .position(|e| e == &format!("leave:{second_str}"))
+        .unwrap();
+    assert!(enter_first < leave_first);
+    assert!(enter_second < leave_second);
+    assert!(enter_first < enter_second);
+    assert!(!progress_events.lock().unwrap().is_empty());
+
+    rustic::restore_snapshot(repo, "password", &snapshot, restore.to_str().unwrap())?;
+    assert_eq!(
+        fs::read(restore.join("1-app-one/db.wal"))?,
+        vec![b'a'; 128 * 1024]
+    );
+    assert_eq!(
+        fs::read_to_string(restore.join("2-shared/note.txt"))?,
+        "shared"
+    );
+    assert_eq!(
+        fs::read_to_string(restore.join("3-app-two/prefs.xml"))?,
+        "prefs"
+    );
+    rustic::check_repository(repo, "password")?;
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
+fn snapshot_lifecycle_enter_error_prevents_publication_and_cleans_up() -> Result<(), Box<dyn Error>>
+{
+    let root = temp_path("lifecycle-error")?;
+    let repository = root.join("repo");
+    let first = root.join("app_one");
+    let second = root.join("app_two");
+    fs::create_dir_all(&first)?;
+    fs::create_dir_all(&second)?;
+    fs::write(first.join("db"), "one")?;
+    fs::write(second.join("db"), "two")?;
+
+    let repo = repository.to_str().unwrap();
+    rustic::init_repository(repo, "password")?;
+    let first_str = first.to_string_lossy().into_owned();
+    let second_str = second.to_string_lossy().into_owned();
+    let mappings = [
+        rustic::SourceMapping {
+            source_path: first_str.clone(),
+            snapshot_path: "1-app-one".into(),
+        },
+        rustic::SourceMapping {
+            source_path: second_str.clone(),
+            snapshot_path: "2-app-two".into(),
+        },
+    ];
+    let lifecycle = RecordingLifecycle::failing_on(second_str.clone());
+    let err = rustic::create_snapshot_with_lifecycle(
+        repo,
+        "password",
+        &mappings,
+        &[],
+        &[first_str.clone(), second_str.clone()],
+        lifecycle.clone(),
+    )
+    .expect_err("expected on_enter error to abort snapshot creation");
+    assert!(err.to_string().contains(&second_str));
+
+    let events = lifecycle.events();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| *e == &format!("enter:{first_str}"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| *e == &format!("leave:{first_str}"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| *e == &format!("enter:{second_str}"))
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|e| *e == &format!("leave:{second_str}"))
+            .count(),
+        0
+    );
+
+    let snapshots: serde_json::Value =
+        serde_json::from_str(&rustic::list_snapshots(repo, "password")?)?;
+    assert_eq!(snapshots.as_array().unwrap().len(), 0);
     fs::remove_dir_all(root)?;
     Ok(())
 }

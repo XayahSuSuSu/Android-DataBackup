@@ -80,6 +80,12 @@ internal class ZygiskGuardHelper(
     /**
      * Acquires the optional UID lock before force-stop to close the restart window.
      * Backup registers its Binder owner before calling [ZygiskGuardSession.stopAppAndWait].
+     *
+     * @param packageName Package name of the target app.
+     * @param userId Android user ID for the target app.
+     * @param requireStoppable Use true for restore to require a safe stop. With false, backup still stops
+     *   ordinary apps but can rely on directory fingerprints for protected apps or a shared UID that stays active.
+     * @param expectedUid If provided, the app's current UID must match this value before the session opens.
      */
     fun openSession(
         packageName: String,

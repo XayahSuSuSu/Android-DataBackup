@@ -11,6 +11,21 @@ object RusticWrapper {
         val verifyExisting: Boolean = false,
     )
 
+    @Keep
+    interface SourceLifecycleCallback {
+        @Keep
+        fun tryEnterSource(sourcePath: String): Boolean
+
+        @Keep
+        fun onSourceReadError(sourcePath: String)
+
+        @Keep
+        fun onLeaveSource(sourcePath: String)
+
+        @Keep
+        fun validateBeforeCommit()
+    }
+
     fun initLogger() = nativeInitLogger()
 
     fun initRepository(repositoryPath: String, password: String) {
@@ -32,7 +47,10 @@ object RusticWrapper {
         sourcePaths: Map<String, String>,
         tags: List<String> = emptyList(),
         callback: Any? = null,
+        guardedPaths: List<String> = emptyList(),
+        lifecycleCallback: SourceLifecycleCallback? = null,
     ): String {
+        require(guardedPaths.isEmpty() || lifecycleCallback != null) { "Guarded sources require a lifecycle callback" }
         val paths = sourcePaths.toList()
         return nativeCreateSnapshot(
             repositoryPath = repositoryPath,
@@ -41,6 +59,8 @@ object RusticWrapper {
             snapshotPaths = paths.map { it.second }.toTypedArray(),
             tags = tags.toTypedArray(),
             callback = callback,
+            guardedPaths = guardedPaths.toTypedArray(),
+            lifecycleCallback = lifecycleCallback,
         )
     }
 
@@ -101,6 +121,8 @@ object RusticWrapper {
         snapshotPaths: Array<String>,
         tags: Array<String>,
         callback: Any?,
+        guardedPaths: Array<String>,
+        lifecycleCallback: SourceLifecycleCallback?,
     ): String
 
     private external fun nativeRestoreSnapshot(

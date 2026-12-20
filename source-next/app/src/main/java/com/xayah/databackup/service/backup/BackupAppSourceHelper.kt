@@ -7,6 +7,8 @@ import com.xayah.databackup.entity.backup.BackupSourceCategory
 import com.xayah.databackup.entity.backup.BackupSourcePath
 import com.xayah.databackup.util.PathHelper
 
+internal class MissingAppDataException(message: String) : IllegalStateException(message)
+
 /**
  * Lists APK and data paths for the selected app backup options. [getCandidatePaths] does not check
  * whether paths exist; [getAppSources] checks them, skips missing paths, and fails if selected internal CE data is missing.
@@ -45,8 +47,8 @@ class BackupAppSourceHelper {
                 continue
             }
 
-            check(app.option.internalData.not() || source.path != appUserDir) {
-                "Internal CE data path does not exist for ${app.packageName}: $appUserDir"
+            if (app.option.internalData && source.path == appUserDir) {
+                throw MissingAppDataException("Internal CE data path does not exist for ${app.packageName}: $appUserDir")
             }
             skipped += BackupSkippedSource(
                 path = source.path,

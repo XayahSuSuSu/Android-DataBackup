@@ -43,7 +43,8 @@ class AppRepository {
         application.readBoolean(FiltersUserAppsBackup),
         application.readBoolean(FiltersSystemAppsBackup),
     ) { apps, userId, filterUserApps, filterSystemApps ->
-        apps.filterApp(userId, filterUserApps, filterSystemApps)
+        apps.filterNot { it.packageName == application.packageName } // DataBackup changes its own data during backup.
+            .filterApp(userId = userId, filterUserApps = filterUserApps, filterSystemApps = filterSystemApps)
     }
 
     val appsFilteredAndSelected: Flow<List<App>> = appsFiltered.map { apps -> apps.filter { it.isSelected } }

@@ -571,7 +571,7 @@
     <string name="backup_affected_apps">Applications touchées</string>
     <string name="copy_full_snapshot_id">Copier l\'id complet</string>
     <string name="backup_archive_dirty_data">Les archives non vérifiées ont été supprimées. Fermez les applications touchées et réessayez.</string>
-    <string name="backup_rustic_dirty_data">La snapshot enregistrée peut contenir des données inconsistantes. recommencez la sauvegarde avant de tenter une restauration.</string>
+    <string name="backup_rustic_dirty_data">Les applications aux données non vérifiées ont été exclues. Fermez-les et réessayez.</string>
     <string name="zygisk_guard_module_name" tools:ignore="UnusedResources">%1$s Zygisk Guard</string>
     <string name="zygisk_guard_module_description" tools:ignore="UnusedResources">Empêche temporairement les applications de redémarrer pendant la sauvegarde ou la restauration. Nécessite Zygisk.</string>
     <string name="zygisk_guard_module_unsupported_android" tools:ignore="UnusedResources">Android 7.0 ou plus récent est nécessaire.</string>
