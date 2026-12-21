@@ -582,4 +582,6 @@
     <string name="zygisk_guard_module_update_failed" tools:ignore="UnusedResources">모듈 메타데이터(module.prop)를 변경하지 못했습니다.</string>
     <string name="zygisk_guard_module_enable_zygisk" tools:ignore="UnusedResources">기기를 다시 시작하기 전 Zygisk(또는 호환 Zygisk 모듈)이 켜져 있는지 확인하세요.</string>
     <string name="zygisk_guard_module_session_locks" tools:ignore="UnusedResources">실행 차단은 백업 또는 복원 중에만 활성화되며 설치를 마치거나 다시 시작한 후에는 자동으로 꺼집니다.</string>
+    <string name="backup_saving_snapshot">스냅샷 저장 중…</string>
+    <string name="backup_retrying">백업 다시 시도 중…</string>
 </resources>
