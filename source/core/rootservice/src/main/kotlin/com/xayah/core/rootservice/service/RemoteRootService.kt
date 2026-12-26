@@ -201,14 +201,22 @@ class RemoteRootService(private val context: Context) {
     suspend fun listFilePaths(path: String, listFiles: Boolean = true, listDirs: Boolean = true): List<String> =
         runCatching { getService().listFilePaths(path, listFiles, listDirs) }.onFailure(onFailure).getOrElse { listOf() }
 
-    private fun readFromParcel(pfd: ParcelFileDescriptor, block: (Parcel) -> Unit) = run {
-        val stream = ParcelFileDescriptor.AutoCloseInputStream(pfd)
-        val bytes = stream.readBytes()
+    suspend fun listChildDirectories(path: String): List<String> {
+        val children = ArrayList<String>()
+        readFromParcel(getService().listChildDirectories(path)) { it.readStringList(children) }
+        return children
+    }
+
+    private fun readFromParcel(pfd: ParcelFileDescriptor, block: (Parcel) -> Unit) {
+        val bytes = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { it.readBytes() }
         val parcel = Parcel.obtain()
-        parcel.unmarshall(bytes, 0, bytes.size)
-        parcel.setDataPosition(0)
-        block(parcel)
-        parcel.recycle()
+        try {
+            parcel.unmarshall(bytes, 0, bytes.size)
+            parcel.setDataPosition(0)
+            block(parcel)
+        } finally {
+            parcel.recycle()
+        }
     }
 
     suspend fun readText(path: String): String = runCatching {
@@ -378,8 +386,8 @@ class RemoteRootService(private val context: Context) {
         ProtoBuf.decodeFromByteArray<T>(bytes)
     }.onFailure(onFailure).getOrNull()
 
-    suspend fun startStreamingCommand(sessionId: String, binDir: String, shellScript: String): ParcelFileDescriptor =
-        getService().startStreamingCommand(sessionId, binDir, shellScript)
+    suspend fun startStreamingCommand(sessionId: String, binDir: String, shellScript: String, compressor: String): ParcelFileDescriptor =
+        getService().startStreamingCommand(sessionId, binDir, shellScript, compressor)
 
     suspend fun waitStreamingCommand(sessionId: String): Int =
         getService().waitStreamingCommand(sessionId)

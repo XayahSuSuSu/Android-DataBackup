@@ -2,6 +2,30 @@ use super::*;
 use std::env;
 
 #[test]
+fn incompatible_peer_gets_no_role_or_file_data() -> Result<()> {
+    for version in [b"DBF1", b"HFXC"] {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        let address = listener.local_addr()?;
+        let server = thread::spawn(move || -> io::Result<usize> {
+            let (mut peer, _) = listener.accept()?;
+            peer.set_read_timeout(Some(Duration::from_secs(3)))?;
+            peer.write_all(version)?;
+            peer.read(&mut [0])
+        });
+        let s = Session::default();
+        let err = open_role(greeting(address, &s)?, 1).unwrap_err();
+        assert!(err.to_string().contains(if version == b"DBF1" {
+            "版本过旧"
+        } else {
+            "端口"
+        }));
+        s.shutdown();
+        assert_eq!(server.join().unwrap()?, 0);
+    }
+    Ok(())
+}
+
+#[test]
 fn rejects_invalid_requests_and_lengths() {
     let root = env::temp_dir().canonicalize().unwrap();
     for path in [
@@ -46,7 +70,7 @@ fn interop() -> Result<()> {
         address: "127.0.0.1".into(),
         port,
         root: root.clone(),
-        code: Some("12345678".into()),
+        browsing: true,
     });
     let next = || worker.events.recv_timeout(Duration::from_secs(25));
     assert!(

@@ -6,6 +6,7 @@ mod preview;
 
 use crate::{
     browser::{Entry, MAX_PREVIEW},
+    hfx::RouteSample,
     paths, Event, Request, Settings, Worker,
 };
 use anyhow::{ensure, Result};
@@ -43,7 +44,6 @@ const PORT: usize = 104;
 const ROOT: usize = 105;
 const FOLDER: usize = 106;
 const OPEN: usize = 107;
-const CODE: usize = 108;
 const START: usize = 109;
 const UP: usize = 110;
 const REFRESH: usize = 111;
@@ -68,6 +68,8 @@ struct View {
     status: String,
     total: u64,
     speed: u64,
+    routes: [RouteSample; 2],
+    route_speeds: [u64; 2],
     icons: [i32; 2],
 }
 
@@ -251,17 +253,8 @@ unsafe fn setup(hwnd: HWND) {
     ] {
         create(hwnd, id, w!("BUTTON"), label, BS_OWNERDRAW as u32);
     }
-    for (id, initial, max) in [
-        (HOST, "adb", 256),
-        (PORT, "5740", 5),
-        (ROOT, "", 32767),
-        (CODE, "", 8),
-    ] {
-        let extra = if id == CODE || id == PORT {
-            ES_NUMBER
-        } else {
-            0
-        };
+    for (id, initial, max) in [(HOST, "adb", 256), (PORT, "5740", 5), (ROOT, "", 32767)] {
+        let extra = if id == PORT { ES_NUMBER } else { 0 };
         let edit = create(
             hwnd,
             id,
@@ -348,14 +341,13 @@ unsafe fn layout(hwnd: HWND) {
     place(ROOT, 34, 251, 247, 24);
     place(FOLDER, 25, 294, 130, 35);
     place(OPEN, 163, 294, 126, 35);
-    place(CODE, 34, 382, 247, 24);
     place(START, 25, 443, 264, 44);
     place(UP, w - 324, 92, 74, 34);
     place(REFRESH, w - 244, 92, 62, 34);
     place(VIEW, w - 176, 92, 62, 34);
     place(SAVE, w - 108, 92, 82, 34);
     place(FILES, LEFT + 25, 179, w - LEFT - 50, h - 246);
-    place(LOG, LEFT + 29, 253, w - LEFT - 56, h - 320);
+    place(LOG, LEFT + 29, 315, w - LEFT - 56, h - 382);
     let list = get(hwnd, FILES);
     for (col, width) in [(0, w - LEFT - 50 - 100 - 162 - 24), (1, 100), (2, 162)] {
         SendMessageW(list, LVM_SETCOLUMNWIDTH, col, px(width.max(100)) as isize);
@@ -366,14 +358,13 @@ unsafe fn layout(hwnd: HWND) {
 unsafe fn controls(hwnd: HWND) {
     let (browse, running, ready, busy, up) =
         read(|v| (v.browsing, v.running, v.ready, v.busy, !v.path.is_empty()));
-    for id in [BACKUP, BROWSE, HOST, PORT, ROOT, FOLDER, CODE] {
+    for id in [BACKUP, BROWSE, HOST, PORT, ROOT, FOLDER] {
         enable(hwnd, id, !running);
     }
     for id in [UP, REFRESH, VIEW, SAVE] {
         visible(hwnd, id, browse);
         enable(hwnd, id, ready && !busy && (id != UP || up));
     }
-    visible(hwnd, CODE, browse);
     visible(hwnd, FILES, browse && ready);
     visible(hwnd, LOG, !browse);
     set(
@@ -382,7 +373,7 @@ unsafe fn controls(hwnd: HWND) {
         if running {
             "停止连接"
         } else if browse {
-            "配对并连接"
+            "连接手机"
         } else {
             "开始接收"
         },
@@ -445,6 +436,8 @@ impl App {
             v.browsing = browsing;
             v.total = 0;
             v.speed = 0;
+            v.routes = Default::default();
+            v.route_speeds = [0; 2];
             v.rows.clear();
             v.path.clear();
         });
@@ -452,7 +445,7 @@ impl App {
         status(
             h,
             if browsing {
-                "请在手机端打开「手机与电脑互览」，选择目录后开始配对"
+                "请在手机端打开「手机与电脑互览」，选择目录后开启文件互览"
             } else {
                 "请在手机端选择双轨快传备份或恢复"
             },
@@ -475,21 +468,11 @@ impl App {
             root.is_absolute() && root.parent().is_some(),
             "请选择具体的文件夹，不能使用整盘根目录"
         );
-        let code = if read(|v| v.browsing) {
-            let code = text(get(h, CODE));
-            ensure!(
-                code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit()),
-                "请输入手机显示的 8 位配对码"
-            );
-            Some(code)
-        } else {
-            None
-        };
         self.worker = Some(Worker::start(Settings {
             address,
             port,
             root,
-            code,
+            browsing: read(|v| v.browsing),
         }));
         self.last = Instant::now();
         self.previous = 0;
@@ -498,6 +481,8 @@ impl App {
             v.busy = true;
             v.speed = 0;
             v.total = 0;
+            v.routes = Default::default();
+            v.route_speeds = [0; 2];
         });
         controls(h);
         status(h, "正在连接手机…");
@@ -617,10 +602,20 @@ impl App {
         if elapsed >= 0.65 {
             let n = w.session.0.bytes.load(Ordering::Relaxed);
             let speed = ((n - self.previous) as f64 / elapsed) as u64;
-            if read(|v| v.speed != speed || v.total != n) {
+            let routes = w.session.0.routes.samples();
+            let rates = read(|v| {
+                std::array::from_fn(|i| {
+                    (routes[i].bytes.saturating_sub(v.routes[i].bytes) as f64 / elapsed) as u64
+                })
+            });
+            if read(|v| {
+                v.speed != speed || v.total != n || v.routes != routes || v.route_speeds != rates
+            }) {
                 change(|v| {
                     v.total = n;
                     v.speed = speed;
+                    v.routes = routes;
+                    v.route_speeds = rates;
                 });
                 redraw(h);
             }
@@ -665,7 +660,7 @@ impl App {
             }
             Event::Ended(reason) => {
                 let total = w.session.0.bytes.load(Ordering::Relaxed);
-                let stopped = w.session.stopped();
+                let routes = w.session.0.routes.samples();
                 self.worker = None;
                 change(|v| {
                     v.running = false;
@@ -674,12 +669,11 @@ impl App {
                     v.rows.clear();
                     v.speed = 0;
                     v.total = total;
+                    v.routes = routes;
+                    v.route_speeds = [0; 2];
                 });
                 SendMessageW(get(h, FILES), LVM_SETITEMCOUNT, 0, 0);
                 enable(h, START, true);
-                if stopped {
-                    set(h, CODE, "");
-                }
                 if self.closing {
                     DestroyWindow(h);
                     return;
@@ -792,6 +786,68 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
         _ => return DefWindowProcW(hwnd, msg, wp, lp),
     }
     0
+}
+
+#[test]
+fn switching_hidden_native_controls_keeps_shares_and_ports_separate() {
+    // The test owns a hidden parent window and never starts a network worker.
+    unsafe {
+        let com = CoInitializeEx(null(), COINIT_APARTMENTTHREADED as u32);
+        InitCommonControlsEx(&INITCOMMONCONTROLSEX {
+            dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
+            dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES,
+        });
+        let hwnd = CreateWindowExW(
+            0,
+            w!("STATIC"),
+            w!(""),
+            WS_OVERLAPPEDWINDOW,
+            0,
+            0,
+            1030,
+            702,
+            null_mut(),
+            null_mut(),
+            GetModuleHandleW(null()),
+            null(),
+        );
+        assert!(!hwnd.is_null());
+        setup(hwnd);
+        let mut app = App::new(hwnd);
+        let backup = text(get(hwnd, ROOT));
+        assert_eq!(text(get(hwnd, HOST)), "adb");
+        assert_eq!(text(get(hwnd, PORT)), "5740");
+        app.select_mode(true);
+        assert_ne!(text(get(hwnd, ROOT)), backup);
+        assert_eq!(text(get(hwnd, PORT)), "5741");
+        assert_eq!(text(get(hwnd, START)), "连接手机");
+        assert!(!get(hwnd, FILES).is_null());
+        let mut edit = null_mut();
+        let mut count = 0;
+        loop {
+            edit = FindWindowExW(hwnd, edit, w!("EDIT"), null());
+            if edit.is_null() {
+                break;
+            }
+            count += 1;
+        }
+        assert_eq!(
+            count, 3,
+            "only address, port and directory should be editable"
+        );
+        app.select_mode(false);
+        assert_eq!(text(get(hwnd, ROOT)), backup);
+        assert_eq!(text(get(hwnd, PORT)), "5740");
+        assert_eq!(text(get(hwnd, START)), "开始接收");
+        DestroyWindow(hwnd);
+        for f in read(|v| v.fonts) {
+            DeleteObject(f);
+        }
+        change(|v| *v = View::default());
+        if com >= 0 {
+            CoUninitialize();
+        }
+    }
 }
 
 pub(super) fn run() {

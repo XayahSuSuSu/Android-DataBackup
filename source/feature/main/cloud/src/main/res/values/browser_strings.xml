@@ -5,12 +5,15 @@
     <string name="dbf_none">Without a selection, the PC sees an empty phone folder.</string>
     <string name="dbf_clear">Unshare</string>
     <string name="dbf_transport">Connection</string>
-    <string name="dbf_start">Start pairing</string>
+    <string name="dbf_start">Start file browsing</string>
     <string name="dbf_stop">Stop</string>
-    <string name="dbf_security">Use USB or a trusted local network. Pairing verifies identity but file contents are unencrypted. Closing this page disconnects both devices.</string>
+    <string name="dbf_security">File transfers are unauthenticated and unencrypted. Closing this page disconnects both devices.</string>
+    <string name="dbf_network_warning">The first device to connect on your local network can read the selected phone folder. Only start browsing on a trusted network.</string>
     <string name="dbf_close">Close</string>
     <string name="dbf_waiting">Waiting for PC</string>
-    <string name="dbf_hint">Select file browsing on the PC and enter this code.</string>
+    <string name="dbf_hint">Open file browsing on the PC, enter %1$s as the address and %2$s as the port, then select Connect.</string>
+    <string name="dbf_wifi_hint">Open file browsing on the PC. With ADB connected, use adb to detect Wi-Fi automatically, or enter %1$s directly. Use port %2$s.</string>
+    <string name="dbf_peer">Connected PC address  %1$s</string>
     <string name="dbf_connected">Connected · PC files</string>
     <string name="dbf_browse_hint">Tap a file to open a temporary copy or use the download icon to save it.</string>
     <string name="dbf_up">Parent folder</string>
@@ -19,7 +22,7 @@
     <string name="dbf_downloaded">Saved %1$s</string>
     <string name="dbf_transfer">Receiving %1$s / %2$s</string>
     <string name="dbf_empty">This folder is empty</string>
-    <string name="dbf_disconnected">Disconnected. Start pairing again.</string>
+    <string name="dbf_disconnected">Disconnected. Restart file browsing to reconnect.</string>
     <string name="dbf_failed">Operation failed · %1$s</string>
     <string name="dbf_folder">Folder</string>
     <string name="dbf_open_error">No app can open this file. Try saving a copy.</string>

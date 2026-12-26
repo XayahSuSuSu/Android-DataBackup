@@ -430,7 +430,7 @@
     <string name="hybridxfer_continuous_stream">Zero-pause continuous stream</string>
     <string name="hybridxfer_continuous_stream_desc">Zero phone disk I/O, no chunk barriers; turn off for disk-buffered chunk resume</string>
     <string name="hybridxfer_usb_parallel">USB ADB parallel channels</string>
-    <string name="hybridxfer_usb_parallel_desc">Tip: Set based on (USB speed / Wi-Fi speed) ratio (e.g. USB 350MB/s vs Wi-Fi 50MB/s ≈ 7x, range 1–24)</string>
+    <string name="hybridxfer_usb_parallel_desc">Select USB_ADB and a Wi-Fi interface, then use adb on the PC to detect both links. Start with 1 or 2 USB channels and adjust based on measured speed (1–24).</string>
     <string name="hybridxfer_socket_buffer_mb">TCP Socket buffer size</string>
     <string name="hybridxfer_ram_buffer_mb">Phone RAM transfer buffer (32MB – 1GB)</string>
     <string name="hybridxfer_inline_crc32">Inline 1MB block CRC32 verify</string>

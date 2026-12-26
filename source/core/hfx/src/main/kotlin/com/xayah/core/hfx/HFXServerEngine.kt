@@ -16,6 +16,7 @@ import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo
 import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback
 import top.weixiansen574.nio.DataByteChannel
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.InetSocketAddress
@@ -30,12 +31,38 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.Callable
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingDeque
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.CRC32
 import kotlin.concurrent.withLock
+
+// V401 peers which predate selective linking treat this as an opaque interface
+// name and echo it back. A supporting receiver can decline individual links.
+internal const val SKIP_INTERFACE = "#HFX-SKIP1"
+
+internal class StreamBlockReader(private val input: InputStream) {
+    private val channel = (input as? FileInputStream)?.channel
+    private val scratch = if (channel == null) ByteArray(256 * 1024) else null
+
+    /** Fill a whole transfer block unless EOF or cancellation intervenes. */
+    fun fill(buffer: ByteBuffer, cancelled: AtomicBoolean): Int {
+        buffer.clear()
+        while (buffer.hasRemaining() && !cancelled.get()) {
+            val n = if (channel != null) {
+                channel.read(buffer)
+            } else {
+                val bytes = checkNotNull(scratch)
+                val count = input.read(bytes, 0, minOf(bytes.size, buffer.remaining()))
+                if (count > 0) buffer.put(bytes, 0, count)
+                count
+            }
+            if (n < 0) break
+            if (n == 0) throw IOException("归档输入流没有返回数据")
+        }
+        return buffer.position()
+    }
+}
 
 data class RemoteStat(
     val exists: Boolean,
@@ -58,6 +85,10 @@ class HFXServerEngine(
     private var connected: Boolean = false
 
     fun isConnected(): Boolean = connected && ctChannel?.isOpen == true
+
+    fun negotiatedChannels(): List<String> = controlLock.withLock {
+        connections?.map { it.iName }.orEmpty()
+    }
 
     fun startAndWaitClient(
         port: Int = 5740,
@@ -82,10 +113,10 @@ class HFXServerEngine(
             while (true) {
                 val remaining = deadline - System.currentTimeMillis()
                 if (remaining <= 0) {
-                    throw IOException("等待电脑接收端连接超时（${timeoutMs / 1000}秒），请确认电脑已启动 pc-receiver 并连接数据线/同一 Wi-Fi")
+                    throw IOException("等待电脑接收端连接超时（${timeoutMs / 1000}秒），请确认电脑已启动 DataBackup.exe 并连接数据线/同一 Wi-Fi")
                 }
                 val ctrlSocket = acceptWithTimeout(ssc, remaining)
-                    ?: throw IOException("等待电脑接收端连接超时（${timeoutMs / 1000}秒），请确认电脑已启动 pc-receiver 并连接数据线/同一 Wi-Fi")
+                    ?: throw IOException("等待电脑接收端连接超时（${timeoutMs / 1000}秒），请确认电脑已启动 DataBackup.exe 并连接数据线/同一 Wi-Fi")
 
                 val ct = DataByteChannel(ctrlSocket)
                 ctChannel = ct
@@ -108,14 +139,14 @@ class HFXServerEngine(
                     ct.writeBoolean(false)
                     ct.writeInt(VERSION_CODE)
                     runCatching { ct.close() }
-                    throw IOException("协议版本不一致：手机端 V$VERSION_CODE，电脑端 V$clientVer，请更新电脑端 pc-receiver")
+                    throw IOException("协议版本不一致：手机端 V$VERSION_CODE，电脑端 V$clientVer，请更新电脑端 DataBackup.exe")
                 }
                 ct.writeBoolean(true)
 
                 // 下发网卡列表
                 ct.writeInt(interfaces.size)
-                for (ni in interfaces) {
-                    ct.writeUTF(ni.name)
+                for ((index, ni) in interfaces.withIndex()) {
+                    ct.writeUTF(if (index == 0) ni.name + SKIP_INTERFACE else ni.name)
                     val addr = ni.address.address
                     ct.writeByte(addr.size)
                     ct.write(addr)
@@ -136,6 +167,10 @@ class HFXServerEngine(
                     val ok = ct.readBoolean()
                     val name = ct.readUTF()
                     if (!ok) {
+                        if (name == SKIP_INTERFACE && (conns.isNotEmpty() || i < interfaces.lastIndex)) {
+                            ct.writeBoolean(true)
+                            continue
+                        }
                         runCatching { ct.writeBoolean(false) }
                         allChannelsOk = false
                         break
@@ -143,7 +178,7 @@ class HFXServerEngine(
                     val dc = acceptWithTimeout(ssc, 10_000L)
                         ?: throw IOException("数据通道 [$name] 建链超时")
                     tuneDataSocket(dc, socketBufferMb)
-                    conns.add(TransferConnection(name, DataByteChannel(dc)))
+                    conns.add(TransferConnection(name.removeSuffix(SKIP_INTERFACE), DataByteChannel(dc)))
                     ct.writeBoolean(true)
                 }
                 if (!allChannelsOk) {
@@ -513,44 +548,19 @@ class HFXServerEngine(
             start()
         }
 
-        // 生产者线程：直接从 InputStream 读入 1MB DirectByteBuffer（零磁盘 IO + 内存池自然反压）
-        var readerThread: Thread? = null
+        // AutoCloseInputStream is a FileInputStream. Its channel reads straight
+        // into the pooled direct buffer, even when its FD is a non-seekable pipe.
         val readerTask = FutureTask(Callable<Void> {
-            readerThread = Thread.currentThread()
-            val tmpArray = ByteArray(256 * 1024)
-            val crc32 = if (verifyInlineCrc32) CRC32() else null
             var offset = 0L
             try {
+                val source = StreamBlockReader(inputStream)
                 while (!cancelled.get()) {
-                    val firstRead = inputStream.read(tmpArray)
-                    if (firstRead == -1) break
-
                     val buf = buffers.take()
-                    if (cancelled.get()) {
-                        buffers.add(buf)
-                        break
-                    }
                     var enqueued = false
                     try {
-                        buf.clear()
-                        buf.put(tmpArray, 0, firstRead)
-                        while (buf.hasRemaining() && !cancelled.get()) {
-                            val toRead = minOf(tmpArray.size, buf.remaining())
-                            val n = inputStream.read(tmpArray, 0, toRead)
-                            if (n == -1) break
-                            if (n > 0) buf.put(tmpArray, 0, n)
-                        }
-                        val blkLen = buf.position()
-                        val crcVal = if (crc32 != null) {
-                            val dup = buf.duplicate()
-                            dup.flip()
-                            crc32.reset()
-                            crc32.update(dup)
-                            crc32.value.toInt()
-                        } else {
-                            0
-                        }
-                        queue.add(ContinuousStreamBlock(offset, blkLen, crcVal, buf))
+                        val blkLen = source.fill(buf, cancelled)
+                        if (blkLen == 0 || cancelled.get()) break
+                        queue.add(ContinuousStreamBlock(offset, blkLen, buf))
                         enqueued = true
                         offset += blkLen
                         totalProducedBytes.set(offset)
@@ -571,15 +581,19 @@ class HFXServerEngine(
             }
             null
         })
-        Thread(readerTask, "StreamRead_CS").start()
+        val readerThread = Thread(readerTask, "StreamRead_CS").apply { start() }
 
-        // 消费者线程组：每条通道 1 线程，18 字节合并帧头 + 1MB 载荷（仅 2 次 writeFully）
+        // Each sender owns a CRC accumulator and an iovec. No duplicate
+        // ByteBuffer object or per-frame checksum object on the producer.
         val sendTasks = ArrayList<FutureTask<Void>>(conns.size)
+        val sendThreads = ArrayList<Thread>(conns.size)
         for (conn in conns) {
             conn.resetTotalTrafficInfo()
             val task = FutureTask(Callable<Void> {
                 val ch = conn.channel
+                val crc = if (verifyInlineCrc32) CRC32() else null
                 val headerBuf = ByteBuffer.allocateDirect(18).order(ByteOrder.BIG_ENDIAN)
+                val frame = arrayOf(headerBuf, headerBuf)
                 var blk: ContinuousStreamBlock? = null
                 var recycled = false
                 try {
@@ -595,31 +609,35 @@ class HFXServerEngine(
                             }
                             break
                         }
+                        val payload = blk.data
+                        payload.flip()
+                        crc?.let {
+                            it.reset()
+                            it.update(payload)
+                            payload.rewind()
+                        }
                         headerBuf.clear()
                         headerBuf.putShort(TransferIdentifiers.STREAM_BLOCK)
                         headerBuf.putLong(blk.offset)
                         headerBuf.putInt(blk.length)
-                        headerBuf.putInt(blk.crc32)
+                        headerBuf.putInt(crc?.value?.toInt() ?: 0)
                         headerBuf.flip()
-                        ch.writeFully(headerBuf)
-
-                        blk.data.flip()
-                        ch.writeFully(blk.data)
+                        frame[1] = payload
+                        ch.writeFrame(frame)
                         val len = blk.length
                         buffers.add(blk.data)
                         recycled = true
                         conn.addUploadedBytes(len.toLong())
-                        val sent = totalSentBytes.addAndGet(len.toLong())
-                        if (sent % (16L * 1024L * 1024L) < len) {
-                            onProgress(sent, lastSpeed.get())
-                        }
+                        totalSentBytes.addAndGet(len.toLong())
                     }
                 } catch (e: Exception) {
                     if (!recycled && blk != null && blk.data != null) {
                         buffers.add(blk.data)
                     }
                     cancelled.set(true)
-                    readerThread?.interrupt()
+                    runCatching { ch.close() }
+                    readerThread.interrupt()
+                    runCatching { inputStream.close() }
                     drainAndRecycleQueue()
                     repeat(conns.size) { queue.addFirst(ContinuousStreamBlock.INTERRUPT) }
                     throw e
@@ -627,65 +645,68 @@ class HFXServerEngine(
                 null
             })
             sendTasks.add(task)
-            Thread(task, "UL_CS_${conn.iName}").start()
+            sendThreads += Thread(task, "UL_CS_${conn.iName}").apply { start() }
+        }
+
+        fun abortStream() {
+            connected = false
+            cancelled.set(true)
+            readerThread.interrupt()
+            runCatching { inputStream.close() }
+            closeSocketsOnlyLocked()
+            sendThreads.forEach { it.interrupt() }
+            // A cancelled Future is not evidence that a native read has
+            // returned. Never free or reuse the JNI pool while a task owns it.
+            var interrupted = false
+            for (worker in sendThreads + readerThread) {
+                while (worker.isAlive) {
+                    try { worker.join() } catch (_: InterruptedException) { interrupted = true }
+                }
+            }
+            drainAndRecycleQueue()
+            if (interrupted) Thread.currentThread().interrupt()
         }
 
         // 阶段 1：等待 PC 端接收落盘状态
-        val pcWriteOk = try {
-            ct.readBoolean()
+        try {
+            if (!ct.readBoolean()) throw IOException("电脑端写入或 CRC32 校验失败: ${ct.readUTF()}")
         } catch (e: IOException) {
-            speedMonitor.cancel()
-            cancelled.set(true)
-            readerThread?.interrupt()
-            drainAndRecycleQueue()
-            repeat(conns.size) { queue.addFirst(ContinuousStreamBlock.INTERRUPT) }
-            awaitContinuousTasks(sendTasks, readerTask)
-            connected = false
+            abortStream()
             throw IOException("连续流传输连接中断: ${e.message}", e)
-        }
-        speedMonitor.cancel()
-
-        if (!pcWriteOk) {
-            val errMsg = ct.readUTF()
-            cancelled.set(true)
-            readerThread?.interrupt()
-            drainAndRecycleQueue()
-            repeat(conns.size) { queue.addFirst(ContinuousStreamBlock.WRITE_ERROR) }
-            awaitContinuousTasks(sendTasks, readerTask)
-            throw IOException("电脑端写入或 CRC32 校验失败: $errMsg")
+        } finally {
+            speedMonitor.cancel()
         }
 
         for (task in sendTasks) {
             try {
                 task.get()
             } catch (e: Exception) {
-                cancelled.set(true)
-                readerThread?.interrupt()
-                awaitContinuousTasks(sendTasks, readerTask)
-                connected = false
+                abortStream()
                 throw IOException("传输通道异常: ${e.cause?.message ?: e.message}", e)
             }
         }
 
-        var readErr: String? = null
-        try {
+        // Always reply to the PC, including when the root service dies during
+        // validation. A missing commit decision would stall the next request.
+        val (packOk, packMsg) = try {
             readerTask.get()
+            validatePackResult()
+        } catch (e: InterruptedException) {
+            abortStream()
+            Thread.currentThread().interrupt()
+            throw IOException("打包校验已中断", e)
         } catch (e: Exception) {
-            readErr = e.cause?.message ?: e.toString()
+            false to (e.cause?.message ?: e.toString())
         }
 
         // 阶段 2：核对 Root 打包命令退出码并通知 PC 提交或中止
-        val (packOk, packMsg) = if (readErr == null) {
-            validatePackResult()
-        } else {
-            false to readErr
-        }
         val finalTotalSize = totalProducedBytes.get()
         ct.writeBoolean(packOk)
         ct.writeLong(finalTotalSize)
         if (!packOk) {
-            ct.writeUTF(packMsg)
-            runCatching { ct.readBoolean() }
+            // v401 has a 16-bit UTF-8 byte count, not a character count.
+            ct.writeUTF(packMsg.take(16_000))
+            ct.readBoolean()
             throw IOException("手机端打包失败: $packMsg")
         }
 
@@ -696,13 +717,6 @@ class HFXServerEngine(
         }
         onProgress(finalTotalSize, lastSpeed.get())
         finalTotalSize
-    }
-
-    private fun awaitContinuousTasks(sendTasks: List<FutureTask<Void>>, readerTask: FutureTask<Void>) {
-        runCatching { readerTask.get(3, TimeUnit.SECONDS) }.onFailure { readerTask.cancel(true) }
-        for (t in sendTasks) {
-            runCatching { t.get(3, TimeUnit.SECONDS) }.onFailure { t.cancel(true) }
-        }
     }
 
     fun streamAbort(streamId: String) = controlLock.withLock {

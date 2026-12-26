@@ -3,6 +3,7 @@ package com.xayah.core.service.util
 import android.os.ParcelFileDescriptor
 import com.xayah.core.network.client.StreamingCloudClient
 import com.xayah.core.rootservice.service.RemoteRootService
+import com.xayah.core.util.command.Tar
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.Channel
@@ -38,7 +39,7 @@ object StreamingBackupPipeline {
         rootService: RemoteRootService,
         bufferPool: BoundedBufferPool,
         binDir: String,
-        streamCommand: String,
+        streamCommand: Tar.StreamCommand,
         remoteTargetPath: String,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long, bufferUsedBytes: Long, bufferMaxBytes: Long) -> Unit = { _, _, _, _ -> },
     ): StreamBackupResult {
@@ -67,7 +68,7 @@ object StreamingBackupPipeline {
         client: StreamingCloudClient,
         rootService: RemoteRootService,
         binDir: String,
-        streamCommand: String,
+        streamCommand: Tar.StreamCommand,
         remoteTargetPath: String,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long, bufferUsedBytes: Long, bufferMaxBytes: Long) -> Unit,
     ): StreamBackupResult = withContext(Dispatchers.IO) {
@@ -76,7 +77,7 @@ object StreamingBackupPipeline {
         var rootProcessStarted = false
         var stderrCollected = ""
         try {
-            val pfd = rootService.startStreamingCommand(sessionId, binDir, streamCommand)
+            val pfd = rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)
             rootProcessStarted = true
             val totalCompressed = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
                 client.streamContinuous(
@@ -124,7 +125,7 @@ object StreamingBackupPipeline {
         rootService: RemoteRootService,
         bufferPool: BoundedBufferPool,
         binDir: String,
-        streamCommand: String,
+        streamCommand: Tar.StreamCommand,
         remoteTargetPath: String,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long, bufferUsedBytes: Long, bufferMaxBytes: Long) -> Unit,
     ): StreamBackupResult {
@@ -143,7 +144,7 @@ object StreamingBackupPipeline {
             client.streamBegin(streamId, remoteTargetPath, lastModified)
             streamStartedOnRemote = true
 
-            val pfd = rootService.startStreamingCommand(sessionId, binDir, streamCommand)
+            val pfd = rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)
             rootProcessStarted = true
 
             val chunkQueue = Channel<ChunkTask>(Channel.UNLIMITED)

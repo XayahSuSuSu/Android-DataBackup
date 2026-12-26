@@ -9,9 +9,14 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import top.weixiansen574.hybridfilexfer.core.FileBlock
+import top.weixiansen574.hybridfilexfer.core.bean.ServerNetInterface
+import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileInputStream
 import java.io.IOException
 import java.io.RandomAccessFile
+import java.net.InetAddress
 import java.net.ServerSocket
 import java.util.concurrent.TimeUnit
 import java.util.zip.CRC32
@@ -104,6 +109,14 @@ class RustReceiverInteropTest {
     private fun withReceiver(exe: String, root: File, run: HFXServerEngine.() -> Unit) {
         val port = ServerSocket(0).use { it.localPort }
         val engine = HFXServerEngine()
+        // Announce a TEST-NET address only as metadata. The test peer has
+        // neither an ADB device nor a secondary endpoint configured.
+        val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val offered = listOf(
+            ServerNetInterface("USB_ADB_1", loopback, null),
+            ServerNetInterface("wlan0", InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 1)), null),
+            ServerNetInterface("USB_ADB_2", loopback, null),
+        )
         val process = ProcessBuilder(exe, "--ignored", "--exact", "hfx::tests::jvm_peer", "--nocapture")
             .apply {
                 environment()["HFX_TEST_PORT"] = port.toString()
@@ -114,10 +127,13 @@ class RustReceiverInteropTest {
         try {
             engine.startAndWaitClient(
                 port = port,
-                interfaces = NetInterfaceDiscoverer.resolveEnabled(listOf(NetInterfaceDiscoverer.USB_ADB_NAME), 2),
+                interfaces = offered,
                 localBufferCount = 8,
                 timeoutMs = 15_000,
             )
+            // A successful transfer alone would also pass if all three
+            // advertised interfaces were silently mapped to loopback.
+            assertEquals(listOf("USB_ADB_1", "USB_ADB_2"), engine.negotiatedChannels())
             engine.run()
             engine.detach()
             assertTrue("Rust peer did not exit after DETACH", process.waitFor(15, TimeUnit.SECONDS))
@@ -182,16 +198,38 @@ class RustReceiverInteropTest {
             assertThrows(IOException::class.java) { streamCommit(id, 1) }
             assertArrayEquals(payload + payload, saved.readBytes())
 
-            // A failed pack must leave the previously committed archive intact.
+            // A failed pack after a direct-channel read must preserve the old archive.
             assertThrows(IOException::class.java) {
-                streamContinuousFromInputStream(payload.inputStream(), archive, modified, true, { false to "test" })
+                FileInputStream(chunk).use { input ->
+                    streamContinuousFromInputStream(input, archive, modified, true, { false to "test" })
+                }
             }
             assertArrayEquals(payload + payload, saved.readBytes())
-            for (verify in listOf(true, false)) {
-                val sent = streamContinuousFromInputStream(payload.inputStream(), archive, modified, verify, { true to "" })
-                assertEquals(payload.size.toLong(), sent)
-                assertArrayEquals(payload, saved.readBytes())
+            val block = FileBlock.BLOCK_SIZE
+            assertThrows(IOException::class.java) {
+                streamContinuousFromInputStream(ByteArrayInputStream(byteArrayOf(1)), archive, modified, true, {
+                    throw IOException("失败".repeat(30_000))
+                })
             }
+            assertArrayEquals(payload + payload, saved.readBytes())
+            val source = temp.newFile("direct-stream")
+            for ((size, verify) in listOf(0 to true, 1 to false, block - 1 to true, block to false, block + 1 to true)) {
+                val expected = payload.copyOf(size)
+                source.writeBytes(expected)
+                val sent = FileInputStream(source).use { input ->
+                    streamContinuousFromInputStream(input, archive, modified, verify, { true to "" })
+                }
+                assertEquals(size.toLong(), sent)
+                assertArrayEquals(expected, saved.readBytes())
+            }
+            // A generic source can return short reads even before EOF.
+            val expected = payload.copyOf(block + 313)
+            val shortReads = object : ByteArrayInputStream(expected) {
+                override fun read(b: ByteArray, off: Int, len: Int) = super.read(b, off, minOf(4093, len))
+            }
+            val sent = streamContinuousFromInputStream(shortReads, archive, modified, false, { true to "" })
+            assertEquals(expected.size.toLong(), sent)
+            assertArrayEquals(expected, saved.readBytes())
             assertTrue(delete(directory))
             assertFalse(stat(directory).exists)
         }

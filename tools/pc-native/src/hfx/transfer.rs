@@ -7,7 +7,7 @@ use std::{
     net::Shutdown,
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, AsRawSocket},
+        io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle},
     },
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -16,13 +16,93 @@ use std::{
     thread,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_NO_BUFFERING,
-    FILE_FLAG_OPEN_REPARSE_POINT,
+    GetFileInformationByHandle, ReadFile, WriteFile, BY_HANDLE_FILE_INFORMATION,
+    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
 };
-use windows_sys::Win32::System::IO::CancelIoEx;
+use windows_sys::Win32::{
+    Foundation::ERROR_IO_PENDING,
+    System::{
+        Threading::CreateEventW,
+        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0},
+    },
+};
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const PAGE: usize = 4096;
+
+// One completion event per receiver. At most one outstanding operation per
+// channel, no shared file cursor and no unbounded queue of payloads.
+struct PositionedIo(OwnedHandle);
+
+enum Operation<'a> {
+    Read(&'a mut [u8]),
+    Write(&'a [u8]),
+}
+
+impl PositionedIo {
+    fn new() -> Result<Self> {
+        // SAFETY: unnamed, initially non-signalled manual-reset event.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        if event.is_null() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: CreateEventW returned a new handle owned by this receiver.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(event) }))
+    }
+
+    fn run(&mut self, file: &File, offset: u64, op: Operation<'_>) -> Result<()> {
+        let mut overlapped = OVERLAPPED {
+            hEvent: self.0.as_raw_handle(),
+            Anonymous: OVERLAPPED_0 {
+                Anonymous: OVERLAPPED_0_0 {
+                    Offset: offset as u32,
+                    OffsetHigh: (offset >> 32) as u32,
+                },
+            },
+            ..Default::default()
+        };
+        let handle = file.as_raw_handle();
+        let mut done = 0;
+        // SAFETY: each transfer borrows the buffer and event exclusively until
+        // GetOverlappedResult completes. The file outlives all scoped threads.
+        let (ok, len) = unsafe {
+            match op {
+                Operation::Read(b) => (
+                    ReadFile(
+                        handle,
+                        b.as_mut_ptr(),
+                        b.len() as u32,
+                        std::ptr::null_mut(),
+                        &mut overlapped,
+                    ),
+                    b.len(),
+                ),
+                Operation::Write(b) => (
+                    WriteFile(
+                        handle,
+                        b.as_ptr(),
+                        b.len() as u32,
+                        std::ptr::null_mut(),
+                        &mut overlapped,
+                    ),
+                    b.len(),
+                ),
+            }
+        };
+        if ok == 0 {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
+                return Err(error.into());
+            }
+        }
+        // SAFETY: hEvent remains open and is not used by any other operation.
+        if unsafe { GetOverlappedResult(handle, &overlapped, &mut done, 1) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        ensure!(done as usize == len, "文件读写长度不符，偏移 {offset}");
+        Ok(())
+    }
+}
 
 // Sector alignment avoids bouncing every 1 MiB receive buffer through the
 // filesystem cache, which would then have to be drained again at commit.
@@ -86,7 +166,11 @@ impl Staged {
             if direct {
                 match options
                     .read(true)
-                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_NO_BUFFERING)
+                    .custom_flags(
+                        FILE_FLAG_OPEN_REPARSE_POINT
+                            | FILE_FLAG_NO_BUFFERING
+                            | FILE_FLAG_OVERLAPPED,
+                    )
                     .open(&temp)
                 {
                     Ok(file) => file,
@@ -94,7 +178,7 @@ impl Staged {
                         direct = false;
                         options
                             .read(false)
-                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED)
                             .open(&temp)?
                     }
                 }
@@ -118,10 +202,6 @@ impl Staged {
     }
 
     fn write_at(&mut self, offset: u64, bytes: &[u8]) -> Result<()> {
-        if self.direct && (!offset.is_multiple_of(PAGE as u64) || !bytes.len().is_multiple_of(PAGE))
-        {
-            return self.write_partial(offset, bytes);
-        }
         let file = self.file.as_mut().unwrap();
         if self.position != offset {
             file.seek(SeekFrom::Start(offset))?;
@@ -134,31 +214,31 @@ impl Staged {
     // The phone normally sends full blocks plus one short final frame.
     // A fragmented peer can also send a frame crossing a sector boundary.
     // Preserve any previously written part of each boundary sector.
-    fn write_partial(&mut self, offset: u64, data: &[u8]) -> Result<()> {
+    fn write_partial(&self, io: &mut PositionedIo, offset: u64, data: &[u8]) -> Result<()> {
         let start = offset / PAGE as u64 * PAGE as u64;
         let first = (offset - start) as usize;
         let last = first + data.len();
         let span = last.next_multiple_of(PAGE);
         let mut scratch = vec![0; span + PAGE];
         let buf = aligned(&mut scratch, span);
-        let file = self.file.as_mut().unwrap();
+        let file = self.file.as_ref().unwrap();
         let len = file.metadata()?.len();
         for at in [0, span - PAGE] {
             if (at == 0 && first != 0 || at + PAGE == span && last != span)
                 && start + (at as u64) < len
             {
-                file.seek(SeekFrom::Start(start + at as u64))?;
-                file.read_exact(&mut buf[at..at + PAGE])?;
+                io.run(
+                    file,
+                    start + at as u64,
+                    Operation::Read(&mut buf[at..at + PAGE]),
+                )?;
             }
             if span == PAGE {
                 break;
             }
         }
         buf[first..last].copy_from_slice(data);
-        file.seek(SeekFrom::Start(start))?;
-        file.write_all(buf)?;
-        self.position = start + span as u64;
-        Ok(())
+        io.run(file, start, Operation::Write(buf))
     }
 
     pub(super) fn commit(mut self, size: u64) -> Result<()> {
@@ -266,11 +346,6 @@ struct Header {
 }
 
 impl Channels {
-    pub(super) fn uses_peer(&self, peer: std::net::SocketAddr) -> bool {
-        self.sockets
-            .iter()
-            .any(|s| s.peer_addr().ok() == Some(peer))
-    }
     pub(super) fn new(sockets: Vec<TcpStream>) -> Self {
         let buffers = (0..sockets.len()).map(|_| vec![0; BLOCK + PAGE]).collect();
         Self { sockets, buffers }
@@ -352,7 +427,7 @@ impl Channels {
                     input.read_exact(&mut buffer[..len])?;
                 }
                 put(head, &buffer[..len])?;
-                session.add_bytes(len as u64);
+                session.add_channel_bytes(wire, len as u64);
             }
         })
     }
@@ -482,8 +557,12 @@ impl Channels {
         };
         session.status(format!("连续接收 · {dest}"));
         ct.write_all(&[1])?;
-        let writer = Mutex::new((stage, Ranges::default()));
+        let ranges = Mutex::new(Ranges::default());
+        // Only short, unaligned frames can share physical sectors. Aligned
+        // frames never overlap those sectors once their logical range is reserved.
+        let boundaries = Mutex::new(());
         let received = self.parallel(|wire, data| {
+            let mut io = PositionedIo::new()?;
             let mut input = BufReader::new(wire);
             loop {
                 match input.short()? {
@@ -501,19 +580,27 @@ impl Channels {
                     !verify || crc32fast::hash(bytes) == expected,
                     "连续流 CRC32 校验失败，偏移 {offset}"
                 );
+                ranges.lock().unwrap().insert(offset, len, None)?;
+                if stage.direct
+                    && (!offset.is_multiple_of(PAGE as u64) || !len.is_multiple_of(PAGE))
                 {
-                    let mut sink = writer.lock().unwrap();
-                    sink.1.insert(offset, len, None)?;
-                    sink.0.write_at(offset, bytes)?;
+                    let _guard = boundaries.lock().unwrap();
+                    stage.write_partial(&mut io, offset, bytes)?;
+                } else {
+                    io.run(
+                        stage.file.as_ref().unwrap(),
+                        offset,
+                        Operation::Write(bytes),
+                    )?;
                 }
-                session.add_bytes(len as u64);
+                session.add_channel_bytes(wire, len as u64);
             }
         });
         if let Err(e) = received {
             failure(ct, &e, false)?;
             return Err(e);
         }
-        let (stage, ranges) = writer.into_inner().unwrap();
+        let ranges = ranges.into_inner().unwrap();
         ct.write_all(&[1])?;
         let pack_ok = ct.flag()?;
         let size = ct.long()?;
@@ -647,7 +734,7 @@ impl Channels {
                     cursor = offset + len as u64;
                     wire.write_all(&frame)?;
                     wire.write_all(&buffer[..len])?;
-                    session.add_bytes(len as u64);
+                    session.add_channel_bytes(wire, len as u64);
                 }
             }
             wire.write_all(&3u16.to_be_bytes())?;

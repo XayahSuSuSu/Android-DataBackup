@@ -127,18 +127,29 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         FileUtil.listFilePaths(path = path, listFiles = listFiles, listDirs = listDirs)
     }
 
+    // A large album tree can exceed Binder's transaction limit even at one level.
+    override fun listChildDirectories(path: String): ParcelFileDescriptor {
+        val parent = File(path)
+        require(parent.isAbsolute && parent.isDirectory) { "Not a directory: $path" }
+        val entries = parent.listFiles() ?: throw IllegalStateException("Cannot list $path")
+        val children = entries.filter { it.isDirectory }.map { it.absolutePath }
+        return writeToParcel { it.writeStringList(children) }
+    }
+
     private fun writeToParcel(block: (Parcel) -> Unit): ParcelFileDescriptor {
         val parcel = Parcel.obtain()
-        parcel.setDataPosition(0)
-        block(parcel)
-        val tmpFile = File.createTempFile("databackup-parcel-", ".tmp", context.cacheDir)
-        tmpFile.delete()
-        tmpFile.createNewFile()
-        tmpFile.writeBytes(parcel.marshall())
-        val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_WRITE)
-        tmpFile.delete()
-        parcel.recycle()
-        return pfd
+        try {
+            block(parcel)
+            val tmpFile = File.createTempFile("databackup-parcel-", ".tmp", context.cacheDir)
+            try {
+                tmpFile.writeBytes(parcel.marshall())
+                return ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            } finally {
+                tmpFile.delete()
+            }
+        } finally {
+            parcel.recycle()
+        }
     }
 
     override fun readText(path: String): ParcelFileDescriptor = synchronized(lock) {
@@ -517,115 +528,154 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
 
     override fun calculateMD5(src: String): String = synchronized(lock) { HashUtil.calculateMD5(src) }
 
-    private data class StreamingSession(
-        val process: Process,
-        val writePipe: ParcelFileDescriptor,
-        val stdoutThread: Thread,
-        val stderrThread: Thread,
-        val stderrBuffer: StringBuilder,
-    )
+    private class StreamingSession {
+        val processes = mutableListOf<Process>()
+        val stderrReaders = mutableListOf<Thread>()
+        val stderr = StringBuilder()
+        var pump: Thread? = null
+        var pumpOutput: ParcelFileDescriptor? = null
+        @Volatile var pumpFailed = false
 
-    private val streamingSessions = java.util.concurrent.ConcurrentHashMap<String, StreamingSession>()
-
-    override fun startStreamingCommand(sessionId: String, binDir: String, shellScript: String): ParcelFileDescriptor {
-        val pipe = ParcelFileDescriptor.createPipe()
-        val readEnd = pipe[0]
-        val writeEnd = pipe[1]
-
-        val fullScript = "export PATH=\"$binDir:\$PATH\"; set -o pipefail; $shellScript"
-        val pb = ProcessBuilder(
-            "nsenter", "--mount=/proc/1/ns/mnt", "--",
-            "$binDir/busybox", "sh", "-c", fullScript
-        )
-        pb.redirectErrorStream(false)
-        val env = pb.environment()
-        val oldPath = env["PATH"] ?: "/system/bin"
-        env["PATH"] = "$binDir:$oldPath"
-
-        val process = try {
-            pb.start()
-        } catch (e: Exception) {
-            runCatching { readEnd.close() }
-            runCatching { writeEnd.close() }
-            throw e
-        }
-
-        val stderrBuf = StringBuilder()
-
-        val stdoutThread = Thread({
-            val buf = ByteArray(256 * 1024)
-            try {
-                ParcelFileDescriptor.AutoCloseOutputStream(writeEnd).use { out ->
-                    process.inputStream.use { inp ->
+        fun add(process: Process) {
+            processes.add(process)
+            // No archive command takes interactive input.
+            runCatching { process.outputStream.close() }
+            stderrReaders += kotlin.concurrent.thread(isDaemon = true, name = "RootStreamErr") {
+                runCatching {
+                    process.errorStream.bufferedReader().use { reader ->
+                        val buf = CharArray(4096)
                         while (true) {
-                            val n = inp.read(buf)
-                            if (n == -1) break
-                            out.write(buf, 0, n)
-                        }
-                        out.flush()
-                    }
-                }
-            } catch (_: Exception) {
-                // App 提前关闭读端触发 EPIPE 或取消，强杀子进程防止僵尸 tar/zstd
-                runCatching { process.destroyForcibly() }
-            }
-        }, "RootStreamOut-$sessionId").apply {
-            isDaemon = true
-            start()
-        }
-
-        val stderrThread = Thread({
-            try {
-                process.errorStream.bufferedReader().use { reader ->
-                    val charBuf = CharArray(4096)
-                    while (true) {
-                        val n = reader.read(charBuf)
-                        if (n == -1) break
-                        synchronized(stderrBuf) {
-                            if (stderrBuf.length < 65536) {
-                                stderrBuf.append(charBuf, 0, n)
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            synchronized(stderr) {
+                                val keep = minOf(n, 60000 - stderr.length)
+                                if (keep > 0) stderr.append(buf, 0, keep)
                             }
                         }
                     }
                 }
-            } catch (_: Exception) {
             }
-        }, "RootStreamErr-$sessionId").apply {
-            isDaemon = true
-            start()
         }
 
-        streamingSessions[sessionId] = StreamingSession(
-            process = process,
-            writePipe = writeEnd,
-            stdoutThread = stdoutThread,
-            stderrThread = stderrThread,
-            stderrBuffer = stderrBuf,
-        )
-        return readEnd
-    }
+        fun stop() {
+            for (child in processes.asReversed()) {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= 26) child.destroyForcibly() else child.destroy()
+                }
+            }
+            runCatching { pumpOutput?.close() }
+        }
 
-    override fun waitStreamingCommand(sessionId: String): Int {
-        val session = streamingSessions[sessionId] ?: return -1
-        val code = try {
-            session.process.waitFor()
+        // Retain compatibility for Android 7 and devices denying /proc/self/fd.
+        fun relay(process: Process, output: ParcelFileDescriptor) {
+            pumpOutput = output
+            pump = kotlin.concurrent.thread(isDaemon = true, name = "RootStreamOut") {
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(output).use { out ->
+                        process.inputStream.use { input -> input.copyTo(out, 256 * 1024) }
+                    }
+                } catch (e: Exception) {
+                    pumpFailed = true
+                    synchronized(stderr) { stderr.append("\nStream relay failed: ${e.message}") }
+                    stop()
+                }
+            }
+        }
+
+        fun waitForExit(): Int = try {
+            var code = 0
+            for (process in processes) {
+                val status = process.waitFor()
+                if (status != 0 && code == 0) code = status
+            }
+            pump?.join()
+            stderrReaders.forEach { it.join(5000) }
+            if (pumpFailed) -1 else code
         } catch (_: InterruptedException) {
-            runCatching { session.process.destroyForcibly() }
+            stop()
+            Thread.currentThread().interrupt()
             -1
         }
-        runCatching { session.stdoutThread.join(5000) }
-        runCatching { session.stderrThread.join(5000) }
-        return code
     }
+
+    private val streamingSessions = java.util.concurrent.ConcurrentHashMap<String, StreamingSession>()
+
+    private fun growPipe(end: ParcelFileDescriptor): Int = runCatching {
+        if (NativeLib.ensureLoaded()) NativeLib.growBackupPipe(end.fd) else -1
+    }.getOrDefault(-1)
+
+    override fun startStreamingCommand(
+        sessionId: String,
+        binDir: String,
+        shellScript: String,
+        compressor: String,
+    ): ParcelFileDescriptor {
+        fun command(script: String) = ProcessBuilder(
+            "nsenter", "--mount=/proc/1/ns/mnt", "--", "$binDir/busybox", "sh", "-c",
+            "set -o pipefail; $script",
+        ).apply {
+            val env = environment()
+            env["PATH"] = "$binDir:${env["PATH"] ?: "/system/bin"}"
+        }
+
+        val session = StreamingSession()
+        val (readEnd, writeEnd) = ParcelFileDescriptor.createPipe()
+        val outputSize = growPipe(writeEnd)
+        var packSize = -1
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                // ProcessBuilder opens the /proc/self/fd aliases in this process
+                // before exec. The child receives ordinary stdin/stdout FDs.
+                val middle = if (compressor.isEmpty()) null else ParcelFileDescriptor.createPipe()
+                try {
+                    if (middle != null) packSize = growPipe(middle[1])
+                    // Test both redirections before the packer emits any archive data.
+                    if (middle != null) {
+                        session.add(
+                            command("exec $compressor")
+                                .redirectInput(File("/proc/self/fd/${middle[0].fd}"))
+                                .redirectOutput(File("/proc/self/fd/${writeEnd.fd}"))
+                                .start()
+                        )
+                    }
+                    val packOut = middle?.get(1) ?: writeEnd
+                    session.add(command(shellScript).redirectOutput(File("/proc/self/fd/${packOut.fd}")).start())
+                    // Parent copies must close immediately or the app never sees EOF.
+                    writeEnd.close()
+                } catch (e: Exception) {
+                    // Never start a second packer after a child has started.
+                    if (session.processes.isNotEmpty() || (e !is IOException && e !is SecurityException)) throw e
+                } finally {
+                    middle?.forEach { runCatching { it.close() } }
+                }
+            }
+            if (session.processes.isEmpty()) {
+                val script = if (compressor.isEmpty()) shellScript else "($shellScript) | $compressor"
+                val process = command(script).start()
+                session.add(process)
+                session.relay(process, writeEnd)
+                packSize = -1
+            }
+            val route = if (session.pump == null) "direct" else "relay"
+            android.util.Log.i("DataBackupStream", "stdout=$route outputPipe=$outputSize packPipe=$packSize")
+            check(streamingSessions.putIfAbsent(sessionId, session) == null) { "Duplicate stream session" }
+            return readEnd
+        } catch (failure: Throwable) {
+            session.stop()
+            runCatching { writeEnd.close() }
+            runCatching { readEnd.close() }
+            throw failure
+        }
+    }
+
+    override fun waitStreamingCommand(sessionId: String): Int = streamingSessions[sessionId]?.waitForExit() ?: -1
 
     override fun getStreamingCommandStderr(sessionId: String): String {
         val session = streamingSessions.remove(sessionId) ?: return ""
-        return synchronized(session.stderrBuffer) { session.stderrBuffer.toString() }
+        return synchronized(session.stderr) { session.stderr.toString() }
     }
 
     override fun killStreamingCommand(sessionId: String) {
-        val session = streamingSessions.remove(sessionId) ?: return
-        runCatching { session.process.destroyForcibly() }
-        runCatching { session.writePipe.close() }
+        streamingSessions.remove(sessionId)?.stop()
     }
 }

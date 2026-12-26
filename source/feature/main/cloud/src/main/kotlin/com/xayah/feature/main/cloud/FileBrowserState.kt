@@ -27,10 +27,11 @@ internal fun fileMimeType(name: String): String =
 internal class FileBrowserState(private val context: Context, private val scope: CoroutineScope) {
     private var session by mutableStateOf<FileBrowserSession?>(null)
     val running get() = session != null
-    var code by mutableStateOf("")
+    var listening by mutableStateOf(false)
         private set
-    var paired by mutableStateOf(false)
+    var peerAddress by mutableStateOf<String?>(null)
         private set
+    val connected get() = peerAddress != null
     var busy by mutableStateOf(false)
         private set
     var status by mutableStateOf("")
@@ -43,22 +44,21 @@ internal class FileBrowserState(private val context: Context, private val scope:
     fun start(address: String, port: Int, tree: Uri?) {
         if (running) return
         status = ""
-        val pin = FileBrowserSession.newCode()
-        val connection = FileBrowserSession(address, port, pin, PhoneTreeShare(context.contentResolver, tree))
+        val connection = FileBrowserSession(address, port, PhoneTreeShare(context.contentResolver, tree))
         session = connection
         scope.launch {
             try {
                 withContext(Dispatchers.IO) {
                     connection.run(object : FileBrowserSession.Listener {
                         override fun onReady(port: Int) {
-                            scope.launch { if (session === connection) code = pin }
+                            scope.launch { if (session === connection && !connected) listening = true }
                         }
 
-                        override fun onPaired() {
+                        override fun onConnected(address: String) {
                             scope.launch {
                                 if (session === connection) {
-                                    paired = true
-                                    code = ""
+                                    listening = false
+                                    peerAddress = address
                                     list("")
                                 }
                             }
@@ -79,8 +79,8 @@ internal class FileBrowserState(private val context: Context, private val scope:
     fun stop(clearMessage: Boolean = true) {
         session?.close()
         session = null
-        paired = false
-        code = ""
+        listening = false
+        peerAddress = null
         busy = false
         path = ""
         files = emptyList()
@@ -93,7 +93,7 @@ internal class FileBrowserState(private val context: Context, private val scope:
 
     private fun <T> request(io: (FileBrowserSession) -> T, complete: (T) -> Unit) {
         val connection = session ?: return
-        if (busy || !paired) return
+        if (busy || !connected) return
         status = ""
         busy = true
         scope.launch {

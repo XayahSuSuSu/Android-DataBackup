@@ -249,3 +249,11 @@ fun CompressionType.getCompressPara(level: Int): String = when (this) {
     CompressionType.TAR -> compressPara
     CompressionType.ZSTD, CompressionType.LZ4 -> "$compressPara -$level"
 }
+
+/** Streaming reads stdin. Keep the chosen format/level without requesting
+ * real-time scheduling or enabling high-memory levels unnecessarily. */
+fun CompressionType.getStreamCompressPara(level: Int): String = when (this) {
+    CompressionType.TAR -> ""
+    CompressionType.ZSTD -> "zstd -T0 -q ${if (level > 19) "--ultra " else ""}-$level"
+    CompressionType.LZ4 -> "zstd -T0 -q --format=lz4 -$level"
+}

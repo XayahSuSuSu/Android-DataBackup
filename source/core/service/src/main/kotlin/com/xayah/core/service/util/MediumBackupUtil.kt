@@ -4,6 +4,7 @@ import android.content.Context
 import com.xayah.core.common.util.toLineString
 import com.xayah.core.data.repository.CloudRepository
 import com.xayah.core.data.repository.MediaRepository
+import com.xayah.core.data.repository.containsBackupOutput
 import com.xayah.core.database.dao.TaskDao
 import com.xayah.core.datastore.readCompressionLevel
 import com.xayah.core.datastore.readFollowSymlinks
@@ -12,6 +13,7 @@ import com.xayah.core.model.OperationState
 import com.xayah.core.model.database.MediaEntity
 import com.xayah.core.model.database.TaskDetailMediaEntity
 import com.xayah.core.model.util.getCompressPara
+import com.xayah.core.model.util.getStreamCompressPara
 import com.xayah.core.network.client.CloudClient
 import com.xayah.core.network.client.StreamingCloudClient
 import com.xayah.core.util.binDir
@@ -79,6 +81,17 @@ class MediumBackupUtil @Inject constructor(
         val src = m.path
         val srcDir = PathUtil.getParentPath(src)
 
+        // Only an on-device archive can include its own output. Streaming to
+        // a PC uses a virtual destination and must not be rejected here.
+        if (containsBackupOutput(src, dst) || runCatching {
+                containsBackupOutput(java.io.File(src).canonicalPath, java.io.File(dst).canonicalPath)
+            }.getOrDefault(false)
+        ) {
+            out.add(log { "Backup output is inside the selected directory: $src" })
+            t.updateInfo(state = OperationState.ERROR, log = out.toLineString())
+            return@run ShellResult(code = -1, input = listOf(), out = out)
+        }
+
         // Check the existence of origin path.
         rootService.exists(src).also {
             if (it.not()) {
@@ -144,11 +157,6 @@ class MediumBackupUtil @Inject constructor(
         }
     }
 
-    private fun formatCompactSize(bytes: Long): String {
-        val mb = bytes / (1024.0 * 1024.0)
-        return if (mb >= 1024.0) String.format("%.2fGB", mb / 1024.0) else String.format("%.1fMB", mb)
-    }
-
     suspend fun backupMediaStreaming(
         client: StreamingCloudClient,
         bufferPool: BoundedBufferPool,
@@ -175,31 +183,22 @@ class MediumBackupUtil @Inject constructor(
             h = if (context.readFollowSymlinks().first()) "-h" else "",
             srcDir = srcDir,
             src = PathUtil.getFileName(src),
-            extra = ct.getCompressPara(context.readCompressionLevel().first()),
+            extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
+            size = sizeBytes,
         )
         val remoteTarget = mediaRepository.getArchiveDst(dstDir = remoteFileDir, ct = ct)
 
-        var lastUiUpdate = 0L
-        val uiScope = CoroutineScope(coroutineContext)
-        val streamResult = StreamingBackupPipeline.streamArchiveToRemote(
-            client = client,
-            rootService = rootService,
-            bufferPool = bufferPool,
-            binDir = context.binDir(),
-            streamCommand = cmd,
-            remoteTargetPath = remoteTarget,
-            onProgress = { uploaded, speed, bufUsed, bufMax ->
-                val now = System.currentTimeMillis()
-                if (now - lastUiUpdate >= 500L) {
-                    lastUiUpdate = now
-                    val bufText = if (bufMax <= 0L) "0MB落盘" else "Buf ${formatCompactSize(bufUsed)}/${formatCompactSize(bufMax)}"
-                    val info = "${formatCompactSize(uploaded)} | ${formatCompactSize(speed)}/s | $bufText"
-                    uiScope.launch {
-                        t.updateInfo(content = info)
-                    }
-                }
-            },
-        )
+        val streamResult = StreamingProgress(t.taskId, t.id, t.processingIndex).use { progress ->
+            StreamingBackupPipeline.streamArchiveToRemote(
+                client = client,
+                rootService = rootService,
+                bufferPool = bufferPool,
+                binDir = context.binDir(),
+                streamCommand = cmd,
+                remoteTargetPath = remoteTarget,
+                onProgress = progress::publish,
+            )
+        }
         out.addAll(streamResult.logs)
         if (!streamResult.isSuccess) {
             log { "Streaming media failed: ${streamResult.logs.joinToString(" | ")}" }

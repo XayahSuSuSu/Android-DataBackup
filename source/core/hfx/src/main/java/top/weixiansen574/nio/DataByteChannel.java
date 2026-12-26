@@ -6,6 +6,7 @@ import java.io.EOFException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.ByteChannel;
+import java.nio.channels.GatheringByteChannel;
 import java.nio.charset.StandardCharsets;
 
 public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
@@ -143,6 +144,19 @@ public class DataByteChannel implements ByteChannel, DataInput, DataOutput {
     @Override
     public void write(byte[] b) throws IOException {
         write(b, 0, b.length);
+    }
+
+    /** Header and payload usually fit in one writev. Handle short writes too. */
+    public void writeFrame(ByteBuffer[] frame) throws IOException {
+        if (origin instanceof GatheringByteChannel) {
+            GatheringByteChannel out = (GatheringByteChannel) origin;
+            while (frame[0].hasRemaining() || frame[1].hasRemaining()) {
+                if (out.write(frame) <= 0) throw new IOException("Stream write stalled");
+            }
+        } else {
+            writeFully(frame[0]);
+            writeFully(frame[1]);
+        }
     }
 
     public void writeFully(ByteBuffer src) throws IOException {

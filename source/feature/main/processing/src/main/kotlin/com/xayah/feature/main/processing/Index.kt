@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +46,7 @@ import androidx.compose.ui.res.vectorResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xayah.core.datastore.saveScreenOffCountDown
 import com.xayah.core.model.OperationState
+import com.xayah.core.service.util.StreamingProgress
 import com.xayah.core.ui.component.AnimatedTextContainer
 import com.xayah.core.ui.component.BodyLargeText
 import com.xayah.core.ui.component.HeadlineMediumText
@@ -60,6 +62,7 @@ import com.xayah.core.ui.component.paddingTop
 import com.xayah.core.ui.component.paddingVertical
 import com.xayah.core.ui.material3.SnackbarDuration
 import com.xayah.core.ui.material3.SnackbarType
+import com.xayah.core.ui.model.ProcessingDataCardItem
 import com.xayah.core.ui.route.MainRoutes
 import com.xayah.core.ui.theme.ThemedColorSchemeKeyTokens
 import com.xayah.core.ui.theme.value
@@ -72,6 +75,27 @@ import com.xayah.core.util.navigateSingle
 import com.xayah.core.util.withMainContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+
+@Composable
+private fun ProcessingDataCardItem.liveContent(taskId: Long?): String? {
+    if (taskId == null || items.getOrNull(processingIndex)?.state != OperationState.UPLOADING) return null
+    // Changing stage must not show the previous collector's last sample.
+    return key(taskId, detailId, processingIndex) {
+        val updates = remember { StreamingProgress.observe(taskId, detailId, processingIndex) }
+        val content by updates.collectAsStateWithLifecycle(initialValue = null)
+        content
+    }
+}
+
+@Composable
+private fun ProcessingSubtitle(taskId: Long?, item: ProcessingDataCardItem?, fallback: String) {
+    val live = item?.liveContent(taskId)
+    BodyLargeText(
+        modifier = Modifier.paddingTop(SizeTokens.Level4).paddingBottom(SizeTokens.Level24),
+        text = if (item != null && live != null) "${item.items[item.processingIndex].title} ($live)" else fallback,
+        color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value,
+    )
+}
 
 @OptIn(ExperimentalAnimationGraphicsApi::class)
 @SuppressLint("StringFormatInvalid")
@@ -311,10 +335,10 @@ fun PageProcessing(
                     }
                 }
                 HeadlineMediumText(text = title)
-                BodyLargeText(
-                    modifier = Modifier
-                        .paddingTop(SizeTokens.Level4)
-                        .paddingBottom(SizeTokens.Level24), text = subtitle, color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value
+                ProcessingSubtitle(
+                    taskId = task?.id,
+                    item = dataItems.getOrNull((task?.processingIndex ?: 0) - 1),
+                    fallback = subtitle,
                 )
             }
 
@@ -351,6 +375,7 @@ fun PageProcessing(
                                 expanded = expanded,
                                 items = item.items,
                                 processingIndex = item.processingIndex,
+                                streamingContent = item.liveContent(task?.id),
                                 onActionBarClick = {
                                     if (uiState.state == OperationState.DONE) {
                                         expanded = expanded.not()

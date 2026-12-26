@@ -142,6 +142,7 @@ fun ProcessingCard(
     expanded: Boolean = false,
     items: List<ProcessingCardItem>,
     processingIndex: Int,
+    streamingContent: String? = null,
     onActionBarClick: () -> Unit = {},
 ) {
     val successCount by remember(items) { mutableIntStateOf(items.count { it.state == OperationState.DONE || it.state == OperationState.SKIP }) }
@@ -197,10 +198,15 @@ fun ProcessingCard(
                                     }
 
                                     OperationState.PROCESSING -> {
-                                        CircularProgressIndicator(
-                                            modifier = Modifier.size(SizeTokens.Level24),
-                                            strokeCap = StrokeCap.Round,
-                                        )
+                                        if (streamingContent != null) {
+                                            // The live byte counter already shows activity.
+                                            OperationState.UPLOADING.StateView(enabled = enabled)
+                                        } else {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(SizeTokens.Level24),
+                                                strokeCap = StrokeCap.Round,
+                                            )
+                                        }
                                     }
 
                                     else -> {
@@ -228,7 +234,10 @@ fun ProcessingCard(
                                 ) {
                                     item.state.StateView(enabled = enabled, expanded = false, isProcessing = processingIndex == index)
                                     TitleSmallText(modifier = Modifier.weight(1f), text = item.title, color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value.withState(enabled))
-                                    LabelSmallText(text = item.content, color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value.withState(enabled))
+                                    LabelSmallText(
+                                        text = if (index == processingIndex && streamingContent != null) streamingContent else item.content,
+                                        color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value.withState(enabled),
+                                    )
                                     Icon(
                                         imageVector = Icons.Rounded.Circle,
                                         contentDescription = null,

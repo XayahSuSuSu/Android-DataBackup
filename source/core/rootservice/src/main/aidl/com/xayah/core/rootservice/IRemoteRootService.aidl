@@ -48,8 +48,9 @@ interface IRemoteRootService {
 
     String calculateMD5(String src);
 
-    ParcelFileDescriptor startStreamingCommand(String sessionId, String binDir, String shellScript);
+    ParcelFileDescriptor startStreamingCommand(String sessionId, String binDir, String shellScript, String compressor);
     int waitStreamingCommand(String sessionId);
     String getStreamingCommandStderr(String sessionId);
     void killStreamingCommand(String sessionId);
+    ParcelFileDescriptor listChildDirectories(String path);
 }

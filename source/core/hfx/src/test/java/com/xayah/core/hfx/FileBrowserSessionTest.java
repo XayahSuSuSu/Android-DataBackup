@@ -12,9 +12,9 @@ import java.io.Closeable;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
@@ -23,20 +23,18 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 
 import static org.junit.Assert.*;
 
 public class FileBrowserSessionTest {
-    private static final String PIN = "01234567", NAME = "相册 🐾.jpg";
+    private static final String NAME = "相册 🐾.jpg";
     private final byte[] data = new byte[512 * 1024 + 9];
     private final AtomicInteger calls = new AtomicInteger();
     private final ExecutorService workers = Executors.newFixedThreadPool(2);
     private final CompletableFuture<Integer> port = new CompletableFuture<>();
-    private final CompletableFuture<Void> ready = new CompletableFuture<>();
+    private final CompletableFuture<String> ready = new CompletableFuture<>();
     private Future<?> server;
-    private final FileBrowserSession phone = new FileBrowserSession("127.0.0.1", 0, PIN, new FileBrowserSession.Share() {
+    private final FileBrowserSession phone = new FileBrowserSession("127.0.0.1", 0, new FileBrowserSession.Share() {
         @Override public List<Entry> list(String path) {
             calls.incrementAndGet();
             return Collections.singletonList(new Entry(NAME, false, data.length, 42));
@@ -54,7 +52,7 @@ public class FileBrowserSessionTest {
         server = workers.submit(() -> {
             phone.run(new FileBrowserSession.Listener() {
                 @Override public void onReady(int value) { port.complete(value); }
-                @Override public void onPaired() { ready.complete(null); }
+                @Override public void onConnected(String address) { ready.complete(address); }
             });
             return null;
         });
@@ -71,35 +69,14 @@ public class FileBrowserSessionTest {
         final DataInputStream in;
         final DataOutputStream out;
 
-        Peer(int role, boolean validCode) throws Exception {
+        Peer(int role, boolean accepted) throws Exception {
             socket = new Socket("127.0.0.1", port.get(5, TimeUnit.SECONDS));
             socket.setSoTimeout(5000);
             in = new DataInputStream(socket.getInputStream());
             out = new DataOutputStream(socket.getOutputStream());
-            assertEquals(0x44424631, in.readInt());
-            byte[] nonce = new byte[32];
-            in.readFully(nonce);
-            byte[] clientNonce = new byte[32];
-            Arrays.fill(clientNonce, (byte) 53);
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec((validCode ? PIN : "11111111").getBytes(StandardCharsets.US_ASCII), "HmacSHA256"));
+            assertEquals(0x44424632, in.readInt());
             out.writeByte(role);
-            out.write(clientNonce);
-            mac.update("PC".getBytes(StandardCharsets.US_ASCII));
-            mac.update(nonce);
-            mac.update(clientNonce);
-            mac.update((byte) role);
-            out.write(mac.doFinal());
-            assertEquals(validCode ? 0 : 1, in.readUnsignedByte());
-            if (validCode) {
-                byte[] proof = new byte[32];
-                in.readFully(proof);
-                mac.update("PHONE".getBytes(StandardCharsets.US_ASCII));
-                mac.update(nonce);
-                mac.update(clientNonce);
-                mac.update((byte) role);
-                assertArrayEquals(mac.doFinal(), proof);
-            }
+            assertEquals(accepted ? 0 : 1, in.readUnsignedByte());
         }
 
         void string(String path) throws IOException {
@@ -117,8 +94,8 @@ public class FileBrowserSessionTest {
         @Override public void close() throws IOException { socket.close(); }
     }
 
-    @Test public void rejectsWrongCodeAndPathsBeforeAccessingShare() throws Exception {
-        try (Peer wrong = new Peer(1, false)) { assertEquals(-1, wrong.in.read()); }
+    @Test public void rejectsWrongRoleAndPathsBeforeAccessingShare() throws Exception {
+        try (Peer wrong = new Peer(2, false)) { assertEquals(-1, wrong.in.read()); }
         try (Peer pc = new Peer(1, true); Peer reverse = new Peer(2, true)) {
             ready.get(5, TimeUnit.SECONDS);
             for (String path : new String[]{"../secret", "/root", "folder//file", "folder\\file", ".", ""}) {
@@ -136,6 +113,33 @@ public class FileBrowserSessionTest {
             assertEquals(0, pc.in.readUnsignedByte());
             assertEquals(data.length, pc.in.readLong());
             assertEquals(42, pc.in.readLong());
+        }
+        server.get(5, TimeUnit.SECONDS);
+    }
+
+    @Test public void oldClientCannotDowngradeOrReadFiles() throws Exception {
+        int bound = port.get(5, TimeUnit.SECONDS);
+        // A DBF1 client checks the server banner and disconnects on a mismatch.
+        try (Socket old = new Socket("127.0.0.1", bound)) {
+            old.setSoTimeout(5000);
+            DataInputStream input = new DataInputStream(old.getInputStream());
+            int banner = input.readInt();
+            assertNotEquals(0x44424631, banner);
+            assertEquals(0x44424632, banner);
+        }
+        try (Peer wrong = new Peer('D', false)) { assertEquals(-1, wrong.in.read()); }
+        assertFalse(ready.isDone());
+        assertEquals(0, calls.get());
+        try (Peer pc = new Peer(1, true)) {
+            try (Peer duplicate = new Peer(1, false)) { assertEquals(-1, duplicate.in.read()); }
+            assertFalse(ready.isDone());
+            try (Peer reverse = new Peer(2, true)) {
+                assertEquals("127.0.0.1", ready.get(5, TimeUnit.SECONDS));
+                try (Socket extra = new Socket()) {
+                    assertThrows(IOException.class, () ->
+                            extra.connect(new InetSocketAddress("127.0.0.1", bound), 1500));
+                }
+            }
         }
         server.get(5, TimeUnit.SECONDS);
     }
@@ -219,11 +223,11 @@ public class FileBrowserSessionTest {
         }
     }
 
-    @Test public void closingDuringPairingReleasesSocket() throws Exception {
+    @Test public void closingDuringHandshakeReleasesSocket() throws Exception {
         try (Socket pending = new Socket("127.0.0.1", port.get(5, TimeUnit.SECONDS))) {
             pending.setSoTimeout(5000);
             DataInputStream input = new DataInputStream(pending.getInputStream());
-            input.readFully(new byte[36]);
+            assertEquals(0x44424632, input.readInt());
             phone.close();
             assertEquals(-1, input.read());
         }

@@ -13,20 +13,14 @@ import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
-import java.security.GeneralSecurityException;
-import java.security.MessageDigest;
-import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
-import java.util.Locale;
-import javax.crypto.Mac;
-import javax.crypto.spec.SecretKeySpec;
 
 /**
- * One explicitly started, read-only DBF1 browsing session. Blocking operations belong
+ * One explicitly started, read-only DBF2 browsing session. Blocking operations belong
  * on worker threads. The two directions have independent streams and can run together.
- * Authentication does not encrypt contents. Only use USB or a trusted network.
+ * The first peer receives read-only access. Use USB or a trusted network.
  */
 public final class FileBrowserSession implements Closeable {
     private static final int LIST = 1, GET = 2;
@@ -34,7 +28,6 @@ public final class FileBrowserSession implements Closeable {
     private static final int MAX_NAME_BYTES = 32 * 1024 * 1024;
     public static final int MAX_ENTRIES = 100000;
     private static final int IO_TIMEOUT = 60000;
-    private static final SecureRandom RANDOM = new SecureRandom();
 
     public interface Share {
         List<Entry> list(String path) throws IOException;
@@ -43,7 +36,7 @@ public final class FileBrowserSession implements Closeable {
 
     public interface Listener {
         void onReady(int port);
-        void onPaired();
+        void onConnected(String peerAddress);
     }
 
     public interface Progress {
@@ -78,7 +71,6 @@ public final class FileBrowserSession implements Closeable {
 
     private final String address;
     private final int port;
-    private final byte[] key;
     private final Share share;
     private final Object rpcLock = new Object();
     private boolean closed;
@@ -86,16 +78,10 @@ public final class FileBrowserSession implements Closeable {
     private Socket pending, incoming;
     private volatile Channel outgoing;
 
-    public FileBrowserSession(String bindAddress, int port, String code, Share share) {
-        if (!code.matches("[0-9]{8}")) throw new IllegalArgumentException("Invalid code");
+    public FileBrowserSession(String bindAddress, int port, Share share) {
         this.address = bindAddress;
         this.port = port;
-        this.key = code.getBytes(StandardCharsets.US_ASCII);
         this.share = share;
-    }
-
-    public static String newCode() {
-        return String.format(Locale.ROOT, "%08d", RANDOM.nextInt(100000000));
     }
 
     public void run(Listener listener) throws IOException {
@@ -110,8 +96,8 @@ public final class FileBrowserSession implements Closeable {
             Channel first = accept(socket, 1);
             socket.setSoTimeout(15000);
             accept(socket, 2);
-            socket.close(); // No new peers or reconnections with this code.
-            listener.onPaired();
+            socket.close(); // One computer per explicitly started session.
+            listener.onConnected(first.socket.getInetAddress().getHostAddress());
             serve(first);
         } finally {
             close();
@@ -127,11 +113,10 @@ public final class FileBrowserSession implements Closeable {
                     if (closed) throw new IOException("Session closed");
                     pending = peer;
                 }
-                if (role == 2 && !incoming.getInetAddress().equals(peer.getInetAddress())) continue;
                 peer.setTcpNoDelay(true);
                 peer.setSoTimeout(5000);
                 Channel channel = new Channel(peer);
-                if (!authenticate(channel, role)) continue;
+                if (!handshake(channel, role)) continue;
                 peer.setSoTimeout(IO_TIMEOUT);
                 synchronized (this) {
                     if (closed) throw new IOException("Session closed");
@@ -147,41 +132,18 @@ public final class FileBrowserSession implements Closeable {
                 if (!accepted) closeQuietly(peer);
             }
         }
-        throw new IOException("Too many failed pairing attempts");
+        throw new IOException("Too many failed connection attempts");
     }
 
-    private boolean authenticate(Channel channel, int expectedRole) throws IOException {
-        byte[] nonce = new byte[32], clientNonce = new byte[32], proof = new byte[32];
-        RANDOM.nextBytes(nonce);
-        channel.out.writeBytes("DBF1");
-        channel.out.write(nonce);
+    private boolean handshake(Channel channel, int expectedRole) throws IOException {
+        channel.out.writeBytes("DBF2");
         channel.out.flush();
         int role = channel.in.readUnsignedByte();
-        channel.in.readFully(clientNonce);
-        channel.in.readFully(proof);
-        if (role != expectedRole || !MessageDigest.isEqual(proof, sign("PC", nonce, clientNonce, role))) {
-            channel.out.writeByte(1);
-            channel.out.flush();
-            return false;
-        }
-        channel.out.writeByte(0);
-        channel.out.write(sign("PHONE", nonce, clientNonce, role));
+        boolean accepted = role == expectedRole && (expectedRole == 1
+                || incoming.getInetAddress().equals(channel.socket.getInetAddress()));
+        channel.out.writeByte(accepted ? 0 : 1);
         channel.out.flush();
-        return true;
-    }
-
-    private byte[] sign(String label, byte[] nonce, byte[] clientNonce, int role) throws IOException {
-        try {
-            Mac mac = Mac.getInstance("HmacSHA256");
-            mac.init(new SecretKeySpec(key, "HmacSHA256"));
-            mac.update(label.getBytes(StandardCharsets.US_ASCII));
-            mac.update(nonce);
-            mac.update(clientNonce);
-            mac.update((byte) role);
-            return mac.doFinal();
-        } catch (GeneralSecurityException e) {
-            throw new IOException(e);
-        }
+        return accepted;
     }
 
     private static final class Channel {

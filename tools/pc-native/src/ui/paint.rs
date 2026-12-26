@@ -36,7 +36,10 @@ pub(super) unsafe fn fonts(hwnd: HWND, dpi: i32) {
     });
     change(|v| v.fonts = fonts);
     for id in BACKUP..=LOG {
-        SendMessageW(get(hwnd, id), WM_SETFONT, fonts[0] as usize, 1);
+        let control = get(hwnd, id);
+        if !control.is_null() {
+            SendMessageW(control, WM_SETFONT, fonts[0] as usize, 1);
+        }
     }
     for f in old {
         if !f.is_null() {
@@ -218,13 +221,29 @@ pub(super) unsafe fn main_window(hwnd: HWND) {
         1,
         MUTED,
     );
-    if browse {
-        draw(25, 344, 262, 26, "手机显示的 8 位配对码", 1, MUTED);
-        rounded(dc, rect(25, 374, 264, 38), WHITE, EDGE, 10);
+    let tips = if browse {
+        [
+            "adb 优先使用 USB，自动识别 Wi-Fi",
+            "仅 USB 填 adb-only，直连填手机 IP",
+            "局域网互览无需验证，请确认共享范围",
+        ]
     } else {
-        draw(25, 348, 265, 24, "USB 连接请填写 adb", 1, INK);
-        draw(25, 375, 265, 24, "多台手机可填 adb:设备序列号", 1, MUTED);
-        draw(25, 402, 265, 24, "双路备份可填 adb+手机 IP", 1, MUTED);
+        [
+            "adb 自动识别 USB 和 Wi-Fi",
+            "仅 USB 填 adb-only，直连填手机 IP",
+            "多台手机可填 adb:设备序列号",
+        ]
+    };
+    for (i, tip) in tips.iter().enumerate() {
+        draw(
+            25,
+            348 + i as i32 * 27,
+            265,
+            24,
+            tip,
+            1,
+            if i == 0 { INK } else { MUTED },
+        );
     }
     draw(
         25,
@@ -270,8 +289,8 @@ pub(super) unsafe fn main_window(hwnd: HWND) {
             );
             for (i, tip) in [
                 "1    在手机「云端」中打开「手机与电脑互览」。",
-                "2    选择要共享的文件夹，点「开始配对」。",
-                "3    在左侧填入地址和配对码，点击连接。",
+                "2    选择要共享的文件夹，点「开启文件互览」。",
+                "3    确认左侧的电脑共享目录，点击「连接手机」。",
             ]
             .iter()
             .enumerate()
@@ -325,7 +344,51 @@ pub(super) unsafe fn main_window(hwnd: HWND) {
                 if i == 0 { BLUE } else { INK },
             );
         }
-        draw(x, 222, content, 29, "活动记录", 0, INK);
+        let (routes, rates) = read(|v| (v.routes, v.route_speeds));
+        for (i, name) in ["ADB 转发", "IP 直连"].iter().enumerate() {
+            let y = 226 + i as i32 * 26;
+            let route = routes[i];
+            let (state, color) = if route.channels == 0 {
+                ("未连接", MUTED)
+            } else if rates[i] == 0 {
+                ("待命", MUTED)
+            } else {
+                ("传输中", GREEN)
+            };
+            draw(
+                x + 4,
+                y,
+                135,
+                24,
+                &format!("{name}  ·  {} 路", route.channels),
+                1,
+                INK,
+            );
+            draw(x + 140, y, 58, 24, state, 1, color);
+            label(
+                dc,
+                rect(x + 196, y, (content - 196) / 2, 24),
+                &format!("{}/s", size(rates[i])),
+                1,
+                color,
+                DT_RIGHT,
+            );
+            label(
+                dc,
+                rect(
+                    x + 196 + (content - 196) / 2,
+                    y,
+                    (content - 196) / 2 - 4,
+                    24,
+                ),
+                &size(route.bytes),
+                1,
+                MUTED,
+                DT_RIGHT,
+            );
+        }
+        fill(dc, rect(x, 282, content, 1), EDGE);
+        draw(x, 285, content, 29, "活动记录", 0, INK);
     }
     let dot = if !running {
         MUTED

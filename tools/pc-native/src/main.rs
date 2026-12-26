@@ -12,7 +12,7 @@ use std::{
     net::{IpAddr, Shutdown, SocketAddr, TcpStream},
     os::windows::{io::AsRawSocket, process::CommandExt},
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc, Arc, Mutex, OnceLock,
@@ -24,6 +24,9 @@ use windows_sys::Win32::System::{Threading::CREATE_NO_WINDOW, IO::CancelIoEx};
 
 #[derive(Default)]
 struct State {
+    adb: AtomicBool,
+    auto_device: OnceLock<(String, u16)>,
+    routes: hfx::Routes,
     secondary: OnceLock<SocketAddr>,
     cancelled: AtomicBool,
     sockets: Mutex<Vec<TcpStream>>,
@@ -59,6 +62,7 @@ impl Session {
     }
 
     pub fn shutdown(&self) {
+        self.0.routes.disconnect();
         for socket in self.0.sockets.lock().unwrap().drain(..) {
             let _ = socket.shutdown(Shutdown::Both);
             // Best effort on Windows, where synchronous reads can remain pending.
@@ -77,7 +81,7 @@ struct Settings {
     address: String,
     port: u16,
     root: PathBuf,
-    code: Option<String>,
+    browsing: bool,
 }
 
 enum Request {
@@ -144,7 +148,7 @@ fn work(
     let mut primary = settings.address.as_str();
     if let Some((usb, lan)) = primary.split_once('+') {
         ensure!(
-            settings.code.is_none() && (usb == "adb" || usb.starts_with("adb:")),
+            !settings.browsing && (usb == "adb" || usb.starts_with("adb:")),
             "双路仅用于备份，请填写 adb+手机IP"
         );
         let ip: IpAddr = lan.trim().parse().context("请核对双路连接的手机 IP")?;
@@ -156,10 +160,16 @@ fn work(
         primary = usb;
     }
     let target = Target::new(primary, settings.port)?;
+    s.0.adb.store(target.usb.is_some(), Ordering::Relaxed);
+    if let Some(usb) = &target.usb {
+        if usb.auto && s.0.secondary.get().is_none() {
+            let _ = s.0.auto_device.set((usb.serial.clone(), settings.port));
+        }
+    }
     let root = paths::prepare(&settings.root)?;
-    if let Some(code) = settings.code {
-        s.status("正在与手机配对…");
-        return browser::run(target.addr, &root, &code, s, rx, tx);
+    if settings.browsing {
+        s.status("正在连接手机文件互览…");
+        return browser::run(target.addr, &root, s, rx, tx);
     }
     let mut waiting = false;
     while !s.stopped() {
@@ -223,6 +233,7 @@ fn pause(s: &Session) {
 struct Forward {
     serial: String,
     port: u16,
+    auto: bool,
 }
 struct Target {
     addr: SocketAddr,
@@ -247,6 +258,54 @@ fn adb(serial: &str, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
+// Query only the device that owns this forwarding rule. A stale or unavailable
+// device must never stall the HFX handshake or cause a scan of the LAN.
+fn active_ipv4(serial: &str, session: &Session) -> Result<String> {
+    let mut child = Command::new("adb.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args([
+            "-s",
+            serial,
+            "shell",
+            // Some Android ip implementations lack the one-line switch.
+            "ip -o -4 addr show up 2>/dev/null || ip -4 addr show up",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while child.try_wait()?.is_none() {
+        if session.stopped() || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("读取手机网卡超时或已取消");
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    let output = child.wait_with_output()?;
+    ensure!(output.status.success(), "手机不支持查询活动 IPv4 地址");
+    Ok(String::from_utf8(output.stdout)?)
+}
+
+fn adb_mode(input: &str) -> Result<(bool, Option<&str>)> {
+    let (mode, serial) = input
+        .split_once(':')
+        .map_or((input, None), |(mode, s)| (mode, Some(s)));
+    let auto = if mode.eq_ignore_ascii_case("adb") {
+        true
+    } else if mode.eq_ignore_ascii_case("adb-only") {
+        false
+    } else {
+        bail!("请输入手机 IP、adb、adb-only 或 adb:设备序列号");
+    };
+    ensure!(
+        !serial.is_some_and(|s| s.trim().is_empty()),
+        "请填写 ADB 设备序列号"
+    );
+    Ok((auto, serial))
+}
+
 impl Target {
     fn new(input: &str, port: u16) -> Result<Self> {
         ensure!(port != 0, "端口范围为 1–65535");
@@ -257,12 +316,10 @@ impl Target {
                 usb: None,
             });
         }
-        let serial = if input.eq_ignore_ascii_case("adb") {
-            adb("", &["get-serialno"])?
-        } else if let Some(value) = input.strip_prefix("adb:") {
-            value.to_string()
-        } else {
-            bail!("请输入手机 IP、adb 或 adb:设备序列号");
+        let (auto, serial) = adb_mode(input)?;
+        let serial = match serial {
+            None => adb("", &["get-serialno"])?,
+            Some(serial) => serial.to_string(),
         };
         ensure!(
             !serial.is_empty() && serial != "unknown",
@@ -276,6 +333,7 @@ impl Target {
             usb: Some(Forward {
                 serial,
                 port: local,
+                auto,
             }),
         })
     }

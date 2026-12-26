@@ -1,10 +1,8 @@
-//! DBF1: two separately authenticated, read-only request streams. No TCP
+//! DBF2: two read-only request streams for an explicitly enabled share. No TCP
 //! listener is needed on Windows. Directory frames are buffered, file contents
 //! are streamed and no buffers scale with the size of a downloaded file.
 use crate::{connect, paths, Event, Request, Session};
 use anyhow::{bail, ensure, Context, Result};
-use hmac::{Hmac, Mac};
-use sha2::Sha256;
 use std::{
     fs::{self, File},
     io::{self, BufReader, BufWriter, Read, Write},
@@ -53,44 +51,24 @@ fn write_string(w: &mut impl Write, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn sign(code: &str, label: &[u8], nonce: &[u8], client: &[u8], role: u8) -> Hmac<Sha256> {
-    let mut mac = Hmac::new_from_slice(code.as_bytes()).unwrap();
-    mac.update(label);
-    mac.update(nonce);
-    mac.update(client);
-    mac.update(&[role]);
-    mac
-}
-
-fn pair(addr: SocketAddr, code: &str, role: u8, s: &Session) -> Result<TcpStream> {
+fn greeting(addr: SocketAddr, s: &Session) -> Result<(TcpStream, [u8; 4])> {
     let mut socket = connect(addr, s).context("请先在手机上开启文件互览，并核对地址和端口")?;
     socket.set_read_timeout(Some(Duration::from_secs(6)))?;
     socket.set_write_timeout(Some(TIMEOUT))?;
+    let version = field(&mut socket)?;
+    Ok((socket, version))
+}
+
+fn open_role((mut socket, version): (TcpStream, [u8; 4]), role: u8) -> Result<TcpStream> {
     ensure!(
-        &field::<4>(&mut socket)? == b"DBF1",
-        "端口不匹配，请使用文件互览端口"
+        &version != b"DBF1",
+        "手机互览版本过旧，请同时更新电脑端和手机端"
     );
-    let nonce = field::<32>(&mut socket)?;
-    let mut client = [0; 32];
-    getrandom::fill(&mut client).map_err(|_| anyhow::anyhow!("无法生成随机数"))?;
-    let mut proof = vec![role];
-    proof.extend(client);
-    proof.extend(
-        sign(code, b"PC", &nonce, &client, role)
-            .finalize()
-            .into_bytes(),
-    );
-    socket.write_all(&proof)?;
+    ensure!(&version == b"DBF2", "端口不匹配，请使用文件互览端口");
+    socket.write_all(&[role])?;
     ensure!(
         field::<1>(&mut socket)? == [0],
-        "配对失败，请查看手机上的 8 位配对码"
-    );
-    let response = field::<32>(&mut socket)?;
-    ensure!(
-        sign(code, b"PHONE", &nonce, &client, role)
-            .verify_slice(&response)
-            .is_ok(),
-        "手机身份验证失败"
+        "手机拒绝连接，请重新开启文件互览"
     );
     socket.set_read_timeout(Some(TIMEOUT))?;
     Ok(socket)
@@ -334,18 +312,33 @@ fn request(input: &mut BufReader<TcpStream>, command: Request, s: &Session) -> R
 pub(crate) fn run(
     addr: SocketAddr,
     root: &Path,
-    code: &str,
     s: &Session,
     rx: Receiver<Request>,
     tx: &Sender<Event>,
 ) -> Result<()> {
-    ensure!(
-        code.len() == 8 && code.bytes().all(|b| b.is_ascii_digit()),
-        "请输入手机上的 8 位配对码"
-    );
-    let first = pair(addr, code, 1, s)?;
-    let second = pair(addr, code, 2, s)?;
-    s.status("配对成功，正在读取手机目录…");
+    // Only retry before the first greeting. Never switch devices mid-session.
+    let (addr, hello) = match greeting(addr, s) {
+        Ok(hello) => (addr, hello),
+        Err(err) => {
+            let Some((serial, port)) = s.0.auto_device.get() else {
+                return Err(err);
+            };
+            let Some(wifi) = crate::hfx::device_wifi(serial, s) else {
+                return Err(err);
+            };
+            s.status(format!("USB 未收到互览响应，正在连接手机 Wi-Fi {wifi}…"));
+            let lan = SocketAddr::new(wifi.into(), *port);
+            (lan, greeting(lan, s)?)
+        }
+    };
+    let first = open_role(hello, 1)?;
+    let second = open_role(greeting(addr, s)?, 2)?;
+    let route = if addr.ip().is_loopback() {
+        "USB / ADB".into()
+    } else {
+        addr.ip().to_string()
+    };
+    s.status(format!("互览已连接 · {route}，正在读取手机目录…"));
     thread::scope(|pool| {
         let server = pool.spawn(|| {
             let result = serve(second, root, s);

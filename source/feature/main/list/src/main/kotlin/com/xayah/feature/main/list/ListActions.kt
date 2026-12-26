@@ -45,8 +45,10 @@ internal fun ListActions(
     viewModel: ListActionsViewModel = hiltViewModel(),
 ) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val folderPicker by viewModel.folderPicker.collectAsStateWithLifecycle()
 
     ListActions(uiState, viewModel)
+    folderPicker?.let { FolderPickerDialog(it, viewModel) }
 }
 
 @Composable
@@ -101,9 +103,7 @@ internal fun ListActions(
                                     pickerType = PickerType.DIRECTORY,
                                     permissionType = PermissionType.ROOT,
                                 ).apply {
-                                    launch(context) {
-                                        viewModel.addFiles(listOf(it))
-                                    }
+                                    launch(context) { viewModel.showFolders(it) }
                                 }
                             }
                         }

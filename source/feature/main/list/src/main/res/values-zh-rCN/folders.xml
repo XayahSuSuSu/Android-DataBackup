@@ -1,0 +1,15 @@
+<resources>
+    <string name="backup_folder_output">包含本地备份目录，建议仅在备份到电脑时选择</string>
+    <string name="backup_folder_title">添加备份目录</string>
+    <string name="backup_folder_parent_only">仅添加当前目录</string>
+    <string name="backup_folder_parent_blocked">当前目录已加入黑名单。</string>
+    <string name="backup_folder_hint">勾选的直属子目录将分别添加，之后可在“选择文件”中逐项取消勾选。</string>
+    <string name="backup_folder_overlap">已勾选的 %1$s 包含这些子目录。若只想备份部分子目录，请在“选择文件”中取消勾选该上级目录。</string>
+    <string name="backup_folder_empty">此目录下没有子目录。</string>
+    <string name="backup_folder_add_all">添加全部子目录 (%1$d)</string>
+    <string name="backup_folder_add_selected">添加所选 (%1$d)</string>
+    <string name="backup_folder_blocked">已加入黑名单</string>
+    <string name="backup_folder_existing">已在列表中</string>
+    <string name="backup_folder_read_failed">无法读取此目录，请检查访问权限后重试。</string>
+    <string name="backup_folder_save_failed">添加失败，已保留勾选的目录，请重试。</string>
+</resources>

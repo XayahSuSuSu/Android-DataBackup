@@ -418,7 +418,7 @@
     <string name="hybridxfer_continuous_stream">极速连续流模式（零磁盘落盘）</string>
     <string name="hybridxfer_continuous_stream_desc">开启：0手机存储占用且无分片停顿（最快）；关闭：使用磁盘分片缓冲并支持断线续传</string>
     <string name="hybridxfer_usb_parallel">USB ADB 并行通道数</string>
-    <string name="hybridxfer_usb_parallel_desc">提示：根据“USB 传输速度 ÷ Wi-Fi 传输速度”的倍数来设置（如 USB 350MB/s、Wi-Fi 50MB/s 约为 7 倍，范围 1~24）</string>
+    <string name="hybridxfer_usb_parallel_desc">勾选 USB_ADB 和 Wi-Fi 网卡后，电脑地址填 adb 即可自动识别双路。USB 并发可设 1 至 24 路，建议先试 1 至 2 路，再根据实测速度调整。</string>
     <string name="hybridxfer_socket_buffer_mb">TCP Socket 缓冲区大小</string>
     <string name="hybridxfer_ram_buffer_mb">手机内存传输缓冲池 (32MB ~ 1GB)</string>
     <string name="hybridxfer_inline_crc32">每 1MB 块内联 CRC32 校验</string>

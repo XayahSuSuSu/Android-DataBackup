@@ -24,4 +24,5 @@ object NativeLib {
     external fun getUidGid(path: String): IntArray
     external fun allocateLargeBuffer(size: Int): ByteBuffer?
     external fun freeBuffer(buffer: ByteBuffer)
+    external fun growBackupPipe(fd: Int): Int
 }

@@ -25,17 +25,20 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
 
-private object NativeBufferAllocator : BufferAllocator {
+private class NativeBufferAllocator : BufferAllocator {
+    // Select the owner once per engine. A JVM-managed direct buffer must
+    // never be passed to free(3), even if the native library loads later.
+    private val native = NativeLib.ensureLoaded()
     override fun allocate(size: Int): ByteBuffer? {
-        return if (NativeLib.ensureLoaded()) {
-            NativeLib.allocateLargeBuffer(size) ?: JvmDirectBufferAllocator.allocate(size)
+        return if (native) {
+            NativeLib.allocateLargeBuffer(size)
         } else {
             JvmDirectBufferAllocator.allocate(size)
         }
     }
 
     override fun free(buffer: ByteBuffer) {
-        if (NativeLib.ensureLoaded()) {
+        if (native) {
             NativeLib.freeBuffer(buffer)
         }
     }
@@ -92,13 +95,13 @@ class HybridXferClientImpl(
         log {
             "Starting HybridXfer server on port ${extra.port}, interfaces=${extra.enabledInterfaces}, " +
                 "usbParallel=$usbCount, continuous=${extra.continuousStream}, sockBuf=${extra.socketBufferMb}MB, " +
-                "ramBuf=${localBuf}MB, maxDiskBuf=${extra.maxBufferMb}MB"
+                "ramBuf=${localBuf}MB, maxDiskBuf=${extra.maxBufferMb}MB, inlineCrc32=${extra.inlineCrc32}"
         }
         val resolvedInterfaces = NetInterfaceDiscoverer.resolveEnabled(
             enabledNames = extra.enabledInterfaces,
             usbParallelChannels = usbCount,
         )
-        val newEngine = HFXServerEngine(NativeBufferAllocator)
+        val newEngine = HFXServerEngine(NativeBufferAllocator())
         newEngine.startAndWaitClient(
             port = extra.port,
             interfaces = resolvedInterfaces,
@@ -108,6 +111,7 @@ class HybridXferClientImpl(
             socketBufferMb = extra.socketBufferMb.coerceIn(1, 16),
         )
         engine = newEngine
+        log { "HybridXfer negotiated channels: ${newEngine.negotiatedChannels()}" }
     }
 
     override fun disconnect() {

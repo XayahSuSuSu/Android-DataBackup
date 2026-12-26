@@ -84,7 +84,7 @@ internal fun FileBrowserDialog(dismiss: () -> Unit) {
                         Icon(Icons.Rounded.Close, stringResource(R.string.dbf_close))
                     }
                     Text(
-                        text = stringResource(if (browser.paired) R.string.dbf_connected else R.string.dbf_title),
+                        text = stringResource(if (browser.connected) R.string.dbf_connected else R.string.dbf_title),
                         style = MaterialTheme.typography.titleMedium,
                         modifier = Modifier.weight(1f),
                     )
@@ -100,10 +100,16 @@ internal fun FileBrowserDialog(dismiss: () -> Unit) {
                         maxLines = 3, overflow = TextOverflow.Ellipsis,
                     )
                 }
-                if (browser.paired) {
+                if (browser.connected) {
+                    if (address != "127.0.0.1") {
+                        Text(
+                            stringResource(R.string.dbf_peer, browser.peerAddress.orEmpty()),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                    }
                     ComputerFiles(browser)
                 } else {
-                    PairingPanel(browser, tree, { tree = it }, address, { address = it }, port, { port = it })
+                    ConnectionPanel(browser, tree, { tree = it }, address, { address = it }, port, { port = it })
                 }
             }
         }
@@ -111,7 +117,7 @@ internal fun FileBrowserDialog(dismiss: () -> Unit) {
 }
 
 @Composable
-private fun PairingPanel(
+private fun ConnectionPanel(
     browser: FileBrowserState,
     tree: Uri?, choose: (Uri?) -> Unit,
     address: String, select: (String) -> Unit,
@@ -128,11 +134,16 @@ private fun PairingPanel(
         modifier = Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
-        if (browser.running) {
+        val usb = address == "127.0.0.1"
+        if (browser.listening) {
             Text(stringResource(R.string.dbf_waiting), style = MaterialTheme.typography.titleLarge)
-            Text("$address:$port", style = MaterialTheme.typography.titleMedium)
-            Text(stringResource(R.string.dbf_hint))
-            Text(browser.code, style = MaterialTheme.typography.displayMedium, color = MaterialTheme.colorScheme.primary)
+            Text(
+                if (usb) stringResource(R.string.dbf_hint, "adb", port)
+                else stringResource(R.string.dbf_wifi_hint, address, port),
+                style = MaterialTheme.typography.titleMedium,
+            )
+        } else if (browser.running) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
         }
         Text(stringResource(R.string.dbf_share), style = MaterialTheme.typography.titleMedium)
         Text(tree?.let { DocumentsContract.getTreeDocumentId(it) } ?: stringResource(R.string.dbf_none))
@@ -163,7 +174,14 @@ private fun PairingPanel(
                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
             )
         }
-        Text(stringResource(R.string.dbf_security), style = MaterialTheme.typography.bodySmall)
+        if (!usb) {
+            Text(
+                stringResource(R.string.dbf_network_warning),
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.error,
+            )
+        }
+        Text(stringResource(R.string.dbf_security), style = MaterialTheme.typography.bodyMedium)
         if (!browser.running) {
             val number = port.toIntOrNull() ?: 0
             Button(

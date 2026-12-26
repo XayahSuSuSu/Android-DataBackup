@@ -58,17 +58,17 @@ public class RustBrowserInteropTest {
         };
         ExecutorService worker = Executors.newSingleThreadExecutor();
         CompletableFuture<Integer> port = new CompletableFuture<>();
-        CompletableFuture<Void> paired = new CompletableFuture<>();
-        try (FileBrowserSession phone = new FileBrowserSession("127.0.0.1", 0, "12345678", tree)) {
+        CompletableFuture<Void> connected = new CompletableFuture<>();
+        try (FileBrowserSession phone = new FileBrowserSession("127.0.0.1", 0, tree)) {
             worker.submit(() -> {
                 try {
                     phone.run(new FileBrowserSession.Listener() {
                         @Override public void onReady(int bound) { port.complete(bound); }
-                        @Override public void onPaired() { paired.complete(null); }
+                        @Override public void onConnected(String address) { connected.complete(null); }
                     });
                 } catch (IOException e) {
                     port.completeExceptionally(e);
-                    paired.completeExceptionally(e);
+                    connected.completeExceptionally(e);
                 }
             });
             ProcessBuilder builder = new ProcessBuilder(exe, "--ignored", "--exact", "browser::tests::interop", "--nocapture");
@@ -76,7 +76,7 @@ public class RustBrowserInteropTest {
             builder.environment().put("DBF_ROOT", root.getAbsolutePath());
             Process peer = builder.inheritIO().start();
             try {
-                paired.get(15, TimeUnit.SECONDS);
+                connected.get(15, TimeUnit.SECONDS);
                 assertTrue(phone.list("").stream().anyMatch(it -> it.directory && it.name.equals(folder.getName())));
                 List<Entry> children = phone.list(folder.getName());
                 assertEquals(2, children.size());

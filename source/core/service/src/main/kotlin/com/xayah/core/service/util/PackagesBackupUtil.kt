@@ -16,6 +16,7 @@ import com.xayah.core.model.SelectionType
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.util.getCompressPara
+import com.xayah.core.model.util.getStreamCompressPara
 import com.xayah.core.network.client.CloudClient
 import com.xayah.core.network.client.StreamingCloudClient
 import com.xayah.core.util.binDir
@@ -410,11 +411,6 @@ class PackagesBackupUtil @Inject constructor(
         }
     }
 
-    private fun formatCompactSize(bytes: Long): String {
-        val mb = bytes / (1024.0 * 1024.0)
-        return if (mb >= 1024.0) String.format("%.2fGB", mb / 1024.0) else String.format("%.1fMB", mb)
-    }
-
     suspend fun backupApkStreaming(
         client: StreamingCloudClient,
         bufferPool: BoundedBufferPool,
@@ -445,31 +441,22 @@ class PackagesBackupUtil @Inject constructor(
         val cmd = Tar.buildCompressInCurStreamCmd(
             cur = srcDir,
             src = "./*.apk",
-            extra = ct.getCompressPara(context.readCompressionLevel().first()),
+            extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
+            size = sizeBytes,
         )
         val remoteTarget = packageRepository.getArchiveDst(dstDir = remoteAppDir, dataType = dataType, ct = ct)
 
-        var lastUiUpdate = 0L
-        val uiScope = CoroutineScope(coroutineContext)
-        val streamResult = StreamingBackupPipeline.streamArchiveToRemote(
-            client = client,
-            rootService = rootService,
-            bufferPool = bufferPool,
-            binDir = context.binDir(),
-            streamCommand = cmd,
-            remoteTargetPath = remoteTarget,
-            onProgress = { uploaded, speed, bufUsed, bufMax ->
-                val now = System.currentTimeMillis()
-                if (now - lastUiUpdate >= 500L) {
-                    lastUiUpdate = now
-                    val bufText = if (bufMax <= 0L) "0MB落盘" else "Buf ${formatCompactSize(bufUsed)}/${formatCompactSize(bufMax)}"
-                    val info = "${formatCompactSize(uploaded)} | ${formatCompactSize(speed)}/s | $bufText"
-                    uiScope.launch {
-                        t.updateInfo(dataType = dataType, content = info)
-                    }
-                }
-            },
-        )
+        val streamResult = StreamingProgress(t.taskId, t.id, t.processingIndex).use { progress ->
+            StreamingBackupPipeline.streamArchiveToRemote(
+                client = client,
+                rootService = rootService,
+                bufferPool = bufferPool,
+                binDir = context.binDir(),
+                streamCommand = cmd,
+                remoteTargetPath = remoteTarget,
+                onProgress = progress::publish,
+            )
+        }
         out.addAll(streamResult.logs)
         if (!streamResult.isSuccess) {
             log { "Streaming apk failed: ${streamResult.logs.joinToString(" | ")}" }
@@ -541,31 +528,22 @@ class PackagesBackupUtil @Inject constructor(
             h = if (context.readFollowSymlinks().first()) "-h" else "",
             srcDir = srcDir,
             src = packageName,
-            extra = ct.getCompressPara(context.readCompressionLevel().first()),
+            extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
+            size = sizeBytes,
         )
         val remoteTarget = packageRepository.getArchiveDst(dstDir = remoteAppDir, dataType = dataType, ct = ct)
 
-        var lastUiUpdate = 0L
-        val uiScope = CoroutineScope(coroutineContext)
-        val streamResult = StreamingBackupPipeline.streamArchiveToRemote(
-            client = client,
-            rootService = rootService,
-            bufferPool = bufferPool,
-            binDir = context.binDir(),
-            streamCommand = cmd,
-            remoteTargetPath = remoteTarget,
-            onProgress = { uploaded, speed, bufUsed, bufMax ->
-                val now = System.currentTimeMillis()
-                if (now - lastUiUpdate >= 500L) {
-                    lastUiUpdate = now
-                    val bufText = if (bufMax <= 0L) "0MB落盘" else "Buf ${formatCompactSize(bufUsed)}/${formatCompactSize(bufMax)}"
-                    val info = "${formatCompactSize(uploaded)} | ${formatCompactSize(speed)}/s | $bufText"
-                    uiScope.launch {
-                        t.updateInfo(dataType = dataType, content = info)
-                    }
-                }
-            },
-        )
+        val streamResult = StreamingProgress(t.taskId, t.id, t.processingIndex).use { progress ->
+            StreamingBackupPipeline.streamArchiveToRemote(
+                client = client,
+                rootService = rootService,
+                bufferPool = bufferPool,
+                binDir = context.binDir(),
+                streamCommand = cmd,
+                remoteTargetPath = remoteTarget,
+                onProgress = progress::publish,
+            )
+        }
         out.addAll(streamResult.logs)
         if (!streamResult.isSuccess) {
             log { "Streaming ${dataType.type} failed: ${streamResult.logs.joinToString(" | ")}" }
