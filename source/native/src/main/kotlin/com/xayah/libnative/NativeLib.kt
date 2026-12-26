@@ -25,4 +25,14 @@ object NativeLib {
     external fun allocateLargeBuffer(size: Int): ByteBuffer?
     external fun freeBuffer(buffer: ByteBuffer)
     external fun growBackupPipe(fd: Int): Int
+    external fun packDirectoryToFd(
+        sessionId: String,
+        srcDir: String,
+        srcName: String,
+        exclusions: Array<String>,
+        followSymlinks: Boolean,
+        outFd: Int,
+        prefetchThreads: Int,
+    ): String
+    external fun cancelPackSession(sessionId: String)
 }

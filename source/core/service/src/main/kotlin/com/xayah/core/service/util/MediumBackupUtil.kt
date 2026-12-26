@@ -165,7 +165,7 @@ class MediumBackupUtil @Inject constructor(
         remoteFileDir: String,
     ): ShellResult = run {
         log { "Streaming backup ${DataType.MEDIA_MEDIA.type}..." }
-        val ct = m.indexInfo.compressionType
+        val ct = client.archiveCompressionOverride ?: m.indexInfo.compressionType
         val out = mutableListOf<String>()
         val src = m.path
         val srcDir = PathUtil.getParentPath(src)
@@ -180,11 +180,13 @@ class MediumBackupUtil @Inject constructor(
             m.getDataBytes().takeIf { it > 0L } ?: m.mediaInfo.displayBytes,
         ) { rootService.calculateSize(src) }
         t.updateInfo(state = OperationState.UPLOADING, bytes = estimatedBytes)
+        val followSymlinks = context.readFollowSymlinks().first()
+        val srcName = PathUtil.getFileName(src)
         val cmd = Tar.buildCompressStreamCmd(
             exclusionList = listOf(),
-            h = if (context.readFollowSymlinks().first()) "-h" else "",
+            h = if (followSymlinks) "-h" else "",
             srcDir = srcDir,
-            src = PathUtil.getFileName(src),
+            src = srcName,
             extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
             size = estimatedBytes,
         )
@@ -198,6 +200,12 @@ class MediumBackupUtil @Inject constructor(
                 binDir = context.binDir(),
                 streamCommand = cmd,
                 remoteTargetPath = remoteTarget,
+                nativeTarSpec = NativeTarSpec(
+                    srcDir = srcDir,
+                    srcName = srcName,
+                    exclusions = emptyList(),
+                    followSymlinks = followSymlinks,
+                ),
                 onProgress = progress::publish,
             )
         }

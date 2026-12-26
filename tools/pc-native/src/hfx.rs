@@ -26,8 +26,9 @@ const MAX_CHANNELS: usize = 32;
 const BLOCK: usize = 1024 * 1024;
 const DATA_TIMEOUT: Duration = Duration::from_secs(180);
 const SKIP_MARKER: &str = "#HFX-SKIP1";
-// Old Android peers supporting SKIP read and discard the filesystem word.
-// Only a peer recognizing HFX2 may start the acknowledged stream (op 26).
+// Old Android peers supporting SKIP read and discard the root UTF string.
+// Advertising HFX2 in the capability word + "/#HFX3" in the root UTF string
+// enables full 4-way compatibility between HFX2 and HFX3 peers.
 const HFX2: u32 = 0x4846_5832;
 
 // The accepted sockets do not change during a transfer. Save the handles of
@@ -564,17 +565,28 @@ fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
     let _requested_megabytes = ct.int()?;
     ct.write_all(&[1])?;
     ensure!(ct.flag()?, "手机分配缓冲区失败");
-    let mut root = [0, 0, 0, 0, 0, 1, b'/'];
-    if can_skip {
-        root[..4].copy_from_slice(&HFX2.to_be_bytes());
+    // Always keep HFX2 in the capability word so old Android peers stay on op 26,
+    // while new Android peers read "/#HFX3" in the discarded UTF tag and opt into op 27.
+    let root: &[u8] = if can_skip {
+        let mut buf = Vec::with_capacity(12);
+        buf.extend_from_slice(&HFX2.to_be_bytes());
+        buf.extend_from_slice(&(6u16).to_be_bytes());
+        buf.extend_from_slice(b"/#HFX3");
+        ct.write_all(&buf)?;
+        &[]
+    } else {
+        &[0, 0, 0, 0, 0, 1, b'/']
+    };
+    if !root.is_empty() {
+        ct.write_all(root)?;
     }
-    ct.write_all(&root)?;
     ct.set_read_timeout(None)?;
     ensure!(!sockets.is_empty(), "没有可用的传输通道");
     let (usb, direct) = session.0.routes.register(&sockets, adb.then_some(peer))?;
     session.status(format!(
-        "备份已连接 · ADB {usb} 路 · IP 直连 {direct} 路 · 跳过 {} 路",
-        count - sockets.len()
+        "备份已连接 · ADB {usb} 路 · IP 直连 {direct} 路 · 跳过 {} 路{}",
+        count - sockets.len(),
+        if can_skip { " · HFX2/HFX3" } else { "" }
     ));
     Ok(Channels::new(sockets))
 }
@@ -762,7 +774,8 @@ pub fn run(mut ct: TcpStream, root: &Path, session: &Session) -> Result<()> {
                 ct.write_all(&[u8::from(ok)])?;
             }
             25 => channels.continuous(&mut ct, root, session)?,
-            26 => channels.windowed(&mut ct, root, session)?,
+            26 => channels.windowed(&mut ct, root, session, false)?,
+            27 => channels.windowed(&mut ct, root, session, true)?,
             _ => bail!("未知 HFX 命令 {op}"),
         }
     }

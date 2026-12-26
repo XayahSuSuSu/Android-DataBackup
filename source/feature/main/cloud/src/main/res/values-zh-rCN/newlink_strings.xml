@@ -24,5 +24,17 @@
     <string name="newlink_one_tap_enable">一键开启高速 USB 通道</string>
     <string name="newlink_fast_zstd">ZSTD 极速流压缩 (--fast=8)</string>
     <string name="newlink_fast_zstd_desc">仍生成标准 .tar.zst 归档，避免单流 zstd -1 成为 600+ MiB/s 链路的瓶颈。</string>
+    <string name="newlink_archive_mode">新链路归档模式</string>
+    <string name="newlink_archive_mode_tar">极速 TAR 直通</string>
+    <string name="newlink_archive_mode_fast_zstd">高速 ZSTD</string>
+    <string name="newlink_archive_mode_global">沿用全局</string>
+    <string name="newlink_archive_mode_tar_desc">跳过 zstd 子进程直接输出标准无压缩 .tar 归档；数据库、扩展名和恢复配置保持完全一致，不影响其他账号或旧备份。</string>
+    <string name="newlink_archive_mode_fast_zstd_desc">使用 zstd --fast=8 输出标准 .tar.zst 归档，兼顾轻度压缩与高吞吐。</string>
+    <string name="newlink_archive_mode_global_desc">完全沿用应用全局的压缩格式和压缩等级设置。</string>
+    <string name="newlink_native_fast_tar">原生并行预读 TAR 引擎（实验性）</string>
+    <string name="newlink_native_fast_tar_desc">单次遍历 + 有界任务队列 + 多线程预读小文件，保持标准 PAX/USTAR 归档顺序。默认关闭，开启前请确保已验证恢复兼容性。</string>
+    <string name="newlink_native_tar_threads">预读线程数</string>
+    <string name="newlink_aggressive_vm_guard">增强水位保护（可选）</string>
+    <string name="newlink_aggressive_vm_guard_desc">仅在出现高阶连续内存紧张且伴随 USB 丢包时低频有界补写水位（最多 10 次、间隔≥30秒），退出时恢复原值；默认关闭。</string>
 </resources>
 

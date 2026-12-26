@@ -534,6 +534,10 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         val stderr = StringBuilder()
         var pump: Thread? = null
         var pumpOutput: ParcelFileDescriptor? = null
+        var nativeThread: Thread? = null
+        var nativeSessionId: String? = null
+        var nativeOutFd: ParcelFileDescriptor? = null
+        @Volatile var nativeExitCode: Int = 0
         @Volatile var pumpFailed = false
 
         fun add(process: Process) {
@@ -561,6 +565,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         }
 
         fun stop() {
+            nativeSessionId?.let { runCatching { NativeLib.cancelPackSession(it) } }
+            runCatching { nativeOutFd?.close() }
             for (child in processes.asReversed()) {
                 runCatching {
                     if (Build.VERSION.SDK_INT >= 26) child.destroyForcibly() else child.destroy()
@@ -606,6 +612,15 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         fun waitForExit(): Int = try {
             val deadline = android.os.SystemClock.elapsedRealtime() + 60_000L
             var code = 0
+            nativeThread?.let {
+                it.join(60_000L)
+                if (it.isAlive) {
+                    stop()
+                    code = -1
+                } else if (nativeExitCode != 0 && code == 0) {
+                    code = nativeExitCode
+                }
+            }
             for (process in processes) {
                 val status = waitAfterEof(process, deadline)
                 if (status != 0 && code == 0) code = status
@@ -690,6 +705,108 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             return readEnd
         } catch (failure: Throwable) {
             session.stop()
+            runCatching { writeEnd.close() }
+            runCatching { readEnd.close() }
+            throw failure
+        }
+    }
+
+    override fun startNativeTarCommand(
+        sessionId: String,
+        binDir: String,
+        srcDir: String,
+        srcName: String,
+        exclusions: List<String>,
+        followSymlinks: Boolean,
+        compressor: String,
+        prefetchThreads: Int,
+    ): ParcelFileDescriptor {
+        if (!NativeLib.ensureLoaded()) {
+            val excl = exclusions.filter { it.isNotBlank() }.joinToString(" ") { "--exclude=$it" }
+            val h = if (followSymlinks) "-h" else ""
+            val escapedDir = "'" + srcDir.replace("'", "'\\''") + "'"
+            val escapedName = "'" + srcName.replace("'", "'\\''") + "'"
+            val tarCmd = listOf(
+                "tar", "--totals", "--blocking-factor=512",
+                "--warning=no-file-changed", "--warning=no-file-removed",
+                excl, h, "-cpf", "-", "-C", escapedDir, "--", escapedName
+            ).filter { it.isNotBlank() }.joinToString(" ")
+            return startStreamingCommand(sessionId, binDir, "($tarCmd; rc=\$?; [ \$rc -eq 0 ] || [ \$rc -eq 1 ])", compressor)
+        }
+
+        val session = StreamingSession()
+        val (readEnd, writeEnd) = ParcelFileDescriptor.createPipe()
+        val outputSize = growPipe(writeEnd)
+        var packSize = -1
+        var middle: Array<ParcelFileDescriptor>? = null
+        try {
+            val targetWriteEnd: ParcelFileDescriptor
+            if (compressor.isNotEmpty() && Build.VERSION.SDK_INT >= 26) {
+                middle = ParcelFileDescriptor.createPipe()
+                packSize = growPipe(middle[1])
+                val compProc = ProcessBuilder(
+                    "nsenter", "--mount=/proc/1/ns/mnt", "--", "$binDir/busybox", "sh", "-c",
+                    "set -o pipefail; exec $compressor",
+                ).apply {
+                    val env = environment()
+                    env["PATH"] = "$binDir:${env["PATH"] ?: "/system/bin"}"
+                }
+                    .redirectInput(File("/proc/self/fd/${middle[0].fd}"))
+                    .redirectOutput(File("/proc/self/fd/${writeEnd.fd}"))
+                    .start()
+                session.add(compProc)
+                // Parent no longer needs zstd's stdin or final writeEnd once forked
+                runCatching { middle[0].close() }
+                runCatching { writeEnd.close() }
+                targetWriteEnd = middle[1]
+            } else if (compressor.isNotEmpty()) {
+                throw IOException("Native fast tar with compressor requires API 26+")
+            } else {
+                targetWriteEnd = writeEnd
+            }
+
+            session.nativeSessionId = sessionId
+            session.nativeOutFd = targetWriteEnd
+            val exclArray = exclusions.toTypedArray()
+            val threads = prefetchThreads.coerceIn(2, 4)
+            session.nativeThread = kotlin.concurrent.thread(isDaemon = true, name = "NativeFastTar") {
+                try {
+                    val res = NativeLib.packDirectoryToFd(
+                        sessionId = sessionId,
+                        srcDir = srcDir,
+                        srcName = srcName,
+                        exclusions = exclArray,
+                        followSymlinks = followSymlinks,
+                        outFd = targetWriteEnd.fd,
+                        prefetchThreads = threads,
+                    )
+                    if (res.startsWith("OK:")) {
+                        synchronized(session.stderr) {
+                            session.stderr.append(res.removePrefix("OK:")).append('\n')
+                        }
+                        session.nativeExitCode = 0
+                    } else {
+                        synchronized(session.stderr) {
+                            session.stderr.append("NativeFastTar ").append(res).append('\n')
+                        }
+                        session.nativeExitCode = 2
+                    }
+                } catch (e: Throwable) {
+                    synchronized(session.stderr) {
+                        session.stderr.append("NativeFastTar exception: ").append(e.message ?: e).append('\n')
+                    }
+                    session.nativeExitCode = 2
+                } finally {
+                    runCatching { targetWriteEnd.close() }
+                    session.nativeOutFd = null
+                }
+            }
+            android.util.Log.i("DataBackupStream", "nativeFastTar=true threads=$threads outputPipe=$outputSize packPipe=$packSize")
+            check(streamingSessions.putIfAbsent(sessionId, session) == null) { "Duplicate stream session" }
+            return readEnd
+        } catch (failure: Throwable) {
+            session.stop()
+            middle?.forEach { runCatching { it.close() } }
             runCatching { writeEnd.close() }
             runCatching { readEnd.close() }
             throw failure
@@ -870,13 +987,20 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     }
 
     @Synchronized
-    override fun setUsbTetherMemoryGuard(enable: Boolean): Boolean {
+    override fun setUsbTetherMemoryGuard(enable: Boolean): Boolean =
+        setUsbTetherMemoryGuardEx(enable, false)
+
+    @Synchronized
+    override fun setUsbTetherMemoryGuardEx(enable: Boolean, aggressive: Boolean): Boolean {
         if (enable) findActiveUsbTether()?.let { (iface, _) -> tetherTuning.tuneInterface(iface) }
-        val ok = if (enable) tetherTuning.acquire() else tetherTuning.release()
-        android.util.Log.i("DataBackupUsbTether", "vmGuard enable=$enable ok=$ok ${tetherTuning.status()}")
+        val ok = if (enable) tetherTuning.acquire(aggressive) else tetherTuning.release()
+        android.util.Log.i("DataBackupUsbTether", "vmGuard enable=$enable aggressive=$aggressive ok=$ok ${tetherTuning.status()}")
         return ok
     }
 
-    override fun getUsbTetherDiagnostics(): String =
-        UsbTetherDiagnostics.snapshot() + " vmGuard(${tetherTuning.status()})"
+    override fun getUsbTetherDiagnostics(): String {
+        val snap = UsbTetherDiagnostics.snapshotEx()
+        tetherTuning.maybeRefreshGuard(snap.order4plus, snap.usbDropDelta)
+        return "${snap.text} vmGuard(${tetherTuning.status()})"
+    }
 }

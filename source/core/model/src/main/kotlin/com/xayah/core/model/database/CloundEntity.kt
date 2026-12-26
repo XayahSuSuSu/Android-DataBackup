@@ -62,7 +62,23 @@ data class HybridXferNewLinkExtra(
     val disableAutoUsbTether: Boolean = false,
     val preferRndisOverNcm: Boolean = false,
     val disableFastZstd: Boolean = false,
-)
+    /** "TAR_DIRECT" | "FAST_ZSTD" | "FOLLOW_GLOBAL" | "" (legacy fallback) */
+    val archiveMode: String = "",
+    val enableNativeFastTar: Boolean = false,
+    val nativeTarPrefetchThreads: Int = 3,
+    val aggressiveVmGuard: Boolean = false,
+) {
+    fun effectiveArchiveMode(): String = when (archiveMode) {
+        ARCHIVE_MODE_TAR_DIRECT, ARCHIVE_MODE_FAST_ZSTD, ARCHIVE_MODE_FOLLOW_GLOBAL -> archiveMode
+        else -> if (!disableFastZstd) ARCHIVE_MODE_FAST_ZSTD else ARCHIVE_MODE_FOLLOW_GLOBAL
+    }
+
+    companion object {
+        const val ARCHIVE_MODE_TAR_DIRECT = "TAR_DIRECT"
+        const val ARCHIVE_MODE_FAST_ZSTD = "FAST_ZSTD"
+        const val ARCHIVE_MODE_FOLLOW_GLOBAL = "FOLLOW_GLOBAL"
+    }
+}
 
 @Entity
 data class CloudEntity(

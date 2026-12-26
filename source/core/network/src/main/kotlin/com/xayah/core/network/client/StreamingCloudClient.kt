@@ -1,5 +1,6 @@
 package com.xayah.core.network.client
 
+import com.xayah.core.model.CompressionType
 import java.io.InputStream
 
 interface StreamingCloudClient : CloudClient {
@@ -9,6 +10,12 @@ interface StreamingCloudClient : CloudClient {
     val inlineCrc32: Boolean
     val fastZstdMode: Boolean
         get() = false
+    val archiveCompressionOverride: CompressionType?
+        get() = null
+    val enableNativeFastTar: Boolean
+        get() = false
+    val nativeTarPrefetchThreads: Int
+        get() = 3
     fun isTransportConnected(): Boolean
     fun reconnectTransport()
     fun streamBegin(streamId: String, targetVirtualPath: String, lastModified: Long)

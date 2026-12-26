@@ -106,7 +106,7 @@ impl TransferLog {
 // Reject arbitrary UI messages, paths, serials, peer-supplied channel names,
 // addresses and unrecognized fields rather than trying to redact text.
 fn safe_event(msg: &str) -> bool {
-    if msg.len() > 512 || msg.bytes().any(|c| !matches!(c, b' '..=b'~')) {
+    if msg.len() > 768 || msg.bytes().any(|c| !matches!(c, b' '..=b'~')) {
         return false;
     }
     if matches!(
@@ -136,12 +136,14 @@ fn safe_event(msg: &str) -> bool {
             return false;
         };
         match name {
-            "channels" | "written" | "received" | "duplicates" | "resumes" => {
-                value.parse::<u64>().is_ok()
+            "channels" | "written" | "received" | "duplicates" | "resumes" | "lane_drops"
+            | "readback_cnt" => value.parse::<u64>().is_ok(),
+            "rate_mib_s" | "max_write_ms" | "peak_write_ms" | "write_ms" | "wait_ms"
+            | "ack_ms" | "readback_ms" | "commit_ms" | "backlog_mib" | "peak_backlog_mib" => {
+                value
+                    .parse::<f64>()
+                    .is_ok_and(|n| n.is_finite() && n >= 0.0)
             }
-            "rate_mib_s" | "max_write_ms" | "backlog_mib" | "peak_backlog_mib" => value
-                .parse::<f64>()
-                .is_ok_and(|n| n.is_finite() && n >= 0.0),
             _ => false,
         }
     })

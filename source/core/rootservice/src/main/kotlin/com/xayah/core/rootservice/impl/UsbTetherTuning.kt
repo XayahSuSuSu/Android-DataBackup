@@ -1,5 +1,6 @@
 package com.xayah.core.rootservice.impl
 
+import android.os.SystemClock
 import java.io.File
 
 /** Changes are owned by one root service and shared by its active transfers. */
@@ -11,15 +12,40 @@ internal class UsbTetherTuning(
     // changed and only if nobody else has changed it in the meantime.
     private class Setting(private val file: File, private val target: Int) {
         private var original: Int? = null
+        var lastBefore: Int? = null
+            private set
+        var lastAfter: Int? = null
+            private set
+        var externalModified: Boolean = false
+            private set
 
         fun read() = runCatching { file.readText().trim().toInt() }.getOrNull()
 
         fun raise(): Boolean {
             val value = read() ?: return false
-            if (value >= target) return true
-            if (runCatching { file.writeText(target.toString()) }.isFailure) return false
-            original = value
-            return true
+            lastBefore = value
+            if (value >= target) {
+                lastAfter = value
+                externalModified = false
+                return true
+            }
+            if (runCatching { file.writeText(target.toString()) }.isFailure) {
+                lastAfter = read()
+                return false
+            }
+            if (original == null) original = value
+            val after = read()
+            lastAfter = after
+            externalModified = (after != target)
+            return after != null
+        }
+
+        fun checkExternal(): Int? {
+            val current = read() ?: return null
+            if (original != null && current != target) {
+                externalModified = true
+            }
+            return current
         }
 
         fun restore(): Boolean {
@@ -27,19 +53,39 @@ internal class UsbTetherTuning(
             val current = read() ?: return false
             if (current == target && runCatching { file.writeText(value.toString()) }.isFailure) return false
             original = null
+            externalModified = false
             return true
         }
     }
 
+    private fun resolveNcmQmultFile(): File {
+        for (rel in listOf("config/usb_gadget/g1/functions", "sys/kernel/config/usb_gadget/g1/functions")) {
+            val funcsDir = File(root, rel)
+            val found = runCatching {
+                funcsDir.listFiles()?.firstOrNull { it.isDirectory && it.name.startsWith("ncm") }
+                    ?.let { File(it, "qmult") }
+                    ?.takeIf { it.exists() }
+            }.getOrNull()
+            if (found != null) return found
+        }
+        return File(root, "config/usb_gadget/g1/functions/ncm.gs6/qmult")
+    }
+
     private val minFree = Setting(File(root, "proc/sys/vm/min_free_kbytes"), 65536)
     private val watermark = Setting(File(root, "proc/sys/vm/watermark_scale_factor"), 200)
-    private val qmult = Setting(File(root, "config/usb_gadget/g1/functions/ncm.gs6/qmult"), 16)
+    private var qmult = Setting(resolveNcmQmultFile(), 16)
     private val queues = mutableMapOf<String, Setting>()
     private val addedRaRules = mutableSetOf<String>()
     private var users = 0
+    private var aggressiveGuard = false
+    private var lastReapplyMs = 0L
+    private var reapplyCount = 0
 
     @Synchronized
-    fun prepareNcm() = qmult.raise()
+    fun prepareNcm(): Boolean {
+        qmult = Setting(resolveNcmQmultFile(), 16)
+        return qmult.raise()
+    }
 
     @Synchronized
     fun restoreNcm() = qmult.restore()
@@ -49,8 +95,6 @@ internal class UsbTetherTuning(
         if (!iface.matches(Regex("(?:ncm|rndis|usb)[a-zA-Z0-9._-]*"))) return
         queues.getOrPut(iface) { Setting(File(root, "sys/class/net/$iface/tx_queue_len"), 4000) }.raise()
         val base = "OUTPUT -o $iface -p icmpv6 --icmpv6-type 134"
-        // Some Android kernels omit xt_comment. Fall back to the original
-        // rule there, without taking ownership of a pre-existing rule.
         for (rule in listOf("$base -m comment --comment DataBackup-HFX -j DROP", "$base -j DROP")) {
             if (shell("ip6tables -C $rule")) return
             if (shell("ip6tables -I $rule")) {
@@ -67,8 +111,11 @@ internal class UsbTetherTuning(
     }
 
     @Synchronized
-    fun acquire(): Boolean {
+    fun acquire(aggressive: Boolean = false): Boolean {
+        if (aggressive) aggressiveGuard = true
         if (users == 0) {
+            reapplyCount = 0
+            lastReapplyMs = SystemClock.elapsedRealtime()
             val freeOk = minFree.raise()
             val scaleOk = watermark.raise()
             if (!freeOk && !scaleOk) return false
@@ -82,17 +129,47 @@ internal class UsbTetherTuning(
     fun release(): Boolean {
         if (users > 0) users--
         if (users > 0) return true
+        aggressiveGuard = false
         val freeOk = minFree.restore()
         val scaleOk = watermark.restore()
         return freeOk && scaleOk
     }
 
+    /**
+     * Bounded, low-frequency watermark re-apply ONLY when explicitly enabled
+     * (aggressiveGuard=true) and kernel shows real order-4+ pressure + drops.
+     */
     @Synchronized
-    fun status() = "users=$users min_free=${minFree.read()} watermark=${watermark.read()}"
+    fun maybeRefreshGuard(order4plus: Long?, usbDropDelta: Long?) {
+        if (users <= 0) return
+        val curWm = watermark.checkExternal()
+        minFree.checkExternal()
+        if (!aggressiveGuard || curWm == null || curWm >= 200 || reapplyCount >= 10) return
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastReapplyMs < 30_000L) return
+        val memoryPressure = (order4plus != null && order4plus < 32L)
+        val dropPressure = (usbDropDelta != null && usbDropDelta > 0L)
+        if (memoryPressure && dropPressure) {
+            if (watermark.raise()) {
+                reapplyCount++
+                lastReapplyMs = now
+            }
+        }
+    }
+
+    @Synchronized
+    fun status(): String {
+        val wm = watermark.checkExternal()
+        val mf = minFree.checkExternal()
+        val qStr = queues.entries.joinToString(",") { (k, s) -> "$k=${s.read()}" }.ifEmpty { "na" }
+        val extMod = watermark.externalModified || minFree.externalModified
+        return "users=$users min_free=$mf watermark=$wm extMod=$extMod aggr=$aggressiveGuard reapply=$reapplyCount qmult=${qmult.lastBefore}->${qmult.lastAfter} txq=[$qStr]"
+    }
 
     @Synchronized
     fun close() {
         users = 0
+        aggressiveGuard = false
         release()
         restoreInterfaces()
         restoreNcm()

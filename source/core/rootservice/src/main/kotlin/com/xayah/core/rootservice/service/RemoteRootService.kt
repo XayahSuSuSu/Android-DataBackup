@@ -420,6 +420,18 @@ class RemoteRootService(private val context: Context) {
     suspend fun startStreamingCommand(sessionId: String, binDir: String, shellScript: String, compressor: String): ParcelFileDescriptor =
         getService().startStreamingCommand(sessionId, binDir, shellScript, compressor)
 
+    suspend fun startNativeTarCommand(
+        sessionId: String,
+        binDir: String,
+        srcDir: String,
+        srcName: String,
+        exclusions: List<String>,
+        followSymlinks: Boolean,
+        compressor: String,
+        prefetchThreads: Int,
+    ): ParcelFileDescriptor =
+        getService().startNativeTarCommand(sessionId, binDir, srcDir, srcName, exclusions, followSymlinks, compressor, prefetchThreads)
+
     suspend fun waitStreamingCommand(sessionId: String): Int =
         getService().waitStreamingCommand(sessionId)
 
@@ -437,6 +449,9 @@ class RemoteRootService(private val context: Context) {
 
     suspend fun setUsbTetherMemoryGuard(enable: Boolean): Boolean =
         runCatching { getService().setUsbTetherMemoryGuard(enable) }.getOrDefault(false)
+
+    suspend fun setUsbTetherMemoryGuardEx(enable: Boolean, aggressive: Boolean): Boolean =
+        runCatching { getService().setUsbTetherMemoryGuardEx(enable, aggressive) }.getOrDefault(false)
 
     // A best-effort diagnostic must not bind a service, wait on the UI, or
     // compete for the mutex used by archive start/finish. Call from IO only.

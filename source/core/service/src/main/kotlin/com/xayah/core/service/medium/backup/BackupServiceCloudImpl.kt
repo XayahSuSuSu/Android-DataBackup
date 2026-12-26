@@ -5,6 +5,7 @@ import com.xayah.core.data.repository.MediaRepository
 import com.xayah.core.data.repository.TaskRepository
 import com.xayah.core.database.dao.MediaDao
 import com.xayah.core.database.dao.TaskDao
+import com.xayah.core.model.CompressionType
 import com.xayah.core.model.OpType
 import com.xayah.core.model.OperationState
 import com.xayah.core.model.TaskType
@@ -84,6 +85,10 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     private fun getRemoteFileDir(archivesRelativeDir: String) = "${mRemoteFilesDir}/${archivesRelativeDir}"
 
+    override fun resolveBackupCompressionType(default: CompressionType): CompressionType {
+        return (mClient as? StreamingCloudClient)?.archiveCompressionOverride ?: default
+    }
+
     override suspend fun onFileDirCreated(archivesRelativeDir: String): Boolean = runCatchingOnService {
         mClient.mkdirRecursively(getRemoteFileDir(archivesRelativeDir))
     }
@@ -107,8 +112,12 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         t.update(processingIndex = t.processingIndex + 1)
     }
 
-    override suspend fun onConfigSaved(path: String, archivesRelativeDir: String) {
-        mCloudRepo.upload(client = mClient, src = path, dstDir = getRemoteFileDir(archivesRelativeDir))
+    override suspend fun onConfigSaved(path: String, archivesRelativeDir: String): Boolean {
+        val result = mCloudRepo.upload(client = mClient, src = path, dstDir = getRemoteFileDir(archivesRelativeDir))
+        if (!result.isSuccess) {
+            log { "Failed to upload media config ($path): ${result.outString}" }
+        }
+        return result.isSuccess
     }
 
     override suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {

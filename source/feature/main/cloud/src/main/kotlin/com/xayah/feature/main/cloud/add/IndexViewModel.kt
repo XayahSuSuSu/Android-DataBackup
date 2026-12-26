@@ -212,6 +212,10 @@ class IndexViewModel @Inject constructor(
         disableAutoUsbTether: Boolean = false,
         preferRndisOverNcm: Boolean = false,
         disableFastZstd: Boolean = false,
+        archiveMode: String = HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD,
+        enableNativeFastTar: Boolean = false,
+        nativeTarPrefetchThreads: Int = 3,
+        aggressiveVmGuard: Boolean = false,
     ) {
         val parsedPort = port.toIntOrNull() ?: 5740
         val parsedMaxBuffer = (maxBufferMb.toIntOrNull() ?: 1024).coerceIn(64, 16384)
@@ -239,12 +243,21 @@ class IndexViewModel @Inject constructor(
             disableAutoUsbTether = disableAutoUsbTether,
             preferRndisOverNcm = preferRndisOverNcm,
             disableFastZstd = disableFastZstd,
+            archiveMode = archiveMode,
+            enableNativeFastTar = enableNativeFastTar,
+            nativeTarPrefetchThreads = nativeTarPrefetchThreads.coerceIn(2, 4),
+            aggressiveVmGuard = aggressiveVmGuard,
         )
         val summaryParts = buildList {
             add("NCM新链路×$parsedNcm")
             if (!disableAutoUsbTether) add("自动共享")
             if (includeWifiAggregation) add("Wi-Fi叠加")
-            if (!disableFastZstd) add("ZSTD极速")
+            when (archiveMode) {
+                HybridXferNewLinkExtra.ARCHIVE_MODE_TAR_DIRECT -> add("TAR直通")
+                HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD -> add("ZSTD极速")
+                else -> add("全局压缩")
+            }
+            if (enableNativeFastTar) add("原生TAR×${nativeTarPrefetchThreads.coerceIn(2, 4)}")
             if (fallbackToAdb) add("ADB回退")
             add("RAM ${parsedLocalBuf}MB")
         }

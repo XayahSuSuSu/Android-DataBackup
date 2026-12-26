@@ -5,7 +5,9 @@ import top.weixiansen574.hybridfilexfer.core.TransferIdentifiers
 import top.weixiansen574.nio.DataByteChannel
 import java.io.IOException
 import java.io.InputStream
+import java.net.StandardSocketOptions
 import java.nio.ByteBuffer
+import java.nio.channels.SocketChannel
 import java.util.Locale
 import java.util.Timer
 import java.util.UUID
@@ -16,7 +18,15 @@ import java.util.concurrent.atomic.AtomicReference
 import java.util.zip.CRC32
 import kotlin.concurrent.schedule
 
-internal class StreamPeer(val control: DataByteChannel, val lanes: List<TransferConnection>) {
+internal class StreamPeer(
+    val control: DataByteChannel,
+    val lanes: List<TransferConnection>,
+    val rawSockets: List<SocketChannel> = emptyList(),
+    val initialSendBufs: IntArray = IntArray(0),
+    val configuredSocketBufferBytes: Int = 4 * 1024 * 1024,
+    val supportsLaneIsolation: Boolean = false,
+    val maxWindowBlocks: Int = 128,
+) {
     fun close() {
         runCatching { control.close() }
         lanes.forEach { runCatching { it.close() } }
@@ -33,10 +43,11 @@ internal class ConfirmedStream(
     private val progress: (Long, Long) -> Unit,
     private val diagnostic: ((String) -> Unit)?,
     private val checkActive: (() -> Unit)?,
-    private val usbDrops: (() -> Long?)?,
+    private val usbDrops: (() -> UsbDropSample?)?,
 ) {
     private val id = UUID.randomUUID().toString()
     private val window = ConfirmedWindow(pool, pool.size)
+    fun lastRetiredLanes(): Set<Int> = window.retiredLaneIndices()
     private val cancelled = AtomicBoolean()
     private val sourceError = AtomicReference<Throwable?>()
     private val current = AtomicReference<StreamPeer?>()
@@ -44,7 +55,8 @@ internal class ConfirmedStream(
     private val reader = Thread(::readSource, "HFX_pack")
     private var started = false
     private var finalReceived = false
-    private var lastSampleNs = System.nanoTime()
+    private val streamStartNs = System.nanoTime()
+    private var lastSampleNs = streamStartNs
     private var lastSampleBytes = 0L
     private var lastDiagNs = lastSampleNs
 
@@ -88,6 +100,7 @@ internal class ConfirmedStream(
                     }
                 }
             }
+            val xferEndNs = System.nanoTime()
             joinOwners(listOf(reader))
             sourceError.get()?.let { throw it }
             checkActive?.invoke()
@@ -100,9 +113,21 @@ internal class ConfirmedStream(
                 false to e.toString()
             }
             checkActive?.invoke()
+            val commitStartNs = System.nanoTime()
             finishCommit(peer.control, result)
+            val endNs = System.nanoTime()
+            val xferMs = (xferEndNs - streamStartNs) / 1_000_000L
+            val commitMs = (endNs - commitStartNs) / 1_000_000L
+            val totalMs = (endNs - streamStartNs) / 1_000_000L
+            val avgMiBs = if (totalMs > 0) window.produced / 1048576.0 / (totalMs / 1000.0) else 0.0
             progress(window.produced, lastSpeed.get())
-            log("state=committed bytes=${window.produced} reconnects=$reconnects ${window.summary()}")
+            log(
+                String.format(
+                    Locale.US,
+                    "state=committed bytes=%d reconnects=%d totalMs=%d xferMs=%d commitMs=%d avgMiBs=%.1f %s",
+                    window.produced, reconnects, totalMs, xferMs, commitMs, avgMiBs, window.summary(),
+                )
+            )
             return window.produced
         } finally {
             current.set(null)
@@ -118,8 +143,6 @@ internal class ConfirmedStream(
     }
 
     private fun finishCommit(ct: DataByteChannel, result: Pair<Boolean, String>) {
-        // File sync can take much longer than one data write. Keep a separate
-        // deadline and never replay an archive whose commit may have succeeded.
         val timer = Timer("HFX_commit", true)
         val waiting = AtomicBoolean(true)
         val until = System.nanoTime() + 120_000_000_000L
@@ -156,10 +179,15 @@ internal class ConfirmedStream(
         try {
             val source = StreamBlockReader(input)
             while (!cancelled.get()) {
+                val poolStart = System.nanoTime()
                 val data = pool.take()
+                val poolWait = (System.nanoTime() - poolStart).coerceAtLeast(0L)
                 var retained = false
                 try {
+                    val readStart = System.nanoTime()
                     val n = source.fill(data, cancelled)
+                    val readWait = (System.nanoTime() - readStart).coerceAtLeast(0L)
+                    window.addProducerWait(poolWait, readWait)
                     if (n == 0 || cancelled.get()) break
                     window.offer(data, n)
                     retained = true
@@ -196,10 +224,20 @@ internal class ConfirmedStream(
                     if (done.get()) break
                     checkActive?.invoke()
                     val now = System.nanoTime()
-                    val timeout = if (now > deadline.get()) "response_timeout" else window.tick(usbDrops?.invoke())
-                    if (timeout != null) {
-                        log("state=$timeout ${window.summary()}")
-                        fail(IOException("电脑或传输通道长时间无响应 ($timeout)"))
+                    if (now > deadline.get()) {
+                        log("state=response_timeout ${window.summary()}")
+                        fail(IOException("电脑或传输通道长时间无响应 (response_timeout)"))
+                        break
+                    }
+                    val tick = window.tick(usbDrops?.invoke())
+                    for (idx in tick.retiredLanes) {
+                        val name = peer.lanes.getOrNull(idx)?.iName ?: idx.toString()
+                        runCatching { peer.lanes.getOrNull(idx)?.close() }
+                        log("state=lane_isolated lane=$name")
+                    }
+                    if (tick.fatalReason != null) {
+                        log("state=${tick.fatalReason} ${window.summary()}")
+                        fail(IOException("电脑或传输通道长时间无响应 (${tick.fatalReason})"))
                         break
                     }
                     if (now - lastSampleNs >= 1_000_000_000L) sample(now)
@@ -213,7 +251,7 @@ internal class ConfirmedStream(
             sourceError.get()?.let { throw it }
             monitor.start()
             val resume = if (started) window.confirmed else -1L
-            ct.writeShort(26)
+            ct.writeShort(if (peer.supportsLaneIsolation) 27 else 26)
             ct.writeUTF(destination)
             ct.writeLong(modified)
             ct.writeBoolean(true)
@@ -225,9 +263,17 @@ internal class ConfirmedStream(
                 else -> throw StreamProtocolError("无效的连续流握手响应")
             }
             val prefix = ct.readLong()
-            window.begin(peer.lanes.map { it.iName }, prefix)
+            window.begin(
+                names = peer.lanes.map { it.iName },
+                prefix = prefix,
+                laneIsolation = peer.supportsLaneIsolation,
+                maxWindowBlocks = peer.maxWindowBlocks,
+            )
             deadline.set(Long.MAX_VALUE)
-            log("mode=confirmed startBytes=$prefix resumed=$started lanes=${peer.lanes.size}")
+            log(
+                "mode=${if (peer.supportsLaneIsolation) "hfx3" else "hfx2"} " +
+                    "startBytes=$prefix resumed=$started lanes=${peer.lanes.size} maxWin=${peer.maxWindowBlocks}"
+            )
             if (!started) {
                 started = true
                 reader.start()
@@ -235,9 +281,14 @@ internal class ConfirmedStream(
             for ((index, conn) in peer.lanes.withIndex()) {
                 val worker = Thread({
                     try {
-                        send(index, conn)
+                        send(index, conn, peer)
                     } catch (e: Throwable) {
-                        fail(e)
+                        if (window.isLaneRetired(index) || window.tryRetireFailedLane(index)) {
+                            runCatching { conn.close() }
+                            log("state=lane_isolated lane=${conn.iName} reason=io")
+                        } else {
+                            fail(e)
+                        }
                     }
                 }, "HFX_send_${conn.iName}")
                 workers.add(worker)
@@ -257,8 +308,6 @@ internal class ConfirmedStream(
                 }
             }
         } catch (e: Throwable) {
-            // Closing sibling sockets also makes their writes fail. Preserve
-            // a definitive rejection instead of treating it as a link loss.
             val reason = if (e is StreamProtocolError) e else sourceError.get() ?: failure.get() ?: e
             done.set(true)
             peer.close()
@@ -272,26 +321,35 @@ internal class ConfirmedStream(
         failure.get()?.let { throw it }
     }
 
-    private fun send(index: Int, conn: TransferConnection) {
+    private fun send(index: Int, conn: TransferConnection, peer: StreamPeer) {
         val crc = CRC32()
         val header = ByteBuffer.allocateDirect(18)
         val parts = arrayOf(header, header)
+        val rawSocket = peer.rawSockets.getOrNull(index)
+        var currentSndBuf = peer.initialSendBufs.getOrElse(index) { peer.configuredSocketBufferBytes }
+        var lastBufCheckNs = System.nanoTime()
         while (true) {
             val frame = window.take(index) ?: break
             var success = false
             try {
-                // A rescue may overlap its original write. Never mutate the
-                // shared position/limit or recycle before both writes exit.
                 val bytes = frame.data.duplicate()
                 bytes.flip()
-                crc.reset()
-                crc.update(bytes)
-                bytes.rewind()
+                val frameCrc: Int
+                if (frame.hasCrc32) {
+                    frameCrc = frame.crc32
+                } else {
+                    crc.reset()
+                    crc.update(bytes)
+                    bytes.rewind()
+                    frameCrc = crc.value.toInt()
+                    frame.crc32 = frameCrc
+                    frame.hasCrc32 = true
+                }
                 header.clear()
                 header.putShort(TransferIdentifiers.STREAM_BLOCK)
                 header.putLong(frame.offset)
                 header.putInt(frame.size)
-                header.putInt(crc.value.toInt())
+                header.putInt(frameCrc)
                 header.flip()
                 parts[1] = bytes
                 conn.channel.writeFrame(parts)
@@ -299,8 +357,23 @@ internal class ConfirmedStream(
             } finally {
                 window.release(index, frame, success)
             }
+            if (rawSocket != null) {
+                val now = System.nanoTime()
+                if (now - lastBufCheckNs >= 2_000_000_000L) {
+                    lastBufCheckNs = now
+                    val rec = window.recommendedSendBufBytes(index, peer.configuredSocketBufferBytes)
+                    if (rec != currentSndBuf) {
+                        runCatching {
+                            rawSocket.setOption(StandardSocketOptions.SO_SNDBUF, rec)
+                            currentSndBuf = rec
+                        }
+                    }
+                }
+            }
         }
-        conn.channel.writeShort(TransferIdentifiers.EOF.toInt())
+        if (!window.isLaneRetired(index)) {
+            conn.channel.writeShort(TransferIdentifiers.EOF.toInt())
+        }
     }
 
     private fun sample(now: Long) {

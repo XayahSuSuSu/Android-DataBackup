@@ -31,6 +31,13 @@ data class StreamBackupResult(
     val logs: List<String>,
 )
 
+data class NativeTarSpec(
+    val srcDir: String,
+    val srcName: String,
+    val exclusions: List<String>,
+    val followSymlinks: Boolean,
+)
+
 // Directory sizes, tar records (headers and padding), and compressed bytes
 // have distinct meanings. Never persist an estimate as a fresh source size.
 internal data class StreamSourceSize(val estimate: Long, val measured: Long)
@@ -43,7 +50,8 @@ internal inline fun streamSourceSize(hint: Long?, measure: () -> Long): StreamSo
 
 internal fun resolveEffectiveCompressor(compressor: String, fastZstdMode: Boolean): String {
     if (!fastZstdMode) return compressor
-    return if (compressor.trim() == "zstd -T0 -q -1") {
+    val trimmed = compressor.trim()
+    return if (trimmed.startsWith("zstd ") && !trimmed.contains("--format=lz4")) {
         "zstd -T0 -q --fast=8"
     } else {
         compressor
@@ -90,11 +98,13 @@ object StreamingBackupPipeline {
         binDir: String,
         streamCommand: Tar.StreamCommand,
         remoteTargetPath: String,
+        nativeTarSpec: NativeTarSpec? = null,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long, bufferUsedBytes: Long, bufferMaxBytes: Long) -> Unit = { _, _, _, _ -> },
     ): StreamBackupResult {
         val command = if (client.fastZstdMode) {
             streamCommand.copy(compressor = resolveEffectiveCompressor(streamCommand.compressor, true))
         } else streamCommand
+        val activeNative = if (client.enableNativeFastTar && nativeTarSpec != null) nativeTarSpec else null
         if (client.continuousStream) {
             return streamContinuousZeroDisk(
                 client = client,
@@ -102,6 +112,8 @@ object StreamingBackupPipeline {
                 binDir = binDir,
                 streamCommand = command,
                 remoteTargetPath = remoteTargetPath,
+                nativeTarSpec = activeNative,
+                prefetchThreads = client.nativeTarPrefetchThreads,
                 onProgress = onProgress,
             )
         }
@@ -112,6 +124,8 @@ object StreamingBackupPipeline {
             binDir = binDir,
             streamCommand = command,
             remoteTargetPath = remoteTargetPath,
+            nativeTarSpec = activeNative,
+            prefetchThreads = client.nativeTarPrefetchThreads,
             onProgress = onProgress,
         )
     }
@@ -122,6 +136,8 @@ object StreamingBackupPipeline {
         binDir: String,
         streamCommand: Tar.StreamCommand,
         remoteTargetPath: String,
+        nativeTarSpec: NativeTarSpec?,
+        prefetchThreads: Int,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long, bufferUsedBytes: Long, bufferMaxBytes: Long) -> Unit,
     ): StreamBackupResult = withContext(Dispatchers.IO) {
         val sessionId = "cstream_${UUID.randomUUID()}"
@@ -142,7 +158,20 @@ object StreamingBackupPipeline {
         }
         try {
             transferContext.ensureActive()
-            val pfd = rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)
+            val pfd = if (nativeTarSpec != null) {
+                rootService.startNativeTarCommand(
+                    sessionId = sessionId,
+                    binDir = binDir,
+                    srcDir = nativeTarSpec.srcDir,
+                    srcName = nativeTarSpec.srcName,
+                    exclusions = nativeTarSpec.exclusions,
+                    followSymlinks = nativeTarSpec.followSymlinks,
+                    compressor = streamCommand.compressor,
+                    prefetchThreads = prefetchThreads,
+                )
+            } else {
+                rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)
+            }
             rootProcessStarted = true
             val totalCompressed = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
                 transferContext.ensureActive()
@@ -199,6 +228,8 @@ object StreamingBackupPipeline {
         binDir: String,
         streamCommand: Tar.StreamCommand,
         remoteTargetPath: String,
+        nativeTarSpec: NativeTarSpec?,
+        prefetchThreads: Int,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long, bufferUsedBytes: Long, bufferMaxBytes: Long) -> Unit,
     ): StreamBackupResult {
         val streamId = UUID.randomUUID().toString()
@@ -224,7 +255,20 @@ object StreamingBackupPipeline {
             client.streamBegin(streamId, remoteTargetPath, lastModified)
             streamStartedOnRemote = true
 
-            val pfd = rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)
+            val pfd = if (nativeTarSpec != null) {
+                rootService.startNativeTarCommand(
+                    sessionId = sessionId,
+                    binDir = binDir,
+                    srcDir = nativeTarSpec.srcDir,
+                    srcName = nativeTarSpec.srcName,
+                    exclusions = nativeTarSpec.exclusions,
+                    followSymlinks = nativeTarSpec.followSymlinks,
+                    compressor = streamCommand.compressor,
+                    prefetchThreads = prefetchThreads,
+                )
+            } else {
+                rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)
+            }
             readEnd = pfd
             rootProcessStarted = true
 

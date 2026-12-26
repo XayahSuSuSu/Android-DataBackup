@@ -134,8 +134,23 @@ fun PageHybridXferNewLinkSetup() {
     var preferNcm by rememberSaveable(uiState.cloudEntity) {
         mutableStateOf(!(savedExtra?.preferRndisOverNcm ?: false))
     }
-    var fastZstdMode by rememberSaveable(uiState.cloudEntity) {
-        mutableStateOf(!(savedExtra?.disableFastZstd ?: false))
+    val archiveModes = listOf(
+        HybridXferNewLinkExtra.ARCHIVE_MODE_TAR_DIRECT,
+        HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD,
+        HybridXferNewLinkExtra.ARCHIVE_MODE_FOLLOW_GLOBAL,
+    )
+    var archiveModeIndex by rememberSaveable(uiState.cloudEntity) {
+        val current = savedExtra?.effectiveArchiveMode() ?: HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD
+        mutableIntStateOf(archiveModes.indexOf(current).takeIf { it >= 0 } ?: 1)
+    }
+    var enableNativeFastTar by rememberSaveable(uiState.cloudEntity) {
+        mutableStateOf(savedExtra?.enableNativeFastTar ?: false)
+    }
+    var nativeTarPrefetchThreads by rememberSaveable(uiState.cloudEntity) {
+        mutableIntStateOf((savedExtra?.nativeTarPrefetchThreads ?: 3).coerceIn(2, 4))
+    }
+    var aggressiveVmGuard by rememberSaveable(uiState.cloudEntity) {
+        mutableStateOf(savedExtra?.aggressiveVmGuard ?: false)
     }
 
     var discoveredInterfaces by remember { mutableStateOf(NetInterfaceDiscoverer.discoverAll()) }
@@ -177,7 +192,11 @@ fun PageHybridXferNewLinkSetup() {
             inlineCrc32 = inlineCrc32,
             disableAutoUsbTether = !autoEnableUsbTether,
             preferRndisOverNcm = !preferNcm,
-            disableFastZstd = !fastZstdMode,
+            disableFastZstd = archiveModes[archiveModeIndex] != HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD,
+            archiveMode = archiveModes[archiveModeIndex],
+            enableNativeFastTar = enableNativeFastTar,
+            nativeTarPrefetchThreads = nativeTarPrefetchThreads,
+            aggressiveVmGuard = aggressiveVmGuard,
         )
     }
 
@@ -622,6 +641,41 @@ fun PageHybridXferNewLinkSetup() {
                     )
                 }
 
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .paddingHorizontal(SizeTokens.Level24),
+                    verticalArrangement = Arrangement.spacedBy(SizeTokens.Level8)
+                ) {
+                    Text(text = stringResource(id = R.string.newlink_archive_mode))
+                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                        val labels = listOf(
+                            R.string.newlink_archive_mode_tar,
+                            R.string.newlink_archive_mode_fast_zstd,
+                            R.string.newlink_archive_mode_global,
+                        )
+                        labels.forEachIndexed { idx, resId ->
+                            SegmentedButton(
+                                enabled = uiState.isProcessing.not(),
+                                shape = SegmentedButtonDefaults.itemShape(index = idx, count = labels.size),
+                                onClick = { archiveModeIndex = idx },
+                                selected = archiveModeIndex == idx,
+                            ) {
+                                Text(text = stringResource(id = resId))
+                            }
+                        }
+                    }
+                    val descId = when (archiveModes[archiveModeIndex]) {
+                        HybridXferNewLinkExtra.ARCHIVE_MODE_TAR_DIRECT -> R.string.newlink_archive_mode_tar_desc
+                        HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD -> R.string.newlink_archive_mode_fast_zstd_desc
+                        else -> R.string.newlink_archive_mode_global_desc
+                    }
+                    Text(
+                        text = stringResource(id = descId),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -630,16 +684,54 @@ fun PageHybridXferNewLinkSetup() {
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text(text = stringResource(id = R.string.newlink_fast_zstd))
+                        Text(text = stringResource(id = R.string.newlink_native_fast_tar))
                         Text(
-                            text = stringResource(id = R.string.newlink_fast_zstd_desc),
+                            text = stringResource(id = R.string.newlink_native_fast_tar_desc),
                             style = MaterialTheme.typography.bodySmall,
                         )
                     }
                     Switch(
                         enabled = uiState.isProcessing.not(),
-                        checked = fastZstdMode,
-                        onCheckedChange = { fastZstdMode = it },
+                        checked = enableNativeFastTar,
+                        onCheckedChange = { enableNativeFastTar = it },
+                    )
+                }
+
+                if (enableNativeFastTar) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .paddingHorizontal(SizeTokens.Level24)
+                    ) {
+                        Text(text = "${stringResource(id = R.string.newlink_native_tar_threads)}: $nativeTarPrefetchThreads")
+                        Slider(
+                            enabled = uiState.isProcessing.not(),
+                            value = nativeTarPrefetchThreads.toFloat(),
+                            onValueChange = { nativeTarPrefetchThreads = it.roundToInt().coerceIn(2, 4) },
+                            valueRange = 2f..4f,
+                            steps = 1,
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .paddingHorizontal(SizeTokens.Level24),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(text = stringResource(id = R.string.newlink_aggressive_vm_guard))
+                        Text(
+                            text = stringResource(id = R.string.newlink_aggressive_vm_guard_desc),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    Switch(
+                        enabled = uiState.isProcessing.not(),
+                        checked = aggressiveVmGuard,
+                        onCheckedChange = { aggressiveVmGuard = it },
                     )
                 }
             }

@@ -90,6 +90,8 @@ class HFXServerEngine(
     private class DataSocket(val channel: SocketChannel, var sendBuffer: Int)
     private val dataSockets = mutableListOf<DataSocket>()
     private var supportsConfirmedStream = false
+    private var supportsLaneIsolation = false
+    private var negotiatedWindowCap = 128
     private var configuredSocketBufferBytes: Int = 4 * 1024 * 1024
     // Only set under controlLock for the duration of one restore request.
     private var restoreDirectory: File? = null
@@ -180,7 +182,7 @@ class HFXServerEngine(
                 }
                 ct.writeBoolean(true)
 
-                // 下发网卡列表
+                // 下发网卡列表（始终使用 #HFX-SKIP1，确保新手机 + 旧电脑稳定协商到 HFX2）
                 ct.writeInt(interfaces.size)
                 for ((index, ni) in interfaces.withIndex()) {
                     ct.writeUTF(if (index == 0) ni.name + SKIP_INTERFACE else ni.name)
@@ -245,9 +247,14 @@ class HFXServerEngine(
                 }
                 ct.writeBoolean(true)
 
-                // 读取对端文件系统与虚拟根路径
-                supportsConfirmedStream = ct.readInt() == 0x48465832
-                ct.readUTF()
+                // 读取对端能力字与根路径标签（旧电脑返回 "/"，新电脑在 HFX2 基础上返回 "/#HFX3"）
+                val capWord = ct.readInt()
+                val rootTag = ct.readUTF()
+                supportsConfirmedStream = (capWord == 0x48465832 || capWord == 0x48465833)
+                supportsLaneIsolation = supportsConfirmedStream &&
+                    linkProfile == HfxLinkProfile.NEW_LINK_NCM &&
+                    (capWord == 0x48465833 || rootTag.contains("#HFX3"))
+                negotiatedWindowCap = if (supportsLaneIsolation) 192 else 128
                 waitingControl.set(null)
                 checkActive?.invoke()
                 if (!timeout.cancel()) throw IOException("电脑接收端握手超时")
@@ -554,7 +561,7 @@ class HFXServerEngine(
         val sndBytes = when {
             group == NetInterfaceDiscoverer.USB_ADB_NAME -> minOf(rcvBytes, 1 * 1024 * 1024)
             linkProfile == HfxLinkProfile.NEW_LINK_NCM && NewLinkChannelResolver.isUsbTetherInterface(group) ->
-                NewLinkStreamScheduler.usbBufferBytes(rcvBytes, parallel)
+                minOf(rcvBytes, if (parallel >= 4) 1 * FileBlock.BLOCK_SIZE else 2 * FileBlock.BLOCK_SIZE)
             else -> 512 * 1024
         }
         runCatching { sc.setOption(StandardSocketOptions.TCP_NODELAY, true) }
@@ -574,7 +581,7 @@ class HFXServerEngine(
         onDiagnostics: ((String) -> Unit)? = null,
         reconnect: (() -> HFXServerEngine)? = null,
         checkActive: (() -> Unit)? = null,
-        usbDrops: (() -> Long?)? = null,
+        usbDrops: (() -> UsbDropSample?)? = null,
     ): Long = controlLock.withLock {
         ensureConnected()
         if (linkProfile == HfxLinkProfile.NEW_LINK_NCM && supportsConfirmedStream &&
@@ -867,13 +874,21 @@ class HFXServerEngine(
         diagnostic: ((String) -> Unit)?,
         reconnect: (() -> HFXServerEngine)?,
         checkActive: (() -> Unit)?,
-        usbDrops: (() -> Long?)?,
+        usbDrops: (() -> UsbDropSample?)?,
     ): Long {
         var owner = this
         fun HFXServerEngine.peer(): StreamPeer {
             ensureConnected()
             if (!supportsConfirmedStream) throw StreamProtocolError("重连后的电脑端不支持连续流续传")
-            return StreamPeer(ctChannel!!, connections!!.toList())
+            return StreamPeer(
+                control = ctChannel!!,
+                lanes = connections!!.toList(),
+                rawSockets = dataSockets.map { it.channel },
+                initialSendBufs = dataSockets.map { it.sendBuffer }.toIntArray(),
+                configuredSocketBufferBytes = configuredSocketBufferBytes,
+                supportsLaneIsolation = supportsLaneIsolation,
+                maxWindowBlocks = negotiatedWindowCap,
+            )
         }
         fun releaseConnection() {
             owner.connected = false
@@ -895,6 +910,13 @@ class HFXServerEngine(
             check(buffers.size == allAllocatedBuffers.size)
             val stream = ConfirmedStream(input, buffers, destination, modified, validatePack, progress, diagnostic, checkActive, usbDrops)
             val result = stream.run(peer(), next)
+            val retired = stream.lastRetiredLanes()
+            if (retired.isNotEmpty()) {
+                owner.connections = owner.connections?.filterIndexed { idx, _ -> !retired.contains(idx) }
+                val remainingSockets = owner.dataSockets.filterIndexed { idx, _ -> !retired.contains(idx) }
+                owner.dataSockets.clear()
+                owner.dataSockets.addAll(remainingSockets)
+            }
             check(buffers.size == allAllocatedBuffers.size)
             if (owner !== this) {
                 // Only after the reader and all duplicate writers have exited.

@@ -8,6 +8,8 @@ import com.xayah.core.hfx.HfxLinkProfile
 import com.xayah.core.hfx.JvmDirectBufferAllocator
 import com.xayah.core.hfx.NetInterfaceDiscoverer
 import com.xayah.core.hfx.NewLinkChannelResolver
+import com.xayah.core.hfx.UsbDropSample
+import com.xayah.core.model.CompressionType
 import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.HybridXferNewLinkExtra
 import com.xayah.core.network.R
@@ -64,7 +66,8 @@ class HybridXferNewLinkClientImpl(
     private val guardOwner = AtomicReference<RemoteRootService?>(null)
     private val diagnosticsBusy = AtomicBoolean()
     private val dropCounter = Regex("""tx_dropped=(\d+)""")
-    @Volatile private var sampledDrops: Long? = null
+    private val dropSampleSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile private var sampledDrops: UsbDropSample? = null
     private var lastSampleNs: Long? = null
 
     private fun diagnostics(message: String) {
@@ -88,9 +91,12 @@ class HybridXferNewLinkClientImpl(
                 try {
                     val line = if (sample) {
                         val snapshot = runCatching { RemoteRootService.current()?.usbTetherDiagnostics() }.getOrNull()
-                        sampledDrops = snapshot?.let { line ->
+                        val parsedDrops = snapshot?.let { line ->
                             dropCounter.findAll(line).mapNotNull { it.groupValues[1].toLongOrNull() }
                                 .reduceOrNull { sum, count -> sum + count }
+                        }
+                        if (parsedDrops != null) {
+                            sampledDrops = UsbDropSample(dropSampleSeq.incrementAndGet(), parsedDrops)
                         }
                         "$message ${snapshot ?: "kernelStats=na"}"
                     } else message
@@ -135,7 +141,20 @@ class HybridXferNewLinkClientImpl(
         get() = extra.inlineCrc32
 
     override val fastZstdMode: Boolean
-        get() = !extra.disableFastZstd
+        get() = extra.effectiveArchiveMode() == HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD
+
+    override val archiveCompressionOverride: CompressionType?
+        get() = when (extra.effectiveArchiveMode()) {
+            HybridXferNewLinkExtra.ARCHIVE_MODE_TAR_DIRECT -> CompressionType.TAR
+            HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD -> CompressionType.ZSTD
+            else -> null
+        }
+
+    override val enableNativeFastTar: Boolean
+        get() = extra.enableNativeFastTar
+
+    override val nativeTarPrefetchThreads: Int
+        get() = extra.nativeTarPrefetchThreads.coerceIn(2, 4)
 
     override fun isTransportConnected(): Boolean = engine?.isConnected() == true
 
@@ -152,16 +171,16 @@ class HybridXferNewLinkClientImpl(
         if (guardOwner.get() != null) return
         val root = RemoteRootService.current() ?: return
         val ok = runCatching {
-            runBlocking { root.setUsbTetherMemoryGuard(true) }
+            runBlocking { root.setUsbTetherMemoryGuardEx(true, extra.aggressiveVmGuard) }
         }.getOrDefault(false)
         if (ok && !guardOwner.compareAndSet(null, root)) {
-            runCatching { runBlocking { root.setUsbTetherMemoryGuard(false) } }
+            runCatching { runBlocking { root.setUsbTetherMemoryGuardEx(false, false) } }
         }
     }
 
     private fun releaseVmGuardIfActive() {
         val root = guardOwner.getAndSet(null) ?: return
-        val released = runCatching { runBlocking { root.setUsbTetherMemoryGuard(false) } }.getOrDefault(false)
+        val released = runCatching { runBlocking { root.setUsbTetherMemoryGuardEx(false, false) } }.getOrDefault(false)
         if (!released) log { "USB memory guard could not be restored" }
     }
 
@@ -356,6 +375,7 @@ class HybridXferNewLinkClientImpl(
     }
 
     override fun upload(src: String, dst: String, onUploading: (read: Long, total: Long) -> Unit) {
+        recoverForNextArchive()
         val srcFile = File(src)
         val vDstDir = normalizeVirtualPath(dst)
         log { "upload: $src -> $vDstDir" }

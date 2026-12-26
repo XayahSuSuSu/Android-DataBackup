@@ -423,7 +423,7 @@ class PackagesBackupUtil @Inject constructor(
         val dataType = DataType.PACKAGE_APK
         val packageName = p.packageName
         val userId = p.userId
-        val ct = p.indexInfo.compressionType
+        val ct = client.archiveCompressionOverride ?: p.indexInfo.compressionType
         val out = mutableListOf<String>()
         val srcDir = getPackageSourceDir(packageName = packageName, userId = userId)
 
@@ -495,7 +495,7 @@ class PackagesBackupUtil @Inject constructor(
         log { "Streaming backup ${dataType.type}..." }
         val packageName = p.packageName
         val userId = p.userId
-        val ct = p.indexInfo.compressionType
+        val ct = client.archiveCompressionOverride ?: p.indexInfo.compressionType
         val out = mutableListOf<String>()
         val srcDir = packageRepository.getDataSrcDir(dataType, userId)
 
@@ -537,9 +537,10 @@ class PackagesBackupUtil @Inject constructor(
                 ?: dataType.getDisplayStats(p.displayStats),
         ) { rootService.calculateSize(src) }
         t.updateInfo(dataType = dataType, state = OperationState.UPLOADING, bytes = estimatedBytes)
+        val followSymlinks = context.readFollowSymlinks().first()
         val cmd = Tar.buildCompressStreamCmd(
             exclusionList = exclusionList,
-            h = if (context.readFollowSymlinks().first()) "-h" else "",
+            h = if (followSymlinks) "-h" else "",
             srcDir = srcDir,
             src = packageName,
             extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
@@ -555,6 +556,12 @@ class PackagesBackupUtil @Inject constructor(
                 binDir = context.binDir(),
                 streamCommand = cmd,
                 remoteTargetPath = remoteTarget,
+                nativeTarSpec = NativeTarSpec(
+                    srcDir = srcDir,
+                    srcName = packageName,
+                    exclusions = exclusionList,
+                    followSymlinks = followSymlinks,
+                ),
                 onProgress = progress::publish,
             )
         }

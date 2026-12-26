@@ -8,9 +8,10 @@ use std::{
 };
 use windows_sys::Win32::Networking::WinSock::{select, FD_SET, TIMEVAL};
 
-const WINDOW: u64 = 128 * BLOCK as u64;
-const RECENT_BLOCKS: usize = 16;
-const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
+const WINDOW_HFX2: u64 = 128 * BLOCK as u64;
+const WINDOW_HFX3: u64 = 192 * BLOCK as u64;
+const RECENT_BLOCKS: usize = 32;
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
 
 // Only transport failures can be resumed. In particular a disk error and a
 // socket error can have identical io::ErrorKind values on Windows.
@@ -156,7 +157,12 @@ impl Frame {
     }
 }
 
-type Incoming = Result<Option<Frame>>;
+enum Incoming {
+    Frame(Frame),
+    Eof,
+    LaneLost(usize, anyhow::Error),
+    Fatal(anyhow::Error),
+}
 
 fn read_lane(
     mut wire: &TcpStream,
@@ -208,7 +214,7 @@ fn read_lane(
             crc32fast::hash(frame.bytes()) == crc,
             "连续流 CRC32 校验失败，偏移 {offset}"
         );
-        if tx.send(Ok(Some(frame))).is_err() {
+        if tx.send(Incoming::Frame(frame)).is_err() {
             return Ok(());
         }
         let next = pool.lock().unwrap().pop();
@@ -221,11 +227,29 @@ struct Metrics {
     received: u64,
     peak: u64,
     max_write: Duration,
+    interval_max_write: Duration,
+    write_ns: u64,
+    wait_ns: u64,
+    ack_ns: u64,
+    readback_cnt: u64,
+    readback_ns: u64,
+    lane_drops: u64,
+    commit_ms: Option<f64>,
     last: Instant,
     last_bytes: u64,
 }
 
 impl Metrics {
+    fn reset_interval(&mut self) {
+        self.interval_max_write = Duration::ZERO;
+        self.write_ns = 0;
+        self.wait_ns = 0;
+        self.ack_ns = 0;
+        self.readback_ns = 0;
+        self.last = Instant::now();
+        self.last_bytes = self.received;
+    }
+
     fn log(&mut self, session: &Session, stream: &PausedStream, state: &str) {
         self.report(
             session,
@@ -251,15 +275,29 @@ impl Metrics {
         let rate = (self.received - self.last_bytes) as f64
             / BLOCK as f64
             / elapsed.as_secs_f64().max(0.000001);
+        let commit_part = self
+            .commit_ms
+            .map(|ms| format!(" commit_ms={ms:.2}"))
+            .unwrap_or_default();
         session.diagnostic(&format!(
-            "stream state={state} channels={} written={} received={} rate_mib_s={rate:.1} max_write_ms={:.2} backlog_mib={:.2} peak_backlog_mib={:.2} duplicates={} resumes={}",
-            self.channels, written.min(self.received), self.received,
+            "stream state={state} channels={} written={} received={} rate_mib_s={rate:.1} max_write_ms={:.2} peak_write_ms={:.2} write_ms={:.2} wait_ms={:.2} ack_ms={:.2} readback_cnt={} readback_ms={:.2} lane_drops={} backlog_mib={:.2} peak_backlog_mib={:.2} duplicates={} resumes={}{commit_part}",
+            self.channels,
+            written.min(self.received),
+            self.received,
+            self.interval_max_write.as_secs_f64() * 1000.0,
             self.max_write.as_secs_f64() * 1000.0,
+            self.write_ns as f64 / 1_000_000.0,
+            self.wait_ns as f64 / 1_000_000.0,
+            self.ack_ns as f64 / 1_000_000.0,
+            self.readback_cnt,
+            self.readback_ns as f64 / 1_000_000.0,
+            self.lane_drops,
             self.received.saturating_sub(written) as f64 / BLOCK as f64,
-            self.peak as f64 / BLOCK as f64, duplicates, resumes,
+            self.peak as f64 / BLOCK as f64,
+            duplicates,
+            resumes,
         ));
-        self.last = Instant::now();
-        self.last_bytes = self.received;
+        self.reset_interval();
     }
 }
 
@@ -267,6 +305,10 @@ struct Window<'a> {
     pending: BTreeMap<u64, Frame>,
     recent: VecDeque<Frame>,
     tail: Option<u64>,
+    tail_acked: bool,
+    window_bytes: u64,
+    hfx3: bool,
+    dropped_lanes: &'a mut [bool],
     pool: &'a Mutex<Vec<Vec<u8>>>,
     batch: &'a mut [u8],
     sockets: &'a [TcpStream],
@@ -294,10 +336,13 @@ impl Window<'_> {
                     "重派块内容冲突，偏移 {offset}"
                 );
             } else {
+                let rb_start = Instant::now();
                 let file = stream.stage.file.as_mut().unwrap();
                 file.seek(SeekFrom::Start(offset))?;
                 file.read_exact(&mut self.batch[..BLOCK])?;
                 file.seek(SeekFrom::Start(stream.prefix))?;
+                self.metrics.readback_cnt += 1;
+                self.metrics.readback_ns += rb_start.elapsed().as_nanos() as u64;
                 ensure!(
                     self.batch[..BLOCK] == *frame.bytes(),
                     "迟到块内容冲突，偏移 {offset}"
@@ -309,7 +354,7 @@ impl Window<'_> {
                 "排队的重派块内容冲突，偏移 {offset}"
             );
         } else {
-            ensure!(offset - stream.prefix < WINDOW, "超出连续流确认窗口");
+            ensure!(offset - stream.prefix < self.window_bytes, "超出连续流确认窗口");
             ensure!(
                 self.tail.is_none_or(|tail| offset < tail),
                 "短块后又收到数据"
@@ -360,7 +405,10 @@ impl Window<'_> {
             };
             let before = Instant::now();
             stream.stage.write_at(start, data)?;
-            self.metrics.max_write = self.metrics.max_write.max(before.elapsed());
+            let spent = before.elapsed();
+            self.metrics.write_ns += spent.as_nanos() as u64;
+            self.metrics.interval_max_write = self.metrics.interval_max_write.max(spent);
+            self.metrics.max_write = self.metrics.max_write.max(spent);
             stream.prefix += bytes as u64;
             for pos in (0..bytes).step_by(BLOCK) {
                 let frame = self.pending.remove(&(start + pos as u64)).unwrap();
@@ -372,7 +420,23 @@ impl Window<'_> {
                 }
                 self.recent.push_back(frame);
             }
+            let ack_before = Instant::now();
             event(ct, 2, stream.prefix)?;
+            self.metrics.ack_ns += ack_before.elapsed().as_nanos() as u64;
+        }
+        // In HFX3, acknowledge receipt and CRC verification of a short tail
+        // block so surviving lanes do not emit EOF before the tail is safe.
+        if self.hfx3 && !self.tail_acked {
+            if let Some(tail_off) = self.tail {
+                if tail_off == stream.prefix {
+                    if let Some(tail_frame) = self.pending.get(&tail_off) {
+                        let ack_before = Instant::now();
+                        event(ct, 2, stream.prefix + tail_frame.len as u64)?;
+                        self.metrics.ack_ns += ack_before.elapsed().as_nanos() as u64;
+                        self.tail_acked = true;
+                    }
+                }
+            }
         }
         Ok(())
     }
@@ -384,25 +448,47 @@ impl Window<'_> {
         rx: Receiver<Incoming>,
     ) -> Result<u64> {
         let mut active = self.sockets.len();
+        let mut eof_lanes = 0usize;
         while active > 0 {
+            let wait_start = Instant::now();
             let first = match rx.recv_timeout(SAMPLE_INTERVAL) {
-                Ok(item) => item,
+                Ok(item) => {
+                    self.metrics.wait_ns += wait_start.elapsed().as_nanos() as u64;
+                    item
+                }
                 Err(RecvTimeoutError::Timeout) => {
+                    self.metrics.wait_ns += wait_start.elapsed().as_nanos() as u64;
                     self.metrics.log(self.session, stream, "sample");
                     check_control(ct)?;
                     continue;
                 }
                 Err(RecvTimeoutError::Disconnected) => bail!("连续流接收线程异常结束"),
             };
-            for item in std::iter::once(first).chain(rx.try_iter().take(3)) {
-                if let Some(frame) = item? {
-                    self.accept(stream, frame)?;
-                } else {
-                    active -= 1;
+            for item in std::iter::once(first).chain(rx.try_iter().take(7)) {
+                match item {
+                    Incoming::Frame(frame) => self.accept(stream, frame)?,
+                    Incoming::Eof => {
+                        active -= 1;
+                        eof_lanes += 1;
+                    }
+                    Incoming::LaneLost(lane, err) => {
+                        active -= 1;
+                        self.metrics.lane_drops += 1;
+                        if self.hfx3 && (active > 0 || eof_lanes > 0) {
+                            self.dropped_lanes[lane] = true;
+                            let _ = self.sockets[lane].shutdown(Shutdown::Both);
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Incoming::Fatal(err) => return Err(err),
                 }
             }
             self.flush_prefix(stream, ct)?;
             self.metrics.log(self.session, stream, "sample");
+        }
+        if eof_lanes == 0 {
+            return Err(LinkLost(io::ErrorKind::UnexpectedEof.into()).into());
         }
         let mut size = stream.prefix;
         let mut tail_lane = None;
@@ -419,7 +505,10 @@ impl Window<'_> {
             bytes[len..padded].fill(0);
             let before = Instant::now();
             stream.stage.write_at(tail, &bytes[..padded])?;
-            self.metrics.max_write = self.metrics.max_write.max(before.elapsed());
+            let spent = before.elapsed();
+            self.metrics.write_ns += spent.as_nanos() as u64;
+            self.metrics.interval_max_write = self.metrics.interval_max_write.max(spent);
+            self.metrics.max_write = self.metrics.max_write.max(spent);
             size += len as u64;
             tail_lane = Some(frame.lane);
             self.recycle(frame);
@@ -431,7 +520,9 @@ impl Window<'_> {
         while let Some(frame) = self.recent.pop_front() {
             self.recycle(frame);
         }
+        let ack_before = Instant::now();
         event(ct, 1, size)?;
+        self.metrics.ack_ns += ack_before.elapsed().as_nanos() as u64;
         if let Some(lane) = tail_lane {
             self.session
                 .add_channel_bytes(&self.sockets[lane], size - stream.prefix);
@@ -446,6 +537,7 @@ impl Channels {
         ct: &mut TcpStream,
         root: &Path,
         session: &Session,
+        hfx3: bool,
     ) -> Result<()> {
         let dest = ct.utf()?;
         let mtime = ct.long()?;
@@ -465,11 +557,21 @@ impl Channels {
             stream.dest, stream.prefix
         ));
         let sockets = &self.sockets;
+        let window_bytes = if hfx3 { WINDOW_HFX3 } else { WINDOW_HFX2 };
+        let mut dropped_lanes = vec![false; sockets.len()];
         let mut metrics = Metrics {
             channels: sockets.len(),
             received: stream.prefix,
             peak: 0,
             max_write: Duration::ZERO,
+            interval_max_write: Duration::ZERO,
+            write_ns: 0,
+            wait_ns: 0,
+            ack_ns: 0,
+            readback_cnt: 0,
+            readback_ns: 0,
+            lane_drops: 0,
+            commit_ms: None,
             last: Instant::now(),
             last_bytes: stream.prefix,
         };
@@ -486,8 +588,12 @@ impl Channels {
                 let tx = tx.clone();
                 let pool = &pool;
                 scope.spawn(move || {
-                    let result = read_lane(wire, lane, scratch, pool, &tx);
-                    let _ = tx.send(result.map(|()| None));
+                    let msg = match read_lane(wire, lane, scratch, pool, &tx) {
+                        Ok(()) => Incoming::Eof,
+                        Err(e) if e.is::<LinkLost>() => Incoming::LaneLost(lane, e),
+                        Err(e) => Incoming::Fatal(e),
+                    };
+                    let _ = tx.send(msg);
                 });
             }
             drop(tx);
@@ -495,6 +601,10 @@ impl Channels {
                 pending: BTreeMap::new(),
                 recent: VecDeque::with_capacity(RECENT_BLOCKS),
                 tail: None,
+                tail_acked: false,
+                window_bytes,
+                hfx3,
+                dropped_lanes: &mut dropped_lanes,
                 pool: &pool,
                 batch: aligned(&mut self.batch, WRITE_BATCH),
                 sockets,
@@ -532,6 +642,22 @@ impl Channels {
         };
         self.recycle = pool.into_inner().unwrap();
         self.recycle.truncate((2 * sockets.len()).min(32));
+        // Permanently prune any lanes isolated during this archive so later
+        // config uploads and archives never reuse a closed socket.
+        if dropped_lanes.iter().any(|&d| d) {
+            let mut keep_idx = 0usize;
+            self.sockets.retain(|_| {
+                let keep = !dropped_lanes[keep_idx];
+                keep_idx += 1;
+                keep
+            });
+            let mut buf_idx = 0usize;
+            self.buffers.retain(|_| {
+                let keep = !dropped_lanes[buf_idx];
+                buf_idx += 1;
+                keep
+            });
+        }
         // Until the decision byte arrives no commit can have occurred. This
         // includes a final event lost between the OS send queue and Android.
         ct.set_read_timeout(Some(Duration::from_secs(180)))?;
@@ -561,7 +687,9 @@ impl Channels {
         }
         let before = Instant::now();
         let committed = stream.stage.commit(size);
-        metrics.max_write = metrics.max_write.max(before.elapsed());
+        let commit_spent = before.elapsed();
+        metrics.commit_ms = Some(commit_spent.as_secs_f64() * 1000.0);
+        metrics.max_write = metrics.max_write.max(commit_spent);
         metrics.report(
             session,
             size,

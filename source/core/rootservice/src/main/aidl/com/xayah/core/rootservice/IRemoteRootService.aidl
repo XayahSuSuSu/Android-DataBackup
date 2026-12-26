@@ -49,6 +49,7 @@ interface IRemoteRootService {
     String calculateMD5(String src);
 
     ParcelFileDescriptor startStreamingCommand(String sessionId, String binDir, String shellScript, String compressor);
+    ParcelFileDescriptor startNativeTarCommand(String sessionId, String binDir, String srcDir, String srcName, in List<String> exclusions, boolean followSymlinks, String compressor, int prefetchThreads);
     int waitStreamingCommand(String sessionId);
     String getStreamingCommandStderr(String sessionId);
     String killStreamingCommand(String sessionId);
@@ -56,5 +57,6 @@ interface IRemoteRootService {
     String ensureUsbHighSpeedTether(boolean preferNcm);
     boolean stopUsbHighSpeedTether();
     boolean setUsbTetherMemoryGuard(boolean enable);
+    boolean setUsbTetherMemoryGuardEx(boolean enable, boolean aggressive);
     String getUsbTetherDiagnostics();
 }

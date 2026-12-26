@@ -7,6 +7,7 @@ import com.xayah.core.datastore.readBackupItself
 import com.xayah.core.datastore.readKillAppOption
 import com.xayah.core.datastore.readResetBackupList
 import com.xayah.core.datastore.saveLastBackupTime
+import com.xayah.core.model.CompressionType
 import com.xayah.core.model.DataType
 import com.xayah.core.model.OpType
 import com.xayah.core.model.OperationState
@@ -99,11 +100,12 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
     protected open suspend fun onTargetDirsCreated() {}
     protected open suspend fun onAppDirCreated(archivesRelativeDir: String): Boolean = true
     abstract suspend fun backup(type: DataType, p: PackageEntity, r: PackageEntity?, t: TaskDetailPackageEntity, dstDir: String)
-    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String) {}
+    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String): Boolean = true
     protected open suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun onConfigsSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun onIconsSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun clear() {}
+    protected open fun resolveBackupCompressionType(default: CompressionType): CompressionType = default
 
     protected abstract val mPackagesBackupUtil: PackagesBackupUtil
 
@@ -157,8 +159,9 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
 
                 pkg.update(state = OperationState.PROCESSING)
                 val p = pkg.packageEntity
+                val effectiveCt = resolveBackupCompressionType(p.indexInfo.compressionType)
                 val dstDir = "${mAppsDir}/${p.archivesRelativeDir}"
-                var restoreEntity = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, p.preserveId, p.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
+                var restoreEntity = mPackageDao.query(p.packageName, OpType.RESTORE, p.userId, p.preserveId, effectiveCt, mTaskEntity.cloud, mTaskEntity.backupDir)
                 mRootService.mkdirs(dstDir)
                 if (onAppDirCreated(archivesRelativeDir = p.archivesRelativeDir)) {
                     backup(type = DataType.PACKAGE_APK, p = p, r = restoreEntity, t = pkg, dstDir = dstDir)
@@ -171,23 +174,36 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     mPackagesBackupUtil.backupSsaid(p = p)
 
                     if (pkg.isSuccess) {
-                        // Save config
+                        // Save config with the actual archive format written (never mutate p's backup config).
                         p.extraInfo.lastBackupTime = DateUtil.getTimestamp()
                         val id = restoreEntity?.id ?: 0
                         restoreEntity = p.copy(
                             id = id,
-                            indexInfo = p.indexInfo.copy(opType = OpType.RESTORE, cloud = mTaskEntity.cloud, backupDir = mTaskEntity.backupDir),
+                            indexInfo = p.indexInfo.copy(
+                                opType = OpType.RESTORE,
+                                compressionType = effectiveCt,
+                                cloud = mTaskEntity.cloud,
+                                backupDir = mTaskEntity.backupDir,
+                            ),
                             extraInfo = p.extraInfo.copy(activated = false)
                         )
                         val configDst = PathUtil.getPackageRestoreConfigDst(dstDir = dstDir)
                         mRootService.writeJson(data = restoreEntity, dst = configDst)
-                        onConfigSaved(path = configDst, archivesRelativeDir = p.archivesRelativeDir)
-                        mPackageDao.upsert(restoreEntity)
-                        mPackageDao.upsert(p)
-                        pkg.update(packageEntity = p)
-                        mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
+                        val configUploaded = onConfigSaved(path = configDst, archivesRelativeDir = p.archivesRelativeDir)
+                        if (configUploaded) {
+                            mPackageDao.upsert(restoreEntity)
+                            mPackageDao.upsert(p)
+                            pkg.update(packageEntity = p)
+                            mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
+                            pkg.update(state = OperationState.DONE)
+                        } else {
+                            log { "Failed to upload restore config for ${p.packageName}." }
+                            mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                            pkg.update(state = OperationState.ERROR)
+                        }
                     } else {
                         mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                        pkg.update(state = OperationState.ERROR)
                     }
                 } else {
                     pkg.update(dataType = DataType.PACKAGE_APK, state = OperationState.ERROR)
@@ -196,8 +212,9 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                     pkg.update(dataType = DataType.PACKAGE_DATA, state = OperationState.ERROR)
                     pkg.update(dataType = DataType.PACKAGE_OBB, state = OperationState.ERROR)
                     pkg.update(dataType = DataType.PACKAGE_MEDIA, state = OperationState.ERROR)
+                    mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                    pkg.update(state = OperationState.ERROR)
                 }
-                pkg.update(state = if (pkg.isSuccess) OperationState.DONE else OperationState.ERROR)
             }
             mTaskEntity.update(processingIndex = mTaskEntity.processingIndex + 1)
         }

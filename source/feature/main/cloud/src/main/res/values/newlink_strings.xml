@@ -24,5 +24,17 @@
     <string name="newlink_one_tap_enable">One-tap enable high-speed USB</string>
     <string name="newlink_fast_zstd">ZSTD ultra-fast stream (--fast=8)</string>
     <string name="newlink_fast_zstd_desc">Produces standard .tar.zst archives while preventing single-stream zstd -1 from capping 600+ MiB/s USB links.</string>
+    <string name="newlink_archive_mode">New-link archive mode</string>
+    <string name="newlink_archive_mode_tar">TAR Direct</string>
+    <string name="newlink_archive_mode_fast_zstd">Fast ZSTD</string>
+    <string name="newlink_archive_mode_global">Global</string>
+    <string name="newlink_archive_mode_tar_desc">Outputs uncompressed standard .tar archives directly without spawning zstd. Updates archive extension and restore metadata consistently.</string>
+    <string name="newlink_archive_mode_fast_zstd_desc">Outputs standard .tar.zst using zstd --fast=8 for high throughput with light compression.</string>
+    <string name="newlink_archive_mode_global_desc">Follows the app-wide compression format and level setting.</string>
+    <string name="newlink_native_fast_tar">Native parallel-prefetch TAR (experimental)</string>
+    <string name="newlink_native_fast_tar_desc">Single-pass traversal with bounded multi-thread file prefetch for small-file workloads. Default OFF; falls back to GNU tar when disabled.</string>
+    <string name="newlink_native_tar_threads">Prefetch reader threads</string>
+    <string name="newlink_aggressive_vm_guard">Enhanced VM watermark guard (opt-in)</string>
+    <string name="newlink_aggressive_vm_guard_desc">Low-frequency bounded watermark re-apply only when high-order memory shortage and USB drops occur together. Restored on exit.</string>
 </resources>
 
