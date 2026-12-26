@@ -31,7 +31,7 @@ const SKIP_MARKER: &str = "#HFX-SKIP1";
 // Advertising HFX2 in the capability word + "/#HFX3" in the root UTF string
 // enables full 4-way compatibility between HFX2 and HFX3 peers.
 const HFX2: u32 = 0x4846_5832;
-const ROOT_CAPABILITIES: &str = "/#HFX3#PAR1";
+const ROOT_CAPABILITIES: &str = "/#HFX3#PAR1#FLEX1#REPAIR1";
 
 // The accepted sockets do not change during a transfer. Save the handles of
 // the direct connections once at handshake, without a syscall or a mutex for
@@ -785,7 +785,8 @@ pub fn run(mut ct: TcpStream, root: &Path, session: &Session) -> Result<()> {
             25 => channels.continuous(&mut ct, root, session)?,
             26 => channels.windowed(&mut ct, root, session, false)?,
             27 => channels.windowed(&mut ct, root, session, true)?,
-            28 => workers.open(&mut ct, &channels, root)?,
+            28 | 29 => workers.open(&mut ct, &channels, root, op == 29)?,
+            30 => workers.repair(&mut ct, &channels)?,
             _ => bail!("未知 HFX 命令 {op}"),
         }
     }

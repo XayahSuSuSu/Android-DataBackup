@@ -73,6 +73,18 @@ internal object UsbTetherDiagnostics {
         return (if (d != null) "$cur(+$d)" else "$cur") to d
     }
 
+    // Lightweight absolute counters for the flow controller. Keep the previous
+    // full snapshot intact so diagnostics and VM guard deltas remain meaningful.
+    fun linkCounters(): String = buildString {
+        val net = File("/sys/class/net")
+        val names = runCatching { net.list()?.filter { usbName.matches(it) } }.getOrNull()
+        names?.take(4)?.forEach { name ->
+            val dropped = runCatching { File(net, "$name/statistics/tx_dropped").readText().trim().toLong() }.getOrNull()
+            if (dropped != null) append("$name(tx_dropped=$dropped) ")
+        }
+        buddySummary()?.let { append("order4plus=${it.second}") }
+    }
+
     @Synchronized
     fun snapshotEx(): Snapshot {
         var totalDropDelta: Long? = null

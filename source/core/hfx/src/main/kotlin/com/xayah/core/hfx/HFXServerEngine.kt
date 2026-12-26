@@ -95,6 +95,11 @@ class HFXServerEngine(
     private var supportsConfirmedStream = false
     private var supportsLaneIsolation = false
     private var parallelPort: Int? = null
+    private var usbLinks = UsbLinks()
+    private var flexibleUsb = false
+    private var supportsRepair = false
+    private var replaceLane: ((Int, () -> Unit) -> SocketChannel)? = null
+    private var usbLaneBudget = 0
     private var negotiatedWindowCap = 128
     private var configuredSocketBufferBytes: Int = 4 * 1024 * 1024
     // Only set under controlLock for the duration of one restore request.
@@ -104,6 +109,7 @@ class HFXServerEngine(
     private var connected: Boolean = false
 
     fun isConnected(): Boolean = connected && ctChannel?.isOpen == true
+    internal fun supportsLiveRepair(): Boolean = replaceLane != null
 
     fun negotiatedChannels(): List<String> = controlLock.withLock {
         connections?.map { it.iName }.orEmpty()
@@ -261,6 +267,9 @@ class HFXServerEngine(
                 negotiatedWindowCap = if (supportsLaneIsolation) 192 else 128
                 parallelPort = port.takeIf { supportsLaneIsolation && rootTag.contains("#PAR1") }
                 negotiatedCounts = conns.groupingBy { channelLinkGroup(it.iName) }.eachCount()
+                flexibleUsb = parallelPort != null && rootTag.contains("#FLEX1") &&
+                    negotiatedCounts.keys.singleOrNull()?.let(NewLinkChannelResolver::isUsbTetherInterface) == true
+                supportsRepair = flexibleUsb && rootTag.contains("#REPAIR1")
                 waitingControl.set(null)
                 checkActive?.invoke()
                 if (!timeout.cancel()) throw IOException("电脑接收端握手超时")
@@ -300,11 +309,13 @@ class HFXServerEngine(
     }
 
     /** Keep a small metadata pool. Archive workers split the remaining RAM. */
-    fun prepareArchiveWorkers(requested: Int): Int = controlLock.withLock {
+    fun canRepairUsbWorker(): Boolean = controlLock.withLock { supportsRepair && dataSockets.size >= 2 }
+
+    fun prepareArchiveWorkers(requested: Int, singleRepair: Boolean = false): Int = controlLock.withLock {
         ensureConnected()
-        if (parallelPort == null || requested <= 1) return@withLock 1
+        if (parallelPort == null) return@withLock 1
         val count = minOf(requested, 4, dataSockets.size, (allAllocatedBuffers.size - METADATA_BLOCKS) / 8)
-        if (count < 2) return@withLock 1
+        if (count < 2 && !(count == 1 && singleRepair && canRepairUsbWorker())) return@withLock 1
         check(buffers.size == allAllocatedBuffers.size)
         buffers.clear()
         while (allAllocatedBuffers.size > METADATA_BLOCKS) {
@@ -312,6 +323,51 @@ class HFXServerEngine(
         }
         buffers.addAll(allAllocatedBuffers)
         count
+    }
+
+    // The metadata socket serializes repair handshakes with opening workers.
+    // No file data or checkpoint changes hands here.
+    private fun repairUsbLane(slot: Int, lane: Int, checkActive: () -> Unit): SocketChannel {
+        if (!controlLock.tryLock(1500, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+            throw IOException("补建通道等待超时")
+        }
+        try {
+            checkActive()
+            val ct = ctChannel ?: throw IOException("主连接已关闭")
+            val port = parallelPort ?: throw IOException("并发通道已关闭")
+            val nonce = UUID.randomUUID()
+            ServerSocketChannel.open().use { listener ->
+                listener.setOption(StandardSocketOptions.SO_REUSEADDR, true)
+                listener.bind(InetSocketAddress(port))
+                val timer = Timer("HFX_repair", true)
+                val timeout = timer.schedule(2600L) { runCatching { ct.close() } }
+                try {
+                    ct.writeShort(30)
+                    ct.writeByte(slot)
+                    ct.writeByte(lane)
+                    ct.writeLong(nonce.mostSignificantBits)
+                    ct.writeLong(nonce.leastSignificantBits)
+                    if (!ct.readBoolean()) throw IOException("电脑拒绝补建通道")
+                } finally {
+                    timeout.cancel()
+                    timer.cancel()
+                }
+                val socket = acceptWithTimeout(listener, 750L, checkActive) ?: throw IOException("补建连接超时")
+                try {
+                    socket.socket().soTimeout = 1000
+                    val header = DataInputStream(socket.socket().getInputStream())
+                    if (UUID(header.readLong(), header.readLong()) != nonce) throw IOException("补建连接标识不匹配")
+                    socket.socket().soTimeout = 0
+                    tuneDataSocket(socket, channelLinkGroup(connections!![lane].iName), 1, 6)
+                    return socket
+                } catch (e: Throwable) {
+                    socket.close()
+                    throw e
+                }
+            }
+        } finally {
+            controlLock.unlock()
+        }
     }
 
     // PAR1 uses the original port (including adb forward). The per-open nonce
@@ -324,10 +380,16 @@ class HFXServerEngine(
     ): HFXServerEngine = controlLock.withLock {
         ensureConnected()
         val port = parallelPort ?: throw IOException("接收端不支持并发归档")
-        require(count in 2..4 && index in 0 until count && (blocks == 0 || blocks >= 8))
+        require((count in 2..4 || (count == 1 && supportsRepair)) && index in 0 until count && (blocks == 0 || blocks >= 8))
         if (dataSockets.size < count) throw IOException("重连后的通道数不足")
-        val lanes = (index until dataSockets.size step count).toList()
+        // A FLEX1 worker has standby sockets on the same approved USB link.
+        // Mixed links and PAR1-only receivers retain their exact original mapping.
+        val lanes = if (flexibleUsb) (0 until minOf(maxOf(8, (dataSockets.size + count - 1) / count), dataSockets.size)).toList()
+            else (index until dataSockets.size step count).toList()
         val worker = HFXServerEngine(bufferAllocator, linkProfile)
+        worker.usbLinks = usbLinks
+        if (flexibleUsb) worker.usbLaneBudget = dataSockets.size
+        if (supportsRepair) worker.replaceLane = { lane, active -> repairUsbLane(index, lane, active) }
         val token = UUID.randomUUID()
         val ct = ctChannel!!
         val accepted = mutableMapOf<Int, SocketChannel>()
@@ -345,7 +407,7 @@ class HFXServerEngine(
                         cancel()
                     }
                 }
-                ct.writeShort(28)
+                ct.writeShort(if (flexibleUsb) 29 else 28)
                 ct.writeByte(index)
                 ct.writeByte(count)
                 ct.writeLong(token.mostSignificantBits)
@@ -992,10 +1054,23 @@ class HFXServerEngine(
         fun HFXServerEngine.peer(): StreamPeer {
             ensureConnected()
             if (!supportsConfirmedStream) throw StreamProtocolError("重连后的电脑端不支持连续流续传")
-            val sockets = dataSockets.toList()
+            val sockets = dataSockets.toMutableList()
+            val live = connections!!.toMutableList()
             return StreamPeer(
                 control = ctChannel!!,
-                lanes = connections!!.toList(),
+                lanes = live.toList(),
+                repair = replaceLane?.let { rebuild -> { lane -> rebuild(lane) { checkActive?.invoke() } } },
+                onRepair = { index, conn, socket ->
+                    // The owner lock is held by transferConfirmed. Only sender
+                    // threads touch these per-lane slots until they are joined.
+                    synchronized(live) {
+                        live[index] = conn
+                        connections = live
+                        val data = DataSocket(socket, FileBlock.BLOCK_SIZE)
+                        sockets[index] = data
+                        dataSockets[index] = data
+                    }
+                },
                 rawSockets = sockets.map { it.channel },
                 initialSendBufs = sockets.map { it.sendBuffer }.toIntArray(),
                 onSendBufferChanged = { index, bytes -> sockets[index].sendBuffer = bytes },
@@ -1003,6 +1078,7 @@ class HFXServerEngine(
                 configuredSocketBufferBytes = configuredSocketBufferBytes,
                 supportsLaneIsolation = supportsLaneIsolation,
                 maxWindowBlocks = negotiatedWindowCap,
+                usbLaneBudget = usbLaneBudget,
             )
         }
         fun releaseConnection() {
@@ -1023,7 +1099,7 @@ class HFXServerEngine(
         }
         try {
             check(buffers.size == allAllocatedBuffers.size)
-            val stream = ConfirmedStream(input, buffers, destination, modified, validatePack, progress, diagnostic, checkActive, usbDrops)
+            val stream = ConfirmedStream(input, buffers, destination, modified, validatePack, progress, diagnostic, checkActive, usbDrops, usbLinks)
             val result = stream.run(peer(), next)
             val retired = stream.lastRetiredLanes()
             if (retired.isNotEmpty()) {
@@ -1105,6 +1181,10 @@ class HFXServerEngine(
 
     private fun forceCloseLocked() {
         parallelPort = null
+        flexibleUsb = false
+        supportsRepair = false
+        replaceLane = null
+        usbLaneBudget = 0
         connected = false
         closeSocketsOnlyLocked()
         runCatching { serverSocketChannel?.close() }

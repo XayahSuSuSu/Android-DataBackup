@@ -459,4 +459,6 @@ class RemoteRootService(private val context: Context) {
     fun usbTetherDiagnostics(): String? = runCatching {
         mService?.getUsbTetherDiagnostics()
     }.getOrNull()
+
+    fun usbLinkCounters(): String? = runCatching { mService?.getUsbLinkCounters() }.getOrNull()
 }

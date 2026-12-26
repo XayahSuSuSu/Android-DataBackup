@@ -182,6 +182,38 @@ impl Frame {
     }
 }
 
+#[test]
+fn mid_block_disconnect_returns_scratch_to_the_replacement() -> Result<()> {
+    let listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+    let mut sender = TcpStream::connect(listener.local_addr()?)?;
+    let (old, _) = listener.accept()?;
+    let mut scratch = vec![0; BLOCK + PAGE];
+    let pool = Mutex::new(Vec::new());
+    let (tx, rx) = mpsc::sync_channel(2);
+    sender.write_all(&2u16.to_be_bytes())?;
+    sender.write_all(&0u64.to_be_bytes())?;
+    sender.write_all(&(BLOCK as u32).to_be_bytes())?;
+    sender.write_all(&0u32.to_be_bytes())?;
+    sender.write_all(&[55; 37])?;
+    sender.shutdown(Shutdown::Write)?;
+    assert!(read_lane(&old, 0, &mut scratch, &pool, &tx).unwrap_err().is::<LinkLost>());
+    assert_eq!(scratch.len(), BLOCK + PAGE);
+    assert!(rx.try_recv().is_err());
+    let mut sender = TcpStream::connect(listener.local_addr()?)?;
+    let (new, _) = listener.accept()?;
+    let bytes = [127; 97];
+    sender.write_all(&2u16.to_be_bytes())?;
+    sender.write_all(&0u64.to_be_bytes())?;
+    sender.write_all(&(bytes.len() as u32).to_be_bytes())?;
+    sender.write_all(&crc32fast::hash(&bytes).to_be_bytes())?;
+    sender.write_all(&bytes)?;
+    sender.write_all(&3u16.to_be_bytes())?;
+    read_lane(&new, 0, &mut scratch, &pool, &tx)?;
+    let Incoming::Frame(mut frame) = rx.try_recv()? else { panic!("expected a frame") };
+    assert_eq!(frame.bytes(), bytes);
+    Ok(())
+}
+
 enum Incoming {
     Frame(Frame),
     Eof,
@@ -234,7 +266,12 @@ fn read_lane(
             len,
             raw: std::mem::take(scratch),
         };
-        wire.read_exact(frame.bytes()).map_err(LinkLost)?;
+        if let Err(error) = wire.read_exact(frame.bytes()) {
+            // Return the allocation even when TCP ended halfway through a
+            // block. The replacement must overwrite it from byte zero.
+            *scratch = frame.raw;
+            return Err(LinkLost(error).into());
+        }
         ensure!(
             crc32fast::hash(frame.bytes()) == crc,
             "连续流 CRC32 校验失败，偏移 {offset}"
@@ -648,16 +685,41 @@ impl Channels {
         }
         let pool = Mutex::new(std::mem::take(&mut self.recycle));
         self.batch.resize(WRITE_BATCH + PAGE, 0);
+        let mut fresh: Vec<Option<TcpStream>> = (0..sockets.len()).map(|_| None).collect();
+        let stopping = std::sync::atomic::AtomicBool::new(false);
+        let repairable = !self.replacements.is_empty();
         let result = thread::scope(|scope| {
             let (tx, rx) = mpsc::sync_channel(MAX_READY_BUFFERS / archive_count);
-            for (lane, (wire, scratch)) in sockets.iter().zip(&mut self.buffers).enumerate() {
+            let mut repairs = self.replacements.iter_mut();
+            for (lane, ((wire, scratch), replacement)) in sockets.iter().zip(&mut self.buffers).zip(&mut fresh).enumerate() {
                 let tx = tx.clone();
                 let pool = &pool;
+                let repair = repairs.next();
+                let stopping = &stopping;
                 scope.spawn(move || {
-                    let msg = match read_lane(wire, lane, scratch, pool, &tx) {
-                        Ok(()) => Incoming::Eof,
-                        Err(e) if e.is::<LinkLost>() => Incoming::LaneLost(lane, e),
-                        Err(e) => Incoming::Fatal(e),
+                    let msg = loop {
+                        let current = replacement.as_ref().unwrap_or(wire);
+                        let err = match read_lane(current, lane, scratch, pool, &tx) {
+                            Ok(()) => break Incoming::Eof,
+                            Err(e) if e.is::<LinkLost>() => e,
+                            Err(e) => break Incoming::Fatal(e),
+                        };
+                        let Some(ref queue) = repair else { break Incoming::LaneLost(lane, err) };
+                        // Only this reader waits. Other readers and the cumulative
+                        // checkpoint keep running. Never reuse a partial frame.
+                        let until = Instant::now() + Duration::from_secs(5);
+                        loop {
+                            if stopping.load(Ordering::Acquire) || session.stopped() { return; }
+                            match queue.recv_timeout(Duration::from_millis(100)) {
+                                Ok(new) => {
+                                    *replacement = Some(new);
+                                    session.diagnostic(&format!("stream state=lane_rebuilt lane={lane}"));
+                                    break;
+                                }
+                                Err(RecvTimeoutError::Timeout) if Instant::now() < until => continue,
+                                _ => { let _ = tx.send(Incoming::LaneLost(lane, err)); return; }
+                            }
+                        }
                     };
                     let _ = tx.send(msg);
                 });
@@ -682,6 +744,13 @@ impl Channels {
             // senders which are blocked on a full channel before scope joins.
             let result = window.receive(&mut stream, ct, rx);
             if let Err(e) = &result {
+                stopping.store(true, Ordering::Release);
+                if repairable {
+                    // Also wake a reader already blocked on a replacement.
+                    for wire in session.slot().sockets.lock().unwrap().iter().skip(1) {
+                        let _ = wire.shutdown(Shutdown::Both);
+                    }
+                }
                 if e.is::<LinkLost>() {
                     report_error(session, "transport", e);
                     let _ = ct.shutdown(Shutdown::Both);
@@ -711,6 +780,12 @@ impl Channels {
         };
         self.recycle = pool.into_inner().unwrap();
         self.recycle.truncate((2 * sockets.len()).min(32));
+        for (wire, new) in self.sockets.iter_mut().zip(fresh) {
+            if let Some(new) = new { *wire = new; }
+        }
+        if repairable {
+            session.slot().routes.register(&self.sockets, None)?;
+        }
         // Permanently prune any lanes isolated during this archive so later
         // config uploads and archives never reuse a closed socket.
         if dropped_lanes.iter().any(|&d| d) {

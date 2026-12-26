@@ -12,7 +12,7 @@ import kotlin.math.abs
 internal class StreamProtocolError(message: String) : IOException(message)
 
 /** One snapshot of cumulative kernel counters, timestamped with System.nanoTime(). */
-data class UsbDropSample(val sampledAtNs: Long, val counters: Map<String, Long>)
+data class UsbDropSample(val sampledAtNs: Long, val counters: Map<String, Long>, val lowMemory: Boolean = false)
 
 /**
  * One 1 MiB allocation per original block. A cumulative ACK is independent of
@@ -22,12 +22,14 @@ data class UsbDropSample(val sampledAtNs: Long, val counters: Map<String, Long>)
 internal class ConfirmedWindow(
     private val pool: LinkedBlockingDeque<ByteBuffer>,
     private val capacity: Int,
+    private val usbLinks: UsbLinks = UsbLinks(),
     private val clock: () -> Long = System::nanoTime,
 ) {
     class Frame(val offset: Long, val size: Int, val data: ByteBuffer) {
         var writers = 0
         var acknowledged = false
         var attempts = 0
+        var replay = false
         var lane = -1
         var since = 0L
         var sentNs = 0L
@@ -38,6 +40,7 @@ internal class ConfirmedWindow(
     data class TickResult(
         val fatalReason: String? = null,
         val retiredLanes: List<Int> = emptyList(),
+        val repairLanes: List<Int> = emptyList(),
     )
 
     private class Group(val name: String) {
@@ -68,8 +71,10 @@ internal class ConfirmedWindow(
         var ackBytes = 0L
         var recentAckRate = 0L
         var paceRate = 0L
-        var nextDispatchNs = 0L
-        var lastPressure = 0L
+        var control: UsbLinkControl? = null
+        var laneBudget = 0
+        var share = UsbLinkControl.Share(Int.MAX_VALUE, 0L, Int.MAX_VALUE, false)
+        val activeLimit: Int get() = minOf(limit, share.lanes)
         var stallCount = 0L
         val recentStallLanes = LinkedHashMap<Int, Long>()
     }
@@ -79,6 +84,9 @@ internal class ConfirmedWindow(
         var stalled = false
         var alive = true
         var retired = false
+        var replacing = false
+        var lastRepair: Long? = null
+        var repairs = 0
         var started = 0L
         var cooldown = 0L
         var latencyMs = if (group.priority) 20L else 70L
@@ -95,6 +103,9 @@ internal class ConfirmedWindow(
     private var lanes = emptyList<Lane>()
     private var groups = emptyList<Group>()
     private var supportsLaneIsolation = false
+    private var repairable = false
+    private var lastRepairRequest: Long? = null
+    private var replayPending = false
     private var ceiling = minOf(128, capacity)
     private var floor = minOf(32, ceiling)
     private var window = minOf(64, ceiling)
@@ -156,12 +167,17 @@ internal class ConfirmedWindow(
         laneIsolation: Boolean = false,
         maxWindowBlocks: Int = 128,
         negotiatedCounts: Map<String, Int> = emptyMap(),
+        usbLaneBudget: Int = 0,
+        repairable: Boolean = false,
     ) = lock.withLock {
         if (prefix < confirmed || prefix > highWater || prefix % BLOCK != 0L) {
             throw StreamProtocolError("电脑续传位置无效，已停止写入")
         }
         discardThrough(prefix)
         supportsLaneIsolation = laneIsolation
+        this.repairable = repairable
+        lastRepairRequest = null
+        replayPending = false
         tailReceived = false
         ceiling = minOf(maxWindowBlocks.coerceIn(32, 192), capacity)
         floor = minOf(32, ceiling)
@@ -169,6 +185,7 @@ internal class ConfirmedWindow(
         if (window < minOf(64, ceiling)) {
             window = minOf(64, ceiling)
         }
+        groups.forEach { it.control?.leave(it, clock()) }
         val byName = linkedMapOf<String, Group>()
         lanes = names.mapIndexed { idx, name ->
             val base = channelLinkGroup(name)
@@ -186,6 +203,14 @@ internal class ConfirmedWindow(
             it.minKeep = if (!it.priority && groups.any { g -> g.priority }) 0
                 else minOf(original, maxOf(2, (original + 1) / 2))
             it.limit = minOf(it.count, if (it.priority) 6 else 3)
+            if (it.usb) {
+                val link = usbLinks.get(it.name)
+                it.control = link
+                it.laneBudget = usbLaneBudget
+                link.join(it, now)
+                it.share = link.update(it, now, false, usbLaneBudget)
+                it.paceRate = it.share.rate
+            }
             it.dropSampleNs = now
             it.quietUntil = now + 750 * MS
         }
@@ -193,6 +218,7 @@ internal class ConfirmedWindow(
         for (frame in retained) {
             check(frame.writers == 0)
             frame.attempts = 0
+            frame.replay = false
             frame.lane = -1
             frame.sentNs = 0L
             unsent.addLast(frame)
@@ -219,6 +245,7 @@ internal class ConfirmedWindow(
                     val rttMs = ((now - frame.sentNs) / MS).coerceIn(1L, 5000L)
                     val group = lane.group
                     group.ackBytes += frame.size
+                    group.control?.acknowledge(frame.size, now)
                     val err = rttMs - group.ackEwmaMs
                     group.ackEwmaMs = (group.ackEwmaMs * 7 + rttMs) / 8
                     group.ackDevMs = (group.ackDevMs * 3 + abs(err)) / 4
@@ -317,6 +344,33 @@ internal class ConfirmedWindow(
         lanes.getOrNull(index)?.retired == true
     }
 
+    fun beginRepair(index: Int): Boolean = lock.withLock {
+        val lane = lanes[index]
+        if (!running || !repairable || lane.retired || eofSince != null || lane.repairs >= 16) return@withLock false
+        lane.replacing = true
+        lane.stalled = true
+        lane.repairs++
+        // A successful kernel write need not have reached the peer. Requeue
+        // only still unconfirmed frames from this socket, in offset order.
+        for (frame in retained) if (frame.lane == index) {
+            frame.replay = true
+            replayPending = true
+        }
+        changed.signalAll()
+        true
+    }
+
+    fun finishRepair(index: Int) = lock.withLock {
+        val lane = lanes[index]
+        lane.stalled = false
+        lane.replacing = false
+        lane.cooldown = 0
+        lane.slowWrites = 0
+        lane.lastRepair = clock()
+        lane.group.lastCutReason = "rebuilt:${lane.name}"
+        changed.signalAll()
+    }
+
     fun shouldSendEof(index: Int): Boolean = lock.withLock {
         running && eofSince != null && !lanes[index].retired
     }
@@ -339,6 +393,7 @@ internal class ConfirmedWindow(
     }
 
     private fun assign(lane: Lane, index: Int, frame: Frame, now: Long): Frame {
+        frame.replay = false
         frame.attempts++
         frame.lane = index
         frame.since = now
@@ -355,6 +410,7 @@ internal class ConfirmedWindow(
         val lane = lanes[index]
         val group = lane.group
         while (running && lane.alive && !lane.retired) {
+            if (lane.replacing) throw IOException("补建阻塞的数据通道")
             if (finished && unsent.isEmpty()) {
                 val readyForEof = if (supportsLaneIsolation) {
                     // HFX3 PC emits event 2 after receiving & CRC-checking a short tail.
@@ -375,9 +431,13 @@ internal class ConfirmedWindow(
             val now = clock()
             val laneReady = lane.cooldown <= now || lanes.none {
                 it !== lane && it.alive && !it.retired && it.cooldown <= now &&
-                    it.writing == null && it.group.busy < it.group.limit
+                    !it.replacing && it.writing == null && it.group.busy < it.group.activeLimit
             }
             val head = retained.firstOrNull()
+            if (!tailReceived && head != null && head.replay && laneReady) {
+                retries++
+                return assign(lane, index, head, now)
+            }
             if (!tailReceived && head != null && head.attempts in 1..3 && head.lane != index && laneReady) {
                 val old = lanes.getOrNull(head.lane)
                 if (old != null) {
@@ -407,23 +467,31 @@ internal class ConfirmedWindow(
                     }
                 }
             }
-            val windowFull = dispatched - confirmed >= window * BLOCK
-            if (unsent.isNotEmpty() && !windowFull && laneReady && group.busy < group.limit) {
+            val flight = if (groups.size == 1) minOf(window, group.share.flight) else window
+            val windowFull = dispatched - confirmed >= flight * BLOCK
+            // Park spare sockets, rather than filling every socket's kernel queue
+            // in rotation. A stalled lane can still be bypassed or rescued above.
+            val eligible = (group.laneBudget == 0 && !group.share.draining) || lanes.count {
+                it.index < index && it.group === group && !it.retired && !it.stalled && it.cooldown <= now
+            } < group.activeLimit
+            if (replayPending && laneReady && eligible && group.busy < group.activeLimit && !tailReceived) {
+                val missing = retained.firstOrNull { it.replay }
+                if (missing != null) {
+                    retries++
+                    return assign(lane, index, missing, now)
+                }
+                replayPending = false
+            }
+            if (unsent.isNotEmpty() && !windowFull && laneReady && eligible && group.busy < group.activeLimit) {
                 val preferPrimary = !group.priority && unsent.size < 3 && lanes.any {
                     it.alive && !it.retired && it.group.priority &&
-                        it.group.busy < it.group.limit && it.writing == null && it.cooldown <= now
+                        it.group.busy < it.group.activeLimit && it.writing == null && it.cooldown <= now
                 }
                 if (!preferPrimary) {
-                    if (group.paceRate > 0L) {
-                        // Allow a short burst after idle. Never accumulate an
-                        // entire window of credit, or delay a missing block.
-                        val spacing = 1_000_000_000L / group.paceRate
-                        val wait = group.nextDispatchNs - now
-                        if (wait > 0L) {
-                            changed.awaitNanos(wait)
-                            continue
-                        }
-                        group.nextDispatchNs = maxOf(group.nextDispatchNs, now - 2 * spacing) + spacing
+                    val wait = group.control?.reserve(now) ?: 0L
+                    if (wait > 0L) {
+                        changed.awaitNanos(wait)
+                        continue
                     }
                     val frame = unsent.removeFirst()
                     check(frame.offset == dispatched)
@@ -474,6 +542,7 @@ internal class ConfirmedWindow(
         if (group.usb) {
             val now = clock()
             return@withLock when {
+                group.share.draining -> 256 * 1024
                 now < group.dropHoldUntil || group.writeEwmaMs > 30L -> 512 * 1024
                 group.writeEwmaMs < 12L && group.rate >= 150L * BLOCK -> minOf(safeMax, 2 * 1024 * 1024)
                 else -> 1 * 1024 * 1024
@@ -485,25 +554,6 @@ internal class ConfirmedWindow(
         return@withLock if (lane.latencyMs > 60L) 512 * 1024 else minOf(safeMax, 2 * 1024 * 1024)
     }
 
-    // Rate units are full blocks/s. Only pace during congestion. Use recent
-    // first-transmission ACKs, never retransmitted wire bytes, as the baseline.
-    private fun applyPressure(group: Group, now: Long, severe: Boolean) {
-        val measured = group.recentAckRate.takeIf { it > 0 } ?: 320L
-        val base = if (group.paceRate == 0L) measured else minOf(group.paceRate, measured)
-        val target = if (severe) {
-            (base * 3 / 4).coerceAtLeast(120L)
-        } else {
-            (base * 9 / 10).coerceAtLeast(140L)
-        }
-        if (group.paceRate == 0L) {
-            group.nextDispatchNs = now
-            group.paceRate = target
-        } else {
-            group.paceRate = minOf(group.paceRate, target)
-        }
-        group.lastPressure = now
-    }
-
     private fun observeDrops(group: Group, direct: UsbDropSample, fallback: UsbDropSample?, now: Long) {
         // The same cached root sample can be returned for several seconds. Never mix
         // interfaces, move the counter backwards in time, or replay a previous archive.
@@ -513,6 +563,7 @@ internal class ConfirmedWindow(
         val count = local ?: sample.counters[group.name] ?: return
         if (count < 0) return
         val source = if (local != null) "sysfs" else "root"
+        group.control?.sample(sample.sampledAtNs, count, source, sample.lowMemory, now)
         val baseline = group.dropCounter
         val reset = group.dropSource != source || count < baseline
         group.dropSampleNs = sample.sampledAtNs
@@ -530,8 +581,14 @@ internal class ConfirmedWindow(
         group.dropStreak = minOf(group.dropStreak + 1, 5)
         val holdMs = 8_000L + if (severe) group.dropStreak * 1_000L else 0L
         group.dropHoldUntil = maxOf(group.dropHoldUntil, now + holdMs * MS)
-        applyPressure(group, now, severe)
         if (severe) {
+            // Keep healthy USB connections available while a replacement
+            // is being negotiated. Congestion is paced at the interface.
+            if (repairable) {
+                group.lastCutReason = "usb_drop+$delta"
+                dropCuts++
+                return
+            }
             if (group.limit > group.minLimit) {
                 group.limit = maxOf(group.minLimit, group.limit - maxOf(1, group.limit / 4))
             }
@@ -551,15 +608,36 @@ internal class ConfirmedWindow(
                 observeDrops(group, direct, fallback, now)
             }
         }
+        for (group in groups) {
+            val link = group.control ?: continue
+            // A slow packer or a quiet connection is not a transport stall.
+            val stalled = now - lastAck >= 800 * MS && dispatched > confirmed && lanes.any {
+                it.group === group && !it.retired && it.writing != null && now - it.started >= 800 * MS
+            }
+            group.share = link.update(group, now, stalled, group.laneBudget)
+            group.paceRate = group.share.rate
+        }
         eofSince?.let { if (now - it >= 30_000 * MS) return TickResult(fatalReason = "eof_timeout") }
         val newlyRetired = mutableListOf<Int>()
+        val repairs = mutableListOf<Int>()
         for (lane in lanes) {
             if (lane.retired || lane.writing == null) continue
             val age = (now - lane.started) / MS
+            // A stalled 1 MiB write should not strand the other lanes. Replace
+            // one connection at a time and let spare senders carry the traffic.
+            if (repairable && !lane.replacing && age >= 1_200 && eofSince == null &&
+                lane.lastRepair?.let { now - it >= 3_000 * MS } != false &&
+                lastRepairRequest?.let { now - it >= 350 * MS } != false &&
+                lane.repairs < 16 && lanes.any { it !== lane && !it.retired && !it.replacing }) {
+                lane.replacing = true
+                lastRepairRequest = now
+                repairs.add(lane.index)
+                continue
+            }
             if (age >= 12_000) {
                 return TickResult(fatalReason = "write_timeout", retiredLanes = newlyRetired)
             }
-            if (supportsLaneIsolation && age >= 10_000) {
+            if (supportsLaneIsolation && !repairable && age >= 10_000) {
                 if (canRetire(lane) && now - lastAck < 1_000 * MS) {
                     retireLaneLocked(lane, now)
                     newlyRetired.add(lane.index)
@@ -602,15 +680,6 @@ internal class ConfirmedWindow(
                     if (ackRate > 0 && (backlogged || faster)) {
                         group.recentAckRate = maxOf(ackRate, group.recentAckRate * 31 / 32)
                     }
-                    // Sustained AIMD pacing: ramp gradually (+12 MiB/s per second)
-                    // instead of abruptly dropping paceRate to 0 and re-overflowing NCM.
-                    if (group.paceRate > 0L && now - group.lastPressure >= 2_000 * MS &&
-                        now - lastAck < 300 * MS && group.writeEwmaMs < 25) {
-                        group.paceRate += 6L
-                        if (group.paceRate >= 450L) {
-                            group.paceRate = 0L
-                        }
-                    }
                 }
                 if (now >= group.quietUntil && group.limit < group.aliveCount &&
                     (sample >= 4 * BLOCK || unsent.size >= group.limit)) {
@@ -621,7 +690,7 @@ internal class ConfirmedWindow(
             lastTick = now
         }
         if (unsent.isNotEmpty() || dispatched > confirmed) changed.signalAll()
-        TickResult(retiredLanes = newlyRetired)
+        TickResult(retiredLanes = newlyRetired, repairLanes = repairs)
     }
 
     private fun finishWindowWait(now: Long) {
@@ -661,7 +730,7 @@ internal class ConfirmedWindow(
         val groupsText = groups.joinToString(" ") {
             val paceUs = if (it.paceRate > 0) 1_000_000L / it.paceRate else 0L
             val drops = if (it.usb) ",dropSrc=${it.dropSource},txDrops=${it.observedDrops}" else ""
-            "${it.name}(act=${it.busy}/${it.limit}/${it.aliveCount}/${it.count},minKeep=${it.minKeep},wireMiBs=${it.rate / BLOCK},rtt=${it.ackEwmaMs}ms,paceUs=$paceUs,paceMiBs=${it.paceRate},ackRefMiBs=${it.recentAckRate}$drops,stalls=${it.stallCount},cut=${it.lastCutReason})"
+            "${it.name}(act=${it.busy}/${it.activeLimit}/${it.aliveCount}/${it.count},minKeep=${it.minKeep},wireMiBs=${it.rate / BLOCK},rtt=${it.ackEwmaMs}ms,paceUs=$paceUs,paceMiBs=${it.paceRate},ackRefMiBs=${it.recentAckRate}$drops,stalls=${it.stallCount},drain=${it.share.draining},cut=${it.lastCutReason})"
         }
         String.format(
             Locale.US,
@@ -691,6 +760,7 @@ internal class ConfirmedWindow(
 
     fun stop() = lock.withLock {
         finishWindowWait(clock())
+        groups.forEach { it.control?.leave(it, clock()) }
         running = false
         changed.signalAll()
     }

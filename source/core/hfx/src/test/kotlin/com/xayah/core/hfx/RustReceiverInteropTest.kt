@@ -157,7 +157,7 @@ class RustReceiverInteropTest {
                     val barrier = CyclicBarrier(count)
                     val jobs = workers.mapIndexed { index, worker ->
                         pool.submit {
-                            assertEquals(2, worker.negotiatedChannels().size)
+                            assertEquals(if (worker.supportsLiveRepair()) 8 else 2, worker.negotiatedChannels().size)
                             val bytes = Random(index + round * count).nextBytes(5 * FileBlock.BLOCK_SIZE + 31 + index)
                             val path = "$directory/${partitions[index]}.tar"
                             val target = File(root, path)
@@ -186,6 +186,69 @@ class RustReceiverInteropTest {
             } finally {
                 pool.shutdownNow()
                 workers.forEach { it.detach() }
+            }
+        }
+    }
+
+    @Test(timeout = 45_000)
+    fun singleArchiveCanUseRepairWithoutRequiringParallelBackup() {
+        val exe = System.getenv("HFX_TEST_EXE").orEmpty()
+        assumeTrue(exe.isNotBlank())
+        val root = temp.newFolder("single-repair")
+        val links = List(4) { ServerNetInterface("ncm0_${it + 1}", InetAddress.getByName("127.0.0.1"), null) }
+        withReceiver(exe, root, links) {
+            assertEquals(1, prepareArchiveWorkers(1, singleRepair = true))
+            val worker = if (canRepairUsbWorker()) openArchiveWorker(0, 1, 48) {} else this
+            try {
+                assertEquals(canRepairUsbWorker(), worker.supportsLiveRepair())
+                val bytes = Random(1024).nextBytes(4 * FileBlock.BLOCK_SIZE + 147)
+                worker.streamContinuousFromInputStream(bytes.inputStream(), "/single.tar", 42, true, { true to "" })
+                assertArrayEquals(bytes, File(root, "single.tar").readBytes())
+            } finally {
+                if (worker !== this) worker.detach()
+            }
+        }
+    }
+
+    @Test(timeout = 45_000)
+    fun twoLostUsbSocketsRebuildWithoutRestartingArchive() {
+        val exe = System.getenv("HFX_TEST_EXE").orEmpty()
+        assumeTrue(exe.isNotBlank())
+        val root = temp.newFolder("repair")
+        val links = List(6) { ServerNetInterface("ncm0_${it + 1}", InetAddress.getByName("127.0.0.1"), null) }
+        withReceiver(exe, root, links) {
+            assertEquals(2, prepareArchiveWorkers(2))
+            val worker = openArchiveWorker(0, 2, 40) {}
+            try {
+                assumeTrue("Peer lacks REPAIR1", worker.supportsLiveRepair())
+                val events = java.util.concurrent.ConcurrentLinkedQueue<String>()
+                val bytes = Random(827).nextBytes(24 * FileBlock.BLOCK_SIZE + 711)
+                val field = worker.javaClass.superclass.getDeclaredField("connections").apply { isAccessible = true }
+                val wires = (field.get(worker) as List<*>).take(2).map {
+                    it as top.weixiansen574.hybridfilexfer.core.TransferConnection
+                }
+                val input = object : ByteArrayInputStream(bytes) {
+                    var dropped = false
+                    override fun read(dst: ByteArray, off: Int, len: Int): Int {
+                        if (!dropped && pos >= 4 * FileBlock.BLOCK_SIZE) {
+                            dropped = true
+                            wires.forEach { it.close() }
+                        }
+                        return super.read(dst, off, len)
+                    }
+                }
+                worker.streamContinuousFromInputStream(
+                    input, "/user.tar", 42, true, { true to "" },
+                    onDiagnostics = { events.add(it) },
+                    reconnect = { error("Healthy lanes must keep running") },
+                )
+                assertEquals(events.toString(), 2, events.count { it.startsWith("state=lane_rebuilt") })
+                assertArrayEquals(bytes, File(root, "user.tar").readBytes())
+                val next = Random(97).nextBytes(2 * FileBlock.BLOCK_SIZE + 1)
+                worker.streamContinuousFromInputStream(next.inputStream(), "/data.tar", 43, true, { true to "" })
+                assertArrayEquals(next, File(root, "data.tar").readBytes())
+            } finally {
+                worker.detach()
             }
         }
     }

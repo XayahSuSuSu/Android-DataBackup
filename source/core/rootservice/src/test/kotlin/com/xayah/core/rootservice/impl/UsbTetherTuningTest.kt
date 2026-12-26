@@ -17,6 +17,26 @@ class UsbTetherTuningTest {
     }
 
     @Test
+    fun optionalGuardRestoresLatestOemBaselineAndHonorsCooldown() {
+        var now = 0L
+        val scale = setting("proc/sys/vm/watermark_scale_factor", "10")
+        val tuning = UsbTetherTuning(dir.root, { now }) { false }
+        assertTrue(tuning.acquire(aggressive = true))
+        scale.writeText("45")
+        now = 29_999
+        tuning.maybeRefreshGuard(0, 300)
+        assertEquals("45", scale.readText())
+        now++
+        tuning.maybeRefreshGuard(0, 0)
+        tuning.maybeRefreshGuard(80, 300)
+        assertEquals("45", scale.readText())
+        tuning.maybeRefreshGuard(0, 300)
+        assertEquals("200", scale.readText())
+        assertTrue(tuning.release())
+        assertEquals("45", scale.readText())
+    }
+
+    @Test
     fun sharedTransfersCompactOnceAndRestoreOnlyOnLastRelease() {
         val free = setting("proc/sys/vm/min_free_kbytes", "11584")
         val scale = setting("proc/sys/vm/watermark_scale_factor", "10")

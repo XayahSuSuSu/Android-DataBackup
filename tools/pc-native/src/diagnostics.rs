@@ -134,6 +134,7 @@ fn safe_event(msg: &str) -> bool {
             parts.next(),
             Some(
                 "state=start"
+                    | "state=lane_rebuilt"
                     | "state=ready"
                     | "state=disconnected"
                     | "state=sample"
@@ -152,6 +153,7 @@ fn safe_event(msg: &str) -> bool {
             return false;
         };
         match name {
+            "lane" => value.parse::<usize>().is_ok_and(|lane| lane < 32),
             "partition" => value == "other" || PARTITIONS.contains(&value),
             "slot" | "width" => matches!(value, "1" | "2" | "3" | "4"),
             "channels" | "written" | "received" | "duplicates" | "resumes" | "lane_drops"

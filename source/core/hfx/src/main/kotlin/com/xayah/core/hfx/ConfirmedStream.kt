@@ -26,12 +26,35 @@ internal class StreamPeer(
     val configuredSocketBufferBytes: Int = 4 * 1024 * 1024,
     val supportsLaneIsolation: Boolean = false,
     val maxWindowBlocks: Int = 128,
+    val usbLaneBudget: Int = 0,
+    val repair: ((Int) -> SocketChannel)? = null,
+    val onRepair: (Int, TransferConnection, SocketChannel) -> Unit = { _, _, _ -> },
     val negotiatedCounts: Map<String, Int> = emptyMap(),
     val onSendBufferChanged: (Int, Int) -> Unit = { _, _ -> },
 ) {
+    private val live = java.util.concurrent.atomic.AtomicReferenceArray(lanes.toTypedArray())
+    private val closed = AtomicBoolean()
+
+    fun closeLane(index: Int) = runCatching { live.get(index).close() }
+
+    fun replace(index: Int): Pair<TransferConnection, SocketChannel> {
+        val socket = checkNotNull(repair)(index)
+        try {
+            val conn = TransferConnection(lanes[index].iName, DataByteChannel(socket))
+            live.set(index, conn)
+            if (closed.get()) throw IOException("归档已关闭")
+            onRepair(index, conn, socket)
+            return conn to socket
+        } catch (e: Throwable) {
+            socket.close()
+            throw e
+        }
+    }
+
     fun close() {
+        closed.set(true)
         runCatching { control.close() }
-        lanes.forEach { runCatching { it.close() } }
+        lanes.indices.forEach { closeLane(it) }
     }
 }
 
@@ -46,9 +69,10 @@ internal class ConfirmedStream(
     private val diagnostic: ((String) -> Unit)?,
     private val checkActive: (() -> Unit)?,
     private val usbDrops: (() -> UsbDropSample?)?,
+    usbLinks: UsbLinks = UsbLinks(),
 ) {
     private val id = UUID.randomUUID().toString()
-    private val window = ConfirmedWindow(pool, pool.size)
+    private val window = ConfirmedWindow(pool, pool.size, usbLinks)
     fun lastRetiredLanes(): Set<Int> = window.retiredLaneIndices()
     private val cancelled = AtomicBoolean()
     private val sourceError = AtomicReference<Throwable?>()
@@ -261,9 +285,13 @@ internal class ConfirmedStream(
                     } else {
                         window.tick()
                     }
+                    for (idx in tick.repairLanes) {
+                        log("state=lane_repairing lane=${peer.lanes[idx].iName} reason=write_stall")
+                        peer.closeLane(idx)
+                    }
                     for (idx in tick.retiredLanes) {
                         val name = peer.lanes.getOrNull(idx)?.iName ?: idx.toString()
-                        runCatching { peer.lanes.getOrNull(idx)?.close() }
+                        peer.closeLane(idx)
                         log("state=lane_isolated lane=$name")
                     }
                     if (tick.fatalReason != null) {
@@ -300,11 +328,13 @@ internal class ConfirmedStream(
                 laneIsolation = peer.supportsLaneIsolation,
                 maxWindowBlocks = peer.maxWindowBlocks,
                 negotiatedCounts = peer.negotiatedCounts,
+                usbLaneBudget = peer.usbLaneBudget,
+                repairable = peer.repair != null,
             )
             deadline.set(Long.MAX_VALUE)
             log(
                 "mode=${if (peer.supportsLaneIsolation) "hfx3" else "hfx2"} " +
-                    "startBytes=$prefix resumed=$started lanes=${peer.lanes.size} maxWin=${peer.maxWindowBlocks}"
+                    "startBytes=$prefix resumed=$started lanes=${peer.lanes.size} maxWin=${peer.maxWindowBlocks} usbBudget=${peer.usbLaneBudget}"
             )
             if (!started) {
                 started = true
@@ -313,11 +343,26 @@ internal class ConfirmedStream(
             for ((index, conn) in peer.lanes.withIndex()) {
                 val worker = Thread({
                     try {
-                        send(index, conn, peer)
+                        var active = conn
+                        var socket = peer.rawSockets.getOrNull(index)
+                        while (!done.get()) {
+                            try {
+                                send(index, active, peer, socket)
+                                break
+                            } catch (e: IOException) {
+                                if (done.get() || peer.repair == null || !window.beginRepair(index)) throw e
+                                peer.closeLane(index)
+                                val replacement = peer.replace(index)
+                                active = replacement.first
+                                socket = replacement.second
+                                window.finishRepair(index)
+                                log("state=lane_rebuilt lane=${conn.iName}")
+                            }
+                        }
                     } catch (e: Throwable) {
                         if (done.get() || failure.get() != null || window.isLaneRetired(index)) {
                             // Teardown closes all sockets. These are not new lane failures.
-                        } else if (e is IOException && window.tryRetireFailedLane(index)) {
+                        } else if (peer.repair == null && e is IOException && window.tryRetireFailedLane(index)) {
                             runCatching { conn.close() }
                             log("state=lane_isolated lane=${conn.iName} reason=io")
                         } else {
@@ -355,12 +400,12 @@ internal class ConfirmedStream(
         failure.get()?.let { throw it }
     }
 
-    private fun send(index: Int, conn: TransferConnection, peer: StreamPeer) {
+    private fun send(index: Int, conn: TransferConnection, peer: StreamPeer, rawSocket: SocketChannel?) {
         val crc = CRC32()
         val header = ByteBuffer.allocateDirect(18)
         val parts = arrayOf(header, header)
-        val rawSocket = peer.rawSockets.getOrNull(index)
-        var currentSndBuf = peer.initialSendBufs.getOrElse(index) { peer.configuredSocketBufferBytes }
+        var currentSndBuf = if (conn !== peer.lanes[index]) 1024 * 1024
+            else peer.initialSendBufs.getOrElse(index) { peer.configuredSocketBufferBytes }
         var lastBufCheckNs = System.nanoTime()
         while (true) {
             val frame = window.take(index) ?: break

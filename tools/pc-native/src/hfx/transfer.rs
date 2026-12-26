@@ -251,6 +251,7 @@ impl Ranges {
 
 pub(super) struct Channels {
     pub(super) sockets: Vec<TcpStream>,
+    pub(super) replacements: Vec<std::sync::mpsc::Receiver<TcpStream>>,
     pub(super) archive_count: usize,
     buffers: Vec<Vec<u8>>,
     // Reuse a small working set between archives on the same connection.
@@ -274,6 +275,7 @@ impl Channels {
         Self {
             sockets,
             archive_count: 1,
+            replacements: Vec::new(),
             buffers,
             recycle: Vec::new(),
             batch: Vec::new(),

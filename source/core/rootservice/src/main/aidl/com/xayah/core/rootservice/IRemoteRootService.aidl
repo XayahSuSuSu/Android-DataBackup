@@ -59,4 +59,5 @@ interface IRemoteRootService {
     boolean setUsbTetherMemoryGuard(boolean enable);
     boolean setUsbTetherMemoryGuardEx(boolean enable, boolean aggressive);
     String getUsbTetherDiagnostics();
+    String getUsbLinkCounters();
 }

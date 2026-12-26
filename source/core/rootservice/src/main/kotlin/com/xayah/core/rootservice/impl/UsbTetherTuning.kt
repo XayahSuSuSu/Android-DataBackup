@@ -1,11 +1,11 @@
 package com.xayah.core.rootservice.impl
 
-import android.os.SystemClock
 import java.io.File
 
 /** Changes are owned by one root service and shared by its active transfers. */
 internal class UsbTetherTuning(
     private val root: File = File("/"),
+    private val elapsedMs: () -> Long = { System.nanoTime() / 1_000_000L },
     private val shell: (String) -> Boolean,
 ) {
     // Never lower an OEM's higher setting. Restore only a value we actually
@@ -33,11 +33,13 @@ internal class UsbTetherTuning(
                 lastAfter = read()
                 return false
             }
-            if (original == null) original = value
+            // On a bounded re-apply, restore the last OEM value we replaced.
+            // A third party may have selected a new baseline since acquisition.
+            original = value
             val after = read()
             lastAfter = after
             externalModified = (after != target)
-            return after != null
+            return after == target
         }
 
         fun checkExternal(): Int? {
@@ -115,7 +117,7 @@ internal class UsbTetherTuning(
         if (aggressive) aggressiveGuard = true
         if (users == 0) {
             reapplyCount = 0
-            lastReapplyMs = SystemClock.elapsedRealtime()
+            lastReapplyMs = elapsedMs()
             val freeOk = minFree.raise()
             val scaleOk = watermark.raise()
             if (!freeOk && !scaleOk) return false
@@ -145,7 +147,7 @@ internal class UsbTetherTuning(
         val curWm = watermark.checkExternal()
         minFree.checkExternal()
         if (!aggressiveGuard || curWm == null || curWm >= 200 || reapplyCount >= 10) return
-        val now = SystemClock.elapsedRealtime()
+        val now = elapsedMs()
         if (now - lastReapplyMs < 30_000L) return
         val memoryPressure = (order4plus != null && order4plus < 32L)
         val dropPressure = (usbDropDelta != null && usbDropDelta > 0L)

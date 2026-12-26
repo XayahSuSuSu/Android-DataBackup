@@ -998,6 +998,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         return ok
     }
 
+    override fun getUsbLinkCounters(): String = UsbTetherDiagnostics.linkCounters()
+
     override fun getUsbTetherDiagnostics(): String {
         val snap = UsbTetherDiagnostics.snapshotEx()
         tetherTuning.maybeRefreshGuard(snap.order4plus, snap.usbDropDelta)

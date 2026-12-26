@@ -70,7 +70,33 @@ class HybridXferNewLinkClientImpl(
     private val diagnosticsBusy = AtomicBoolean()
     private val dropCounter = Regex("""(\S+)\(tx_dropped=(\d+)""")
     @Volatile private var sampledDrops: UsbDropSample? = null
+    private val pollingDrops = AtomicBoolean()
+    private val highOrderCounter = Regex("""order4plus=(\d+)""")
     private var lastSampleNs: Long? = null
+
+    // A single asynchronous Binder poll serves all archives when SELinux
+    // prevents direct sysfs reads. Never block a transport watchdog on root.
+    private fun usbSample(): UsbDropSample? {
+        val cached = sampledDrops
+        val now = System.nanoTime()
+        if (cached != null && now - cached.sampledAtNs < 850_000_000L) return cached
+        if (!pollingDrops.compareAndSet(false, true)) return cached
+        runCatching {
+            Dispatchers.IO.asExecutor().execute {
+                try {
+                    val raw = RemoteRootService.current()?.usbLinkCounters().orEmpty()
+                    val counters = dropCounter.findAll(raw).mapNotNull { m ->
+                        m.groupValues[2].toLongOrNull()?.let { m.groupValues[1] to it }
+                    }.toMap()
+                    val higher = highOrderCounter.find(raw)?.groupValues?.get(1)?.toLongOrNull()
+                    sampledDrops = UsbDropSample(now, counters, higher != null && higher < 32)
+                } finally {
+                    pollingDrops.set(false)
+                }
+            }
+        }.onFailure { pollingDrops.set(false) }
+        return cached
+    }
 
     private fun diagnostics(message: String) {
         val sample = message.startsWith("speed=")
@@ -92,17 +118,7 @@ class HybridXferNewLinkClientImpl(
             Dispatchers.IO.asExecutor().execute {
                 try {
                     val line = if (sample) {
-                        // Timestamp before Binder so a delayed reply cannot supersede a newer local read.
-                        val sampledAt = System.nanoTime()
                         val snapshot = runCatching { RemoteRootService.current()?.usbTetherDiagnostics() }.getOrNull()
-                        val counters = snapshot?.let { stats ->
-                            dropCounter.findAll(stats).mapNotNull { match ->
-                                match.groupValues[2].toLongOrNull()?.let { match.groupValues[1] to it }
-                            }.toMap()
-                        }
-                        if (!counters.isNullOrEmpty()) {
-                            sampledDrops = UsbDropSample(sampledAt, counters)
-                        }
                         "$message ${snapshot ?: "kernelStats=na"}"
                     } else message
                     runCatching {
@@ -166,8 +182,10 @@ class HybridXferNewLinkClientImpl(
     override fun prepareArchiveWorkers(): Int = synchronized(lifecycle) {
         archivePool?.let { return it.count }
         check(!streamRunning && !disconnectRequested)
-        val count = requireEngine().prepareArchiveWorkers(extra.archiveConcurrency())
-        if (count > 1) archivePool = ArchivePool(count)
+        val current = requireEngine()
+        val singleRepair = extra.continuousStream && extra.inlineCrc32 && current.canRepairUsbWorker()
+        val count = current.prepareArchiveWorkers(extra.archiveConcurrency(), singleRepair)
+        if (count > 1 || singleRepair) archivePool = ArchivePool(count)
         log { "Packing mode=${extra.effectivePackingMode()} requested=${extra.parallelArchives} concurrent=$count prefetchPerArchive=${if (enableNativeFastTar) nativeTarPrefetchThreads else 0}" }
         count
     }
@@ -643,7 +661,7 @@ class HybridXferNewLinkClientImpl(
                     onDiagnostics = { diagnostics("$it slot=${slot + 1}") },
                     reconnect = { pool.open(slot, resume = true, active) },
                     checkActive = active,
-                    usbDrops = { sampledDrops },
+                    usbDrops = ::usbSample,
                 )
             } finally {
                 if (slot != null) {
@@ -680,7 +698,7 @@ class HybridXferNewLinkClientImpl(
                     openConnection(deferBuffers = true, checkActive = active)
                 },
                 checkActive = active,
-                usbDrops = { sampledDrops },
+                usbDrops = ::usbSample,
             )
         } finally {
             // All engine-owned stream work has finished or failed. The next
