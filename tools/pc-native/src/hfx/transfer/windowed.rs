@@ -1,9 +1,10 @@
-//! HFX2 (op 26). Socket readers only parse and validate frames. One writer
+//! HFX2/HFX3 (ops 26/27). Socket readers only parse and validate frames. One writer
 //! owns the temporary file, all protocol replies and the cumulative checkpoint.
 use super::*;
 use std::{
     collections::VecDeque,
     fmt, io,
+    os::windows::ffi::OsStrExt,
     sync::mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
 };
 use windows_sys::Win32::Networking::WinSock::{select, FD_SET, TIMEVAL};
@@ -12,6 +13,30 @@ const WINDOW_HFX2: u64 = 128 * BLOCK as u64;
 const WINDOW_HFX3: u64 = 192 * BLOCK as u64;
 const RECENT_BLOCKS: usize = 32;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+
+fn available_mib(temp: &Path) -> Option<u64> {
+    let dir: Vec<u16> = temp.parent()?.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // SAFETY: dir is NUL-terminated and free remains writable for the call.
+    let ok = unsafe {
+        windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW(
+            dir.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut(),
+        )
+    };
+    (ok != 0).then_some(free / BLOCK as u64)
+}
+
+// Only controlled labels and OS codes go to the permanent diagnostic log.
+// Peer error messages can contain filenames and must stay out of it.
+fn report_error(session: &Session, stage: &str, error: &anyhow::Error) {
+    let code = error.downcast_ref::<io::Error>()
+        .or_else(|| error.downcast_ref::<LinkLost>().map(|e| &e.0))
+        .and_then(io::Error::raw_os_error).unwrap_or(0);
+    session.diagnostic(&format!("stream state=error stage={stage} os_error={code}"));
+    if matches!(code, 39 | 112) {
+        session.status("备份目标盘空间不足，本次归档未完成。请释放空间或更换目标盘。");
+    }
+}
 
 // Only transport failures can be resumed. In particular a disk error and a
 // socket error can have identical io::ErrorKind values on Windows.
@@ -235,6 +260,9 @@ struct Metrics {
     readback_ns: u64,
     lane_drops: u64,
     commit_ms: Option<f64>,
+    free_mib: Option<u64>,
+    warned_low_space: bool,
+    failure_stage: &'static str,
     last: Instant,
     last_bytes: u64,
 }
@@ -251,6 +279,20 @@ impl Metrics {
     }
 
     fn log(&mut self, session: &Session, stream: &PausedStream, state: &str) {
+        if state == "sample" && self.last.elapsed() < SAMPLE_INTERVAL {
+            return;
+        }
+        // Query the actual staging volume, including mount points and quotas.
+        // Compressed size is unknown. Warn without rejecting a fitting archive.
+        if matches!(state, "start" | "sample" | "failed") {
+            self.free_mib = available_mib(&stream.stage.temp);
+            if let Some(free) = self.free_mib {
+                if !self.warned_low_space && free < 8192 && self.received >= 128 * BLOCK as u64 {
+                    session.status(format!("备份目标盘仅剩 {free} MiB 可用，请注意剩余空间。"));
+                    self.warned_low_space = true;
+                }
+            }
+        }
         self.report(
             session,
             stream.stage.position,
@@ -269,16 +311,16 @@ impl Metrics {
         state: &str,
     ) {
         let elapsed = self.last.elapsed();
-        if state == "sample" && elapsed < SAMPLE_INTERVAL {
-            return;
-        }
         let rate = (self.received - self.last_bytes) as f64
             / BLOCK as f64
             / elapsed.as_secs_f64().max(0.000001);
-        let commit_part = self
+        let mut commit_part = self
             .commit_ms
             .map(|ms| format!(" commit_ms={ms:.2}"))
             .unwrap_or_default();
+        if let Some(free) = self.free_mib {
+            commit_part.push_str(&format!(" free_mib={free}"));
+        }
         session.diagnostic(&format!(
             "stream state={state} channels={} written={} received={} rate_mib_s={rate:.1} max_write_ms={:.2} peak_write_ms={:.2} write_ms={:.2} wait_ms={:.2} ack_ms={:.2} readback_cnt={} readback_ms={:.2} lane_drops={} backlog_mib={:.2} peak_backlog_mib={:.2} duplicates={} resumes={}{commit_part}",
             self.channels,
@@ -338,9 +380,10 @@ impl Window<'_> {
             } else {
                 let rb_start = Instant::now();
                 let file = stream.stage.file.as_mut().unwrap();
-                file.seek(SeekFrom::Start(offset))?;
-                file.read_exact(&mut self.batch[..BLOCK])?;
-                file.seek(SeekFrom::Start(stream.prefix))?;
+                file.seek(SeekFrom::Start(offset))
+                    .and_then(|_| file.read_exact(&mut self.batch[..BLOCK]))
+                    .and_then(|_| file.seek(SeekFrom::Start(stream.prefix)))
+                    .inspect_err(|_| self.metrics.failure_stage = "readback")?;
                 self.metrics.readback_cnt += 1;
                 self.metrics.readback_ns += rb_start.elapsed().as_nanos() as u64;
                 ensure!(
@@ -404,7 +447,8 @@ impl Window<'_> {
                 &mut self.batch[..bytes]
             };
             let before = Instant::now();
-            stream.stage.write_at(start, data)?;
+            stream.stage.write_at(start, data)
+                .inspect_err(|_| self.metrics.failure_stage = "write")?;
             let spent = before.elapsed();
             self.metrics.write_ns += spent.as_nanos() as u64;
             self.metrics.interval_max_write = self.metrics.interval_max_write.max(spent);
@@ -481,7 +525,10 @@ impl Window<'_> {
                         }
                         return Err(err);
                     }
-                    Incoming::Fatal(err) => return Err(err),
+                    Incoming::Fatal(err) => {
+                        self.metrics.failure_stage = "frame";
+                        return Err(err);
+                    }
                 }
             }
             self.flush_prefix(stream, ct)?;
@@ -504,7 +551,8 @@ impl Window<'_> {
             let bytes = aligned(&mut frame.raw, BLOCK);
             bytes[len..padded].fill(0);
             let before = Instant::now();
-            stream.stage.write_at(tail, &bytes[..padded])?;
+            stream.stage.write_at(tail, &bytes[..padded])
+                .inspect_err(|_| self.metrics.failure_stage = "tail_write")?;
             let spent = before.elapsed();
             self.metrics.write_ns += spent.as_nanos() as u64;
             self.metrics.interval_max_write = self.metrics.interval_max_write.max(spent);
@@ -550,7 +598,10 @@ impl Channels {
         })();
         let mut stream = match opened {
             Ok(stream) => stream,
-            Err(e) => return failure(ct, &e, false),
+            Err(e) => {
+                report_error(session, "open", &e);
+                return failure(ct, &e, false);
+            }
         };
         session.status(format!(
             "连续接收 · {} · 起点 {}",
@@ -572,11 +623,21 @@ impl Channels {
             readback_ns: 0,
             lane_drops: 0,
             commit_ms: None,
+            free_mib: None,
+            warned_low_space: false,
+            failure_stage: "validation",
             last: Instant::now(),
             last_bytes: stream.prefix,
         };
         metrics.log(session, &stream, "start");
+        if let Some(free) = metrics.free_mib {
+            if free < 8192 {
+                session.status(format!("当前备份目标盘可用空间不足 8 GiB（剩余 {free} MiB）。"));
+                metrics.warned_low_space = true;
+            }
+        }
         if let Err(e) = event(ct, 1, stream.prefix) {
+            report_error(session, "transport", &e);
             stream.pause(session);
             return Err(e);
         }
@@ -616,8 +677,10 @@ impl Channels {
             let result = window.receive(&mut stream, ct, rx);
             if let Err(e) = &result {
                 if e.is::<LinkLost>() {
+                    report_error(session, "transport", e);
                     let _ = ct.shutdown(Shutdown::Both);
                 } else {
+                    report_error(session, window.metrics.failure_stage, e);
                     let _ = failure(ct, e, false);
                 }
                 for socket in sockets {
@@ -666,12 +729,13 @@ impl Channels {
             Ok([1]) => true,
             Ok(_) => bail!("无效的归档提交决定"),
             Err(err) => {
+                report_error(session, "transport", &err);
                 metrics.log(session, &stream, "paused");
                 stream.pause(session);
                 return Err(err);
             }
         };
-        let reported = ct.long()?;
+        let reported = ct.long().inspect_err(|e| report_error(session, "transport", e))?;
         if !pack_ok {
             session.status(format!("手机打包失败 · {}", ct.utf()?));
             ct.set_read_timeout(None)?;
@@ -707,7 +771,10 @@ impl Channels {
                 ct.write_all(&[1])?;
                 Ok(())
             }
-            Err(e) => failure(ct, &e, false),
+            Err(e) => {
+                report_error(session, "commit", &e);
+                failure(ct, &e, false)
+            }
         }
     }
 }

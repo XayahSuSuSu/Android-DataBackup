@@ -89,6 +89,7 @@ class HFXServerEngine(
     private var serverSocketChannel: ServerSocketChannel? = null
     private class DataSocket(val channel: SocketChannel, var sendBuffer: Int)
     private val dataSockets = mutableListOf<DataSocket>()
+    private var negotiatedCounts: Map<String, Int> = emptyMap()
     private var supportsConfirmedStream = false
     private var supportsLaneIsolation = false
     private var negotiatedWindowCap = 128
@@ -255,6 +256,7 @@ class HFXServerEngine(
                     linkProfile == HfxLinkProfile.NEW_LINK_NCM &&
                     (capWord == 0x48465833 || rootTag.contains("#HFX3"))
                 negotiatedWindowCap = if (supportsLaneIsolation) 192 else 128
+                negotiatedCounts = conns.groupingBy { channelLinkGroup(it.iName) }.eachCount()
                 waitingControl.set(null)
                 checkActive?.invoke()
                 if (!timeout.cancel()) throw IOException("电脑接收端握手超时")
@@ -565,9 +567,9 @@ class HFXServerEngine(
             else -> 512 * 1024
         }
         runCatching { sc.setOption(StandardSocketOptions.TCP_NODELAY, true) }
-        runCatching { sc.setOption(StandardSocketOptions.SO_SNDBUF, sndBytes) }
+        val applied = runCatching { sc.setOption(StandardSocketOptions.SO_SNDBUF, sndBytes) }.isSuccess
         runCatching { sc.setOption(StandardSocketOptions.SO_RCVBUF, rcvBytes) }
-        return sndBytes
+        return if (applied) sndBytes else 0
     }
 
     @JvmOverloads
@@ -880,11 +882,14 @@ class HFXServerEngine(
         fun HFXServerEngine.peer(): StreamPeer {
             ensureConnected()
             if (!supportsConfirmedStream) throw StreamProtocolError("重连后的电脑端不支持连续流续传")
+            val sockets = dataSockets.toList()
             return StreamPeer(
                 control = ctChannel!!,
                 lanes = connections!!.toList(),
-                rawSockets = dataSockets.map { it.channel },
-                initialSendBufs = dataSockets.map { it.sendBuffer }.toIntArray(),
+                rawSockets = sockets.map { it.channel },
+                initialSendBufs = sockets.map { it.sendBuffer }.toIntArray(),
+                onSendBufferChanged = { index, bytes -> sockets[index].sendBuffer = bytes },
+                negotiatedCounts = negotiatedCounts,
                 configuredSocketBufferBytes = configuredSocketBufferBytes,
                 supportsLaneIsolation = supportsLaneIsolation,
                 maxWindowBlocks = negotiatedWindowCap,
@@ -985,6 +990,7 @@ class HFXServerEngine(
         connections?.forEach { runCatching { it.close() } }
         connections = null
         dataSockets.clear()
+        negotiatedCounts = emptyMap()
     }
 
     private fun forceCloseLocked() {

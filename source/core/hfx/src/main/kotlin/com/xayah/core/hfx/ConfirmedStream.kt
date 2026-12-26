@@ -26,6 +26,8 @@ internal class StreamPeer(
     val configuredSocketBufferBytes: Int = 4 * 1024 * 1024,
     val supportsLaneIsolation: Boolean = false,
     val maxWindowBlocks: Int = 128,
+    val negotiatedCounts: Map<String, Int> = emptyMap(),
+    val onSendBufferChanged: (Int, Int) -> Unit = { _, _ -> },
 ) {
     fun close() {
         runCatching { control.close() }
@@ -52,6 +54,7 @@ internal class ConfirmedStream(
     private val sourceError = AtomicReference<Throwable?>()
     private val current = AtomicReference<StreamPeer?>()
     private val lastSpeed = AtomicLong()
+    private val fastDropSeq = AtomicLong(1_000_000L)
     private val reader = Thread(::readSource, "HFX_pack")
     private var started = false
     private var finalReceived = false
@@ -65,6 +68,7 @@ internal class ConfirmedStream(
         var reconnects = 0
         var noProgress = 0
         var previous = 0L
+        val recentFailures = ArrayDeque<Long>()
         var needConnection = false
         try {
             while (true) {
@@ -83,20 +87,25 @@ internal class ConfirmedStream(
                     sourceError.get()?.let { throw it }
                     if (e is StreamProtocolError || finalReceived || reconnect == null) throw e
                     val position = window.confirmed
-                    if (position > previous) noProgress = 1 else noProgress++
-                    if (reconnects >= 6 || noProgress > 2) {
-                        throw IOException("连续流多次重连仍未恢复，已停止传输", e)
+                    val now = System.nanoTime()
+                    while (recentFailures.isNotEmpty() && now - recentFailures.first() >= 60_000_000_000L) {
+                        recentFailures.removeFirst()
                     }
+                    noProgress = if (position > previous) 0 else noProgress + 1
+                    if (noProgress >= 3 || recentFailures.size >= 8) {
+                        log("state=reconnect_limit ackBytes=$position noProgress=$noProgress recent=${recentFailures.size}")
+                        throw IOException("连续流重连无进展或一分钟内重连过于频繁，已停止传输", e)
+                    }
+                    recentFailures.addLast(now)
                     previous = position
                     reconnects++
-                    log("state=reconnecting attempt=$reconnects ackBytes=$position")
+                    log("state=reconnecting attempt=$reconnects ackBytes=$position noProgress=$noProgress recent=${recentFailures.size}")
                     current.set(null)
                     needConnection = true
-                    if (noProgress > 1) {
-                        repeat(5) {
-                            checkActive?.invoke()
-                            Thread.sleep(100L)
-                        }
+                    val backoff = maxOf(noProgress * 3, (recentFailures.size - 3) * 2)
+                    repeat(backoff) {
+                        checkActive?.invoke()
+                        Thread.sleep(100L)
                     }
                 }
             }
@@ -191,6 +200,7 @@ internal class ConfirmedStream(
                     if (n == 0 || cancelled.get()) break
                     window.offer(data, n)
                     retained = true
+                    if (n < data.capacity()) break
                 } finally {
                     if (!retained) pool.add(data)
                 }
@@ -205,19 +215,42 @@ internal class ConfirmedStream(
         }
     }
 
+    private fun pollUsbDrops(usbIfaces: List<String>): UsbDropSample? {
+        if (usbIfaces.isNotEmpty()) {
+            var sum = 0L
+            var any = false
+            for (iface in usbIfaces) {
+                val value = runCatching {
+                    java.io.File("/sys/class/net/$iface/statistics/tx_dropped")
+                        .readText().trim().toLong()
+                }.getOrNull()
+                if (value != null) {
+                    sum += value
+                    any = true
+                }
+            }
+            if (any) return UsbDropSample(fastDropSeq.incrementAndGet(), sum)
+        }
+        return usbDrops?.invoke()
+    }
+
     private fun attempt(peer: StreamPeer) {
         val ct = peer.control
         val failure = AtomicReference<Throwable?>()
         val done = AtomicBoolean()
         val deadline = AtomicLong(System.nanoTime() + 30_000_000_000L)
         val workers = ArrayList<Thread>(peer.lanes.size + 1)
+        val usbIfaces = peer.lanes.map { channelLinkGroup(it.iName) }
+            .filter { NewLinkChannelResolver.isUsbTetherInterface(it) }
+            .distinct()
         fun fail(error: Throwable) {
             if (!done.get() && failure.compareAndSet(null, error)) {
-                peer.close()
                 window.stop()
+                peer.close()
             }
         }
         val monitor = Thread({
+            var lastFastDropNs = 0L
             try {
                 while (!done.get()) {
                     Thread.sleep(100)
@@ -229,7 +262,13 @@ internal class ConfirmedStream(
                         fail(IOException("电脑或传输通道长时间无响应 (response_timeout)"))
                         break
                     }
-                    val tick = window.tick(usbDrops?.invoke())
+                    val dropSample = if (now - lastFastDropNs >= 1_000_000_000L) {
+                        lastFastDropNs = now
+                        pollUsbDrops(usbIfaces)
+                    } else {
+                        usbDrops?.invoke()
+                    }
+                    val tick = window.tick(dropSample)
                     for (idx in tick.retiredLanes) {
                         val name = peer.lanes.getOrNull(idx)?.iName ?: idx.toString()
                         runCatching { peer.lanes.getOrNull(idx)?.close() }
@@ -268,6 +307,7 @@ internal class ConfirmedStream(
                 prefix = prefix,
                 laneIsolation = peer.supportsLaneIsolation,
                 maxWindowBlocks = peer.maxWindowBlocks,
+                negotiatedCounts = peer.negotiatedCounts,
             )
             deadline.set(Long.MAX_VALUE)
             log(
@@ -283,7 +323,9 @@ internal class ConfirmedStream(
                     try {
                         send(index, conn, peer)
                     } catch (e: Throwable) {
-                        if (window.isLaneRetired(index) || window.tryRetireFailedLane(index)) {
+                        if (done.get() || failure.get() != null || window.isLaneRetired(index)) {
+                            // Teardown closes all sockets. These are not new lane failures.
+                        } else if (e is IOException && window.tryRetireFailedLane(index)) {
                             runCatching { conn.close() }
                             log("state=lane_isolated lane=${conn.iName} reason=io")
                         } else {
@@ -366,12 +408,13 @@ internal class ConfirmedStream(
                         runCatching {
                             rawSocket.setOption(StandardSocketOptions.SO_SNDBUF, rec)
                             currentSndBuf = rec
+                            peer.onSendBufferChanged(index, rec)
                         }
                     }
                 }
             }
         }
-        if (!window.isLaneRetired(index)) {
+        if (window.shouldSendEof(index)) {
             conn.channel.writeShort(TransferIdentifiers.EOF.toInt())
         }
     }

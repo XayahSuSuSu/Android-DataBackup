@@ -124,6 +124,7 @@ fn safe_event(msg: &str) -> bool {
                     | "state=sample"
                     | "state=paused"
                     | "state=failed"
+                    | "state=error"
                     | "state=complete"
                     | "state=aborted"
             )
@@ -137,7 +138,9 @@ fn safe_event(msg: &str) -> bool {
         };
         match name {
             "channels" | "written" | "received" | "duplicates" | "resumes" | "lane_drops"
-            | "readback_cnt" => value.parse::<u64>().is_ok(),
+            | "readback_cnt" | "free_mib" => value.parse::<u64>().is_ok(),
+            "stage" => matches!(value, "open" | "frame" | "transport" | "validation" | "write" | "tail_write" | "commit" | "readback"),
+            "os_error" => value.parse::<i32>().is_ok(),
             "rate_mib_s" | "max_write_ms" | "peak_write_ms" | "write_ms" | "wait_ms"
             | "ack_ms" | "readback_ms" | "commit_ms" | "backlog_mib" | "peak_backlog_mib" => {
                 value

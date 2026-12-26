@@ -401,23 +401,124 @@ struct App {
     ports: [String; 2],
     closing: bool,
 }
+fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
+        .or_else(|| std::env::current_dir().ok())
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
+        .unwrap_or_default()
+}
+
+fn prefs_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .map(|p| p.with_file_name("DataBackup-settings.ini"))
+}
+
+fn load_prefs(roots: &mut [String; 2], ports: &mut [String; 2]) -> Option<String> {
+    let path = prefs_path()?;
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if paths::is_link(&meta) || !meta.is_file() || meta.len() > 65536 {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let mut host = None;
+    for line in text.lines() {
+        let Some((key, raw)) = line.split_once('=') else {
+            continue;
+        };
+        let value = raw.trim();
+        if value.is_empty() {
+            continue;
+        }
+        match key.trim() {
+            "host" => host = Some(value.to_owned()),
+            "backup_root" => roots[0] = value.to_owned(),
+            "browse_root" => roots[1] = value.to_owned(),
+            "backup_port" => {
+                if value.parse::<u16>().is_ok_and(|p| p > 0) {
+                    ports[0] = value.to_owned();
+                }
+            }
+            "browse_port" => {
+                if value.parse::<u16>().is_ok_and(|p| p > 0) {
+                    ports[1] = value.to_owned();
+                }
+            }
+            _ => (),
+        }
+    }
+    host
+}
+
+fn write_prefs(host: &str, roots: &[String; 2], ports: &[String; 2]) {
+    let Some(path) = prefs_path() else { return };
+    if let Ok(meta) = std::fs::symlink_metadata(&path) {
+        if paths::is_link(&meta) {
+            return;
+        }
+    }
+    let clean = |s: &str| s.replace(['\r', '\n', '\0'], "");
+    let body = format!(
+        "host={}\nbackup_root={}\nbrowse_root={}\nbackup_port={}\nbrowse_port={}\n",
+        clean(host.trim()),
+        clean(roots[0].trim()),
+        clean(roots[1].trim()),
+        clean(ports[0].trim()),
+        clean(ports[1].trim()),
+    );
+    let tmp = path.with_extension("ini.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::write(&path, format!(
+                "host={}\nbackup_root={}\nbrowse_root={}\nbackup_port={}\nbrowse_port={}\n",
+                clean(host.trim()),
+                clean(roots[0].trim()),
+                clean(roots[1].trim()),
+                clean(ports[0].trim()),
+                clean(ports[1].trim()),
+            ));
+        }
+    }
+}
+
 impl App {
+    unsafe fn save_prefs(&mut self) {
+        let h = self.hwnd;
+        let idx = read(|v| v.browsing) as usize;
+        let root = text(get(h, ROOT)).trim().trim_matches('"').to_owned();
+        if !root.is_empty() {
+            self.roots[idx] = root;
+        }
+        let port = text(get(h, PORT)).trim().to_owned();
+        if port.parse::<u16>().is_ok_and(|p| p > 0) {
+            self.ports[idx] = port;
+        }
+        let host = text(get(h, HOST));
+        write_prefs(&host, &self.roots, &self.ports);
+    }
+
     unsafe fn new(hwnd: HWND) -> Self {
-        let base = std::env::var_os("USERPROFILE")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let roots = ["BackupData", "DataBackup Share"]
+        let base = exe_dir();
+        let mut roots = ["BackupData", "DataBackup Share"]
             .map(|name| base.join(name).to_string_lossy().into_owned());
+        let mut ports = ["5740".into(), "5741".into()];
+        if let Some(saved_host) = load_prefs(&mut roots, &mut ports) {
+            set(hwnd, HOST, &saved_host);
+        }
+        set(hwnd, PORT, &ports[0]);
         set(hwnd, ROOT, &roots[0]);
         controls(hwnd);
-        status(hwnd, "就绪，请选择专用备份目录并开始接收");
+        status(hwnd, "就绪，默认备份目录已设为程序同级 BackupData（修改后自动记住）");
         Self {
             hwnd,
             worker: None,
             last: Instant::now(),
             previous: 0,
             roots,
-            ports: ["5740".into(), "5741".into()],
+            ports,
             closing: false,
         }
     }
@@ -428,8 +529,7 @@ impl App {
         if self.worker.is_some() || old == browsing as usize {
             return;
         }
-        self.roots[old] = text(get(h, ROOT));
-        self.ports[old] = text(get(h, PORT));
+        self.save_prefs();
         set(h, ROOT, &self.roots[browsing as usize]);
         set(h, PORT, &self.ports[browsing as usize]);
         change(|v| {
@@ -468,6 +568,7 @@ impl App {
             root.is_absolute() && root.parent().is_some(),
             "请选择具体的文件夹，不能使用整盘根目录"
         );
+        self.save_prefs();
         self.worker = Some(Worker::start(Settings {
             address,
             port,
@@ -547,6 +648,7 @@ impl App {
             FOLDER => {
                 if let Some(dir) = choose_folder(h) {
                     set(h, ROOT, &dir);
+                    self.save_prefs();
                 }
             }
             OPEN => {
@@ -576,6 +678,7 @@ impl App {
             REFRESH => self.send(Request::List(read(|v| v.path.clone()))),
             VIEW | SAVE => self.select(id == SAVE),
             CLOSE => {
+                self.save_prefs();
                 self.closing = true;
                 if let Some(w) = &self.worker {
                     w.session.stop();
