@@ -43,6 +43,6 @@
     <string name="newlink_archive_count">Concurrent partition archives</string>
     <string name="newlink_native_tar_threads">Prefetch threads per archive</string>
     <string name="newlink_aggressive_vm_guard">Enhanced VM watermark guard (opt-in)</string>
-    <string name="newlink_aggressive_vm_guard_desc">Low-frequency bounded watermark re-apply only when high-order memory shortage and USB drops occur together. Restored on exit.</string>
+    <string name="newlink_aggressive_vm_guard_desc">If NCM drops packets and contiguous memory runs low, backup can raise its own watermark for about 42 seconds when enough RAM is available. This optional switch only reapplies a watermark lowered by the system, up to 10 times at least 30 seconds apart. Off by default.</string>
 </resources>
 

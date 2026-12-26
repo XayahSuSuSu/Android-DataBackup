@@ -72,6 +72,7 @@ class HybridXferNewLinkClientImpl(
     @Volatile private var sampledDrops: UsbDropSample? = null
     private val pollingDrops = AtomicBoolean()
     private val highOrderCounter = Regex("""order4plus=(\d+)""")
+    private val regularBlocks = Regex("""normal32k=(\d+)""")
     private var lastSampleNs: Long? = null
 
     // A single asynchronous Binder poll serves all archives when SELinux
@@ -89,7 +90,9 @@ class HybridXferNewLinkClientImpl(
                         m.groupValues[2].toLongOrNull()?.let { m.groupValues[1] to it }
                     }.toMap()
                     val higher = highOrderCounter.find(raw)?.groupValues?.get(1)?.toLongOrNull()
-                    sampledDrops = UsbDropSample(now, counters, higher != null && higher < 32)
+                    val blocks = regularBlocks.find(raw)?.groupValues?.get(1)?.toLongOrNull()
+                    val underPressure = blocks?.let { it < 128 } ?: (higher != null && higher < 32)
+                    sampledDrops = UsbDropSample(now, counters, underPressure)
                 } finally {
                     pollingDrops.set(false)
                 }

@@ -4,6 +4,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Test
+import java.nio.ByteBuffer
 import java.util.concurrent.LinkedBlockingDeque
 
 class ConfirmedWindowDropsTest {
@@ -69,11 +70,70 @@ class ConfirmedWindowDropsTest {
     }
 
     @Test
+    fun fastRecoveryReleasesLaneAndFlightCapsWhenPacingEnds() {
+        val link = UsbLinkControl()
+        val owner = Any()
+        link.join(owner, now)
+        link.sample(++now, 0L, "root", false, now)
+        fun advance() {
+            now += 500_000_000L
+            link.acknowledge(200 * 1024 * 1024, now)
+            link.update(owner, now, false, 8)
+        }
+        repeat(2) { advance() }
+        link.sample(now, 200L, "root", false, now)
+        // Apply a second cut before the first recovery step.
+        advance()
+        now += 300_000_000L
+        link.sample(now, 400L, "root", false, now)
+        assertEquals(4, link.update(owner, now, false, 8).lanes)
+        // The 450 MiB/s threshold is crossed before the two-second quiet period.
+        repeat(3) { advance() }
+        val recovered = link.update(owner, now, false, 8)
+        assertEquals(0L, recovered.rate)
+        assertEquals(8, recovered.lanes)
+        assertEquals(Int.MAX_VALUE, recovered.flight)
+    }
+
+    @Test
+    fun replayCreditsUsefulUsbBytesOnceWithoutSamplingRttOrGuessingAcrossLinks() {
+        for (source in listOf("ncm0", "rndis0")) {
+            val links = UsbLinks()
+            val transfer = ConfirmedWindow(LinkedBlockingDeque(), 128, links) { now }
+            transfer.begin(listOf(source, "ncm0_2"), 0L, laneIsolation = true, repairable = true)
+            val link = links.get("ncm0")
+            val sibling = Any()
+            link.join(sibling, now)
+            val bytes = ByteBuffer.allocate(1024 * 1024)
+            transfer.offer(bytes, bytes.capacity())
+            transfer.offer(ByteBuffer.allocate(1), 1) // Keep the producer backlogged.
+            val original = checkNotNull(transfer.take(0))
+            now += 500_000_000L
+            transfer.release(0, original, false)
+            assertTrue(transfer.beginRepair(0))
+            val replay = checkNotNull(transfer.take(1))
+            assertEquals(original, replay)
+            transfer.finishRepair(0)
+            transfer.release(1, replay, true)
+            repeat(2) { transfer.acknowledge(bytes.capacity().toLong()) }
+            transfer.tick()
+            val summary = transfer.summary().substringAfter("ncm0(").substringBefore(')')
+            assertTrue(summary, summary.contains("rtt=60ms,"))
+            val sameLink = source == "ncm0"
+            assertTrue(summary, summary.contains(if (sameLink) "ackRefMiBs=2," else "ackRefMiBs=0,"))
+            assertEquals(!sameLink, link.update(sibling, now, true, 8).draining)
+            link.leave(sibling, now)
+            transfer.stop()
+            transfer.recycle()
+        }
+    }
+
+    @Test
     fun blockedWriterRequestsRepairWhileQuietInputDoesNot() {
         window.begin(listOf("ncm0", "ncm0_2"), 0, laneIsolation = true, usbLaneBudget = 2, repairable = true)
         now += 10_000_000_000L
         assertTrue(window.tick().repairLanes.isEmpty())
-        val bytes = java.nio.ByteBuffer.allocate(1024 * 1024)
+        val bytes = ByteBuffer.allocate(1024 * 1024)
         window.offer(bytes, bytes.capacity())
         val frame = checkNotNull(window.take(0))
         now += 1_250_000_000L

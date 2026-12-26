@@ -13,6 +13,9 @@ const WINDOW_HFX2: u64 = 128 * BLOCK as u64;
 const WINDOW_HFX3: u64 = 192 * BLOCK as u64;
 const RECENT_BLOCKS: usize = 32;
 const SAMPLE_INTERVAL: Duration = Duration::from_secs(5);
+// Only poll when no frame arrives. A dead control socket must release its
+// archive slot without waiting for the next five-second throughput report.
+const CONTROL_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 fn available_mib(temp: &Path) -> Option<u64> {
     let dir: Vec<u16> = temp.parent()?.as_os_str().encode_wide().chain([0]).collect();
@@ -535,7 +538,7 @@ impl Window<'_> {
         let mut eof_lanes = 0usize;
         while active > 0 {
             let wait_start = Instant::now();
-            let first = match rx.recv_timeout(SAMPLE_INTERVAL) {
+            let first = match rx.recv_timeout(CONTROL_POLL_INTERVAL) {
                 Ok(item) => {
                     self.metrics.wait_ns += wait_start.elapsed().as_nanos() as u64;
                     item
@@ -748,7 +751,7 @@ impl Channels {
                 if repairable {
                     // Also wake a reader already blocked on a replacement.
                     for wire in session.slot().sockets.lock().unwrap().iter().skip(1) {
-                        let _ = wire.shutdown(Shutdown::Both);
+                        Session::cancel_socket(wire);
                     }
                 }
                 if e.is::<LinkLost>() {
@@ -759,9 +762,7 @@ impl Channels {
                     let _ = failure(ct, e, false);
                 }
                 for socket in sockets {
-                    let _ = socket.shutdown(Shutdown::Both);
-                    // SAFETY: the socket remains borrowed through scope.join.
-                    unsafe { CancelIoEx(socket.as_raw_socket() as _, std::ptr::null()) };
+                    Session::cancel_socket(socket);
                 }
             }
             result

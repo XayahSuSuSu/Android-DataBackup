@@ -102,10 +102,16 @@ impl Session {
 
     fn close_slot(slot: &TransferSlot) {
         for socket in slot.sockets.lock().unwrap().drain(..) {
-            let _ = socket.shutdown(Shutdown::Both);
-            // Best effort on Windows, where synchronous reads can remain pending.
-            unsafe { CancelIoEx(socket.as_raw_socket() as _, std::ptr::null()) };
+            Self::cancel_socket(&socket);
         }
+    }
+
+    // Winsock shutdown prevents new reads but a synchronous recv already in
+    // flight on another thread can stay blocked until the peer sends a FIN.
+    fn cancel_socket(socket: &TcpStream) {
+        let _ = socket.shutdown(Shutdown::Both);
+        // SAFETY: the borrowed socket remains open throughout the cancellation.
+        unsafe { CancelIoEx(socket.as_raw_socket() as _, std::ptr::null()) };
     }
 
     fn stop(&self) {

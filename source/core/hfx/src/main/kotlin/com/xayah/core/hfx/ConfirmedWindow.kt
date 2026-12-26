@@ -239,13 +239,17 @@ internal class ConfirmedWindow(
         while (retained.isNotEmpty() && retained.first().offset < prefix) {
             val frame = retained.removeFirst()
             check(frame.offset + frame.size <= prefix)
-            if (now != null && frame.attempts == 1 && frame.lane >= 0 && frame.sentNs > 0L) {
-                val lane = lanes.getOrNull(frame.lane)
-                if (lane != null) {
-                    val rttMs = ((now - frame.sentNs) / MS).coerceIn(1L, 5000L)
-                    val group = lane.group
+            if (now != null && frame.lane >= 0) {
+                val group = lanes[frame.lane].group
+                // A cumulative ACK credits this frame exactly once. After a
+                // replay we still know the interface on a USB-only link, but
+                // neither the winning socket nor a reliable RTT.
+                if (frame.attempts == 1 || (groups.size == 1 && group.usb)) {
                     group.ackBytes += frame.size
                     group.control?.acknowledge(frame.size, now)
+                }
+                if (frame.attempts == 1 && frame.sentNs > 0L) {
+                    val rttMs = ((now - frame.sentNs) / MS).coerceIn(1L, 5000L)
                     val err = rttMs - group.ackEwmaMs
                     group.ackEwmaMs = (group.ackEwmaMs * 7 + rttMs) / 8
                     group.ackDevMs = (group.ackDevMs * 3 + abs(err)) / 4

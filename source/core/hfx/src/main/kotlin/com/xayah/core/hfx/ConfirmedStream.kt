@@ -265,7 +265,8 @@ internal class ConfirmedStream(
             }
         }
         val monitor = Thread({
-            var lastFastDropNs = System.nanoTime() - 1_000_000_000L
+            var direct: UsbDropSample? = null
+            var nextDirectNs = System.nanoTime()
             try {
                 while (!done.get()) {
                     Thread.sleep(100)
@@ -277,10 +278,16 @@ internal class ConfirmedStream(
                         fail(IOException("电脑或传输通道长时间无响应 (response_timeout)"))
                         break
                     }
-                    val tick = if (usbIfaces.isNotEmpty() && now - lastFastDropNs >= 1_000_000_000L) {
-                        lastFastDropNs = now
-                        val direct = pollUsbDrops(usbIfaces, now)
-                        val fallback = if (direct.counters.size < usbIfaces.size) usbDrops?.invoke() else null
+                    val tick = if (usbIfaces.isNotEmpty()) {
+                        // The root supplier only schedules an asynchronous poll. Consume its
+                        // result on the next tick, not a full second later. It also monitors
+                        // NCM page pressure on ROMs that allow unprivileged sysfs reads.
+                        val fallback = usbDrops?.invoke()
+                        if (direct == null || now >= nextDirectNs) {
+                            direct = pollUsbDrops(usbIfaces, now)
+                            val denied = direct.counters.isEmpty() && usbDrops != null
+                            nextDirectNs = now + if (denied) 30_000_000_000L else 1_000_000_000L
+                        }
                         window.tick(direct, fallback)
                     } else {
                         window.tick()

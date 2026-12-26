@@ -112,7 +112,9 @@ internal class UsbLinkControl {
                 // Grow only on new ACKs. A silent sender cannot earn burst credit.
                 rate += maxOf(24L, rate / 5)
                 if (rate >= 450) rate = 0
-                if (quiet >= 2 * SECOND) pressure = 0
+                // Unpaced links skip this branch on future ticks. Release
+                // the lane and flight caps together with the final rate cap.
+                if (rate == 0L || quiet >= 2 * SECOND) pressure = 0
             }
         }
         // An isolated slow archive must not stall the healthy siblings.

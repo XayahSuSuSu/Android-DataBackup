@@ -43,6 +43,6 @@
     <string name="newlink_archive_count">并发归档数（按分区）</string>
     <string name="newlink_native_tar_threads">每个归档的预读线程数</string>
     <string name="newlink_aggressive_vm_guard">增强水位保护（可选）</string>
-    <string name="newlink_aggressive_vm_guard_desc">仅在出现高阶连续内存紧张且伴随 USB 丢包时低频有界补写水位（最多 10 次、间隔≥30秒），退出时恢复原值；默认关闭。</string>
+    <string name="newlink_aggressive_vm_guard_desc">NCM 丢包且连续内存不足时，备份会在可用内存充足时临时提高自身设置的水位，约 42 秒后回落。此开关仅控制系统调低水位后是否重新设置，默认关闭。开启后最多补写 10 次，间隔至少 30 秒。</string>
 </resources>
 

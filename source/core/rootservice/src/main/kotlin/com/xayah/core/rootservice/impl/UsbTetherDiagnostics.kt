@@ -75,15 +75,51 @@ internal object UsbTetherDiagnostics {
 
     // Lightweight absolute counters for the flow controller. Keep the previous
     // full snapshot intact so diagnostics and VM guard deltas remain meaningful.
-    fun linkCounters(): String = buildString {
+    fun linkCounters(onNcm: (String, Long) -> Long?): String = buildString {
         val net = File("/sys/class/net")
         val names = runCatching { net.list()?.filter { usbName.matches(it) } }.getOrNull()
         names?.take(4)?.forEach { name ->
             val dropped = runCatching { File(net, "$name/statistics/tx_dropped").readText().trim().toLong() }.getOrNull()
-            if (dropped != null) append("$name(tx_dropped=$dropped) ")
+            if (dropped != null) {
+                append("$name(tx_dropped=$dropped) ")
+                if (name.startsWith("ncm")) onNcm(name, dropped)?.let { append("normal32k=$it ") }
+            }
         }
         buddySummary()?.let { append("order4plus=${it.second}") }
     }
+
+    // buddyinfo also counts CMA and HighAtomic reserves. On the affected 4 KiB
+    // kernels those can stay plentiful while ordinary order-3 allocations fail.
+    // Count 32 KiB equivalents, including larger blocks that can be split.
+    fun normal32k(file: File): Long? = runCatching {
+        var total = 0L
+        val types = mutableSetOf<String>()
+        file.forEachLine { line ->
+            val row = line.trim().split(columns)
+            if (row.size < 10 || row[0] != "Node" || row[3] != "Normal," || row[4] != "type") return@forEachLine
+            val type = row[5]
+            if (type != "Unmovable" && type != "Movable" && type != "Reclaimable") return@forEachLine
+            types.add(type)
+            for (i in 9 until row.size) {
+                val blocks = row[i].removePrefix(">").toLong()
+                require(blocks in 0..Int.MAX_VALUE.toLong() && i - 9 <= 20)
+                total += blocks shl (i - 9)
+            }
+        }
+        total.takeIf { types.size == 3 }
+    }.getOrNull()
+
+    fun enoughHeadroom(file: File): Boolean = runCatching {
+        var total = 0L
+        var available = 0L
+        file.forEachLine { line ->
+            if (line.startsWith("MemTotal:")) total = line.split(columns)[1].toLong()
+            if (line.startsWith("MemAvailable:")) available = line.split(columns)[1].toLong()
+        }
+        // A 250-point increase raises the high watermark by about 5% of RAM.
+        // Leave at least 2 GiB available. Never force an allocation or drop caches.
+        total >= 6L * 1024 * 1024 && available >= 2L * 1024 * 1024 + total / 20
+    }.getOrDefault(false)
 
     @Synchronized
     fun snapshotEx(): Snapshot {

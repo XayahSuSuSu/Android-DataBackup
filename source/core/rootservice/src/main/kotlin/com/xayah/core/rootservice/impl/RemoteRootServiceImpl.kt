@@ -998,7 +998,13 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         return ok
     }
 
-    override fun getUsbLinkCounters(): String = UsbTetherDiagnostics.linkCounters()
+    private val fourKiBPages by lazy {
+        runCatching { android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) == 4096L }.getOrDefault(false)
+    }
+
+    override fun getUsbLinkCounters(): String = UsbTetherDiagnostics.linkCounters { iface, dropped ->
+        if (fourKiBPages) tetherTuning.observeNcm(iface, dropped) else null
+    }
 
     override fun getUsbTetherDiagnostics(): String {
         val snap = UsbTetherDiagnostics.snapshotEx()

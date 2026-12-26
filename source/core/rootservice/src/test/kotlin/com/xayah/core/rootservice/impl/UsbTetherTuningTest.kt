@@ -12,8 +12,121 @@ class UsbTetherTuningTest {
     @get:Rule val dir = TemporaryFolder()
 
     private fun setting(path: String, value: String) = File(dir.root, path).apply {
-        parentFile.mkdirs()
+        requireNotNull(parentFile).mkdirs()
         writeText(value)
+    }
+
+    private fun pageTypes(blocks: Int) = """
+        Node 0, zone Normal, type Unmovable  46077 39837 18028 $blocks 0 0
+        Node 0, zone Normal, type Movable     2905 732 156 0 0 0
+        Node 0, zone Normal, type Reclaimable 431 28 60 0 0 0
+        Node 0, zone Normal, type CMA         4 5 6 64 234 126
+        Node 0, zone Normal, type HighAtomic  1275 1354 1141 170 150 13
+    """.trimIndent()
+
+    private fun ncmFiles(): File {
+        setting("proc/pagetypeinfo", pageTypes(0))
+        setting("proc/meminfo", "MemTotal: 15363388 kB\nMemAvailable: 4185916 kB\n")
+        setting("proc/sys/vm/compact_memory", "0")
+        return setting("proc/sys/vm/watermark_scale_factor", "45")
+    }
+
+    @Test
+    fun ordinary32kCountsSplitBlocksAndExcludesReservedPools() {
+        val file = setting("proc/pagetypeinfo", pageTypes(0))
+        assertEquals(0L, UsbTetherDiagnostics.normal32k(file))
+        file.writeText(pageTypes(3).replace("18028 3 0 0", "18028 3 11 2"))
+        assertEquals(33L, UsbTetherDiagnostics.normal32k(file))
+        file.writeText("unrecognized kernel format")
+        assertEquals(null, UsbTetherDiagnostics.normal32k(file))
+    }
+
+    @Test
+    fun ncmPressureRecoveryDelaysCompactionAndRollsBackBothLevels() {
+        var now = 0L
+        val wm = ncmFiles()
+        val compact = File(dir.root, "proc/sys/vm/compact_memory")
+        val tuning = UsbTetherTuning(dir.root, { now }) { false }
+        assertTrue(tuning.acquire())
+        assertTrue(tuning.acquire())
+        compact.writeText("0")
+        tuning.observeNcm("ncm0", 5000)
+        tuning.observeNcm("ncm0", 5010)
+        assertEquals("200", wm.readText())
+        assertEquals(0L, tuning.observeNcm("ncm0", 5200))
+        assertEquals("450", wm.readText())
+        assertTrue(tuning.release())
+        now = 4_999
+        tuning.observeNcm("ncm0", 5200)
+        assertEquals("0", compact.readText())
+        now++
+        tuning.observeNcm("ncm0", 5200)
+        assertEquals("1", compact.readText())
+        compact.writeText("0")
+        now = 42_000
+        tuning.observeNcm("ncm0", 6200)
+        assertEquals("200", wm.readText())
+        assertEquals("0", compact.readText())
+        now = 90_000
+        tuning.observeNcm("ncm0", 7500)
+        assertEquals("450", wm.readText())
+        assertTrue(tuning.release())
+        assertEquals("45", wm.readText())
+        assertEquals("0", compact.readText())
+    }
+
+    @Test
+    fun ncmRecoveryHonorsHeadroomPageSupplyResetAndExternalChanges() {
+        var now = 0L
+        val wm = ncmFiles()
+        val tuning = UsbTetherTuning(dir.root, { now }) { false }
+        assertTrue(tuning.acquire())
+        tuning.observeNcm("ncm0", 900)
+        tuning.observeNcm("ncm0", 5)
+        tuning.observeNcm("rndis0", 5000)
+        val mem = File(dir.root, "proc/meminfo")
+        val normal = mem.readText()
+        mem.writeText(normal.replace("4185916", "1000000"))
+        tuning.observeNcm("ncm0", 400)
+        assertEquals("200", wm.readText())
+        now += 1000
+        mem.writeText(normal)
+        File(dir.root, "proc/pagetypeinfo").writeText(pageTypes(200))
+        tuning.observeNcm("ncm0", 800)
+        assertEquals("200", wm.readText())
+        now += 1000
+        File(dir.root, "proc/pagetypeinfo").writeText(pageTypes(0))
+        tuning.observeNcm("ncm0", 900)
+        assertEquals("450", wm.readText())
+        wm.writeText("300")
+        now += 6000
+        tuning.observeNcm("ncm0", 1200)
+        tuning.close()
+        assertEquals("300", wm.readText())
+    }
+
+    @Test
+    fun preexistingWatermarkIsNeverClaimedAndPulsesAreBounded() {
+        var now = 0L
+        val wm = ncmFiles()
+        val tuning = UsbTetherTuning(dir.root, { now }) { false }
+        setting("proc/sys/vm/min_free_kbytes", "11584")
+        wm.writeText("200")
+        assertTrue(tuning.acquire())
+        tuning.observeNcm("ncm0", 0)
+        tuning.observeNcm("ncm0", 999)
+        assertEquals("200", wm.readText())
+        tuning.release()
+        wm.writeText("45")
+        assertTrue(tuning.acquire())
+        tuning.observeNcm("ncm0", 0)
+        repeat(11) { round ->
+            now += 90_000
+            tuning.observeNcm("ncm0", (round + 1) * 999L)
+            assertEquals(if (round < 10) "450" else "200", wm.readText())
+        }
+        tuning.close()
+        assertEquals("45", wm.readText())
     }
 
     @Test

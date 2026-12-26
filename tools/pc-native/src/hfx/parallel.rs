@@ -49,7 +49,7 @@ impl<'a> Workers<'a> {
             let previous = tracked.get_mut(lane + 1).context("任务已结束")?;
             let clone = socket.try_clone()?;
             tx.try_send(socket).map_err(|_| anyhow::anyhow!("通道已经关闭或正在补建"))?;
-            let _ = previous.shutdown(std::net::Shutdown::Both);
+            Session::cancel_socket(previous);
             *previous = clone;
             Ok(())
         })();

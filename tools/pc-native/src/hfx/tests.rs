@@ -339,6 +339,15 @@ fn phone_with_capability(
     hfx2: bool,
 ) -> Result<(TcpStream, Vec<TcpStream>, thread::JoinHandle<Result<()>>)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    phone_on(&listener, root, session, hfx2)
+}
+
+fn phone_on(
+    listener: &TcpListener,
+    root: &Path,
+    session: Session,
+    hfx2: bool,
+) -> Result<(TcpStream, Vec<TcpStream>, thread::JoinHandle<Result<()>>)> {
     let addr = listener.local_addr()?;
     let root = root.to_path_buf();
     let worker = thread::spawn(move || run(TcpStream::connect(addr)?, &root, &session));
@@ -369,7 +378,11 @@ fn phone_with_capability(
 }
 
 fn open_window(ct: &mut TcpStream, id: &str, from: u64) -> Result<Option<u64>> {
-    let mut header = 26u16.to_be_bytes().to_vec();
+    open_window_op(ct, 26, id, from)
+}
+
+fn open_window_op(ct: &mut TcpStream, op: u16, id: &str, from: u64) -> Result<Option<u64>> {
+    let mut header = op.to_be_bytes().to_vec();
     utf(&mut header, "/payload.bin")?;
     header.extend(42u64.to_be_bytes());
     header.push(1);
@@ -381,6 +394,109 @@ fn open_window(ct: &mut TcpStream, id: &str, from: u64) -> Result<Option<u64>> {
         return Ok(None);
     }
     Ok(Some(ct.long()?))
+}
+
+#[test]
+fn flex_repair_wakes_old_reader_and_aborts_a_blocked_replacement() -> Result<()> {
+    exercise_repair(RepairFault::StalledOldLane)
+}
+
+#[test]
+fn flex_abort_wakes_replacement_after_peer_closed_old_lane() -> Result<()> {
+    exercise_repair(RepairFault::ClosedOldLane)
+}
+
+#[test]
+fn flex_control_disconnect_preserves_prefix_without_waiting_for_sample() -> Result<()> {
+    exercise_repair(RepairFault::ControlDisconnect)
+}
+
+enum RepairFault {
+    StalledOldLane,
+    ClosedOldLane,
+    ControlDisconnect,
+}
+
+fn exercise_repair(fault: RepairFault) -> Result<()> {
+    let root = Scratch::create()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let session = Session::default();
+    let (mut meta, _base, worker) = phone_on(&listener, &root.0, session.clone(), true)?;
+    let mut open = vec![0, 29, 0, 1];
+    open.extend([42; 16]);
+    meta.write_all(&open)?;
+    assert!(meta.flag()?);
+    let accept = |tag: u8| -> Result<TcpStream> {
+        let mut wire = listener.accept()?.0;
+        wire.set_read_timeout(Some(Duration::from_secs(2)))?;
+        assert_eq!(wire.field::<16>()?, [42; 16]);
+        assert_eq!(wire.field::<1>()?, [tag]);
+        Ok(wire)
+    };
+    let mut control = accept(0)?;
+    let mut old = accept(1)?;
+    let mut sibling = accept(2)?;
+    let id = "86954621-b199-4755-81c4-550a99e38248";
+    assert_eq!(open_window_op(&mut control, 27, id, u64::MAX)?, Some(0));
+
+    // Hold a read pending on the old socket. The peer may never send a FIN.
+    old.write_all(&[0])?;
+    if matches!(fault, RepairFault::ClosedOldLane) {
+        old.shutdown(std::net::Shutdown::Write)?;
+    }
+    thread::sleep(Duration::from_millis(80));
+    let mut repair = vec![0, 30, 0, 0];
+    repair.extend([73; 16]);
+    meta.write_all(&repair)?;
+    assert!(meta.flag()?);
+    let mut replacement = listener.accept()?.0;
+    assert_eq!(replacement.field::<16>()?, [73; 16]);
+    let payload = vec![73; BLOCK];
+    block(&mut replacement, 0, &payload, crc32fast::hash(&payload))?;
+    assert_eq!(control.field::<1>().context("old reader did not yield to repair")?, [2]);
+    assert_eq!(control.long()?, BLOCK as u64);
+
+    // A failed sibling or lost control must release the worker even with
+    // a blocked read on the replacement. Keep both data peers open.
+    replacement.write_all(&[0])?;
+    thread::sleep(Duration::from_millis(80));
+    if matches!(fault, RepairFault::ControlDisconnect) {
+        control.shutdown(std::net::Shutdown::Write)?;
+    } else {
+        sibling.write_all(&99u16.to_be_bytes())?;
+        assert!(!control.flag()?);
+        assert!(!control.utf()?.is_empty());
+    }
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !session.0.transfers[1].sockets.lock().unwrap().is_empty() {
+        ensure!(Instant::now() < deadline, "blocked replacement prevented worker exit");
+        thread::sleep(Duration::from_millis(10));
+    }
+    meta.set_read_timeout(Some(Duration::from_secs(2)))?;
+    if matches!(fault, RepairFault::ControlDisconnect) {
+        assert!(session.has_resume());
+        meta.write_all(&open)?;
+        assert!(meta.flag()?);
+        let mut control = accept(0)?;
+        let mut data = [accept(1)?, accept(2)?];
+        assert_eq!(open_window_op(&mut control, 27, id, 0)?, Some(BLOCK as u64));
+        for socket in &mut data {
+            socket.write_all(&3u16.to_be_bytes())?;
+        }
+        assert!(control.flag()?);
+        assert_eq!(control.long()?, BLOCK as u64);
+        control.write_all(&[1])?;
+        control.write_all(&(BLOCK as u64).to_be_bytes())?;
+        assert!(control.flag()?);
+        assert_eq!(fs::read(root.0.join("payload.bin"))?, payload);
+    } else {
+        assert!(!root.0.join("payload.bin").exists());
+    }
+    meta.write_all(&6u16.to_be_bytes())?;
+    assert!(meta.flag().context("replacement read blocked archive shutdown")?);
+    worker.join().unwrap()?;
+    assert!(!session.has_resume());
+    Ok(())
 }
 
 #[test]
