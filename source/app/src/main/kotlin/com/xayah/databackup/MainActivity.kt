@@ -19,6 +19,7 @@ import com.xayah.core.util.command.BaseUtil
 import com.xayah.feature.main.cloud.PageCloud
 import com.xayah.feature.main.cloud.add.PageCloudAddAccount
 import com.xayah.feature.main.cloud.add.PageFTPSetup
+import com.xayah.feature.main.cloud.add.PageHybridXferNewLinkSetup
 import com.xayah.feature.main.cloud.add.PageHybridXferSetup
 import com.xayah.feature.main.cloud.add.PageSFTPSetup
 import com.xayah.feature.main.cloud.add.PageSMBSetup
@@ -98,6 +99,9 @@ class MainActivity : AppCompatActivity() {
                         }
                         composable(MainRoutes.HybridXferSetup.route) {
                             PageHybridXferSetup()
+                        }
+                        composable(MainRoutes.HybridXferNewLinkSetup.route) {
+                            PageHybridXferNewLinkSetup()
                         }
                         composable(MainRoutes.List.route) {
                             ListRoute()

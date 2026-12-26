@@ -47,7 +47,7 @@ class StreamingProgress internal constructor(
         lastUpdate?.let { if (now - it < 1_000_000_000L) return }
         lastUpdate = now
         lastBytes = uploaded
-        val buffer = if (bufferMax <= 0L) "0MB落盘" else "Buf ${formatCompactSize(bufferUsed)}/${formatCompactSize(bufferMax)}"
+        val buffer = if (bufferMax <= 0L) "连续流 · 手机暂存 0 MB" else "Buf ${formatCompactSize(bufferUsed)}/${formatCompactSize(bufferMax)}"
         val content = "${formatCompactSize(uploaded)} | ${formatCompactSize(speed)}/s | $buffer"
         active.update { it + (key to content) }
     }

@@ -20,6 +20,8 @@ import com.xayah.core.model.OperationState
 import com.xayah.core.model.database.ProcessingInfoEntity
 import com.xayah.core.model.database.TaskEntity
 import com.xayah.core.model.util.set
+import com.xayah.core.network.client.CloudClient
+import com.xayah.core.network.client.StreamingCloudClient
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.rootservice.util.withIOContext
 import com.xayah.core.service.util.CommonBackupUtil
@@ -28,12 +30,38 @@ import com.xayah.core.util.LogUtil
 import com.xayah.core.util.NotificationUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.withLog
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicReference
 
 internal abstract class AbstractProcessingService : Service() {
+    // Backup and restore reuse a connection across service calls. Only one
+    // exit path may detach it and release the corresponding root VM lease.
+    private val activeClient = AtomicReference<CloudClient?>(null)
+    protected var mClient: CloudClient
+        get() = checkNotNull(activeClient.get()) { "Cloud client is not connected" }
+        set(client) {
+            activeClient.getAndSet(client)?.takeUnless { it === client }?.disconnect()
+        }
+
+    internal fun disconnectClient() {
+        activeClient.getAndSet(null)?.disconnect()
+    }
+
+    override fun onDestroy() {
+        // A stream can be abandoned between phases. Never run blocking HFX
+        // detach on the main thread: root service lookup needs that thread.
+        activeClient.getAndSet(null)?.let { client ->
+            CoroutineScope(Dispatchers.IO).launch { runCatching { client.disconnect() }.withLog() }
+        }
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent): IBinder {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(1, NotificationUtil.getForegroundNotification(applicationContext), FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -91,6 +119,9 @@ internal abstract class AbstractProcessingService : Service() {
      * To wait for animation.
      */
     protected suspend fun executeAtLeast(minTime: Int = 1000, block: suspend () -> Unit) {
+        // A one-second animation floor per small app/directory dominates a
+        // fast streaming transfer. Its progress UI is already rate-limited.
+        if (activeClient.get() is StreamingCloudClient) return block()
         val startTimestamp = DateUtil.getTimestamp()
         block()
         val endTimestamp = DateUtil.getTimestamp()

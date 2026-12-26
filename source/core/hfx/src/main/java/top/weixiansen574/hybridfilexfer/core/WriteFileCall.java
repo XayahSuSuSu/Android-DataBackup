@@ -26,9 +26,10 @@ public abstract class WriteFileCall implements Callable<Void> {
     @Override
     public Void call() throws Exception {
         FileBlock lastBlock = null;
+        FileBlock block = null;
         FileChannel lastChannel = null;
         try {
-            FileBlock block = takeBlock();
+            block = takeBlock();
             long cursor = 0;
 
             while (block != null) {
@@ -48,6 +49,7 @@ public abstract class WriteFileCall implements Callable<Void> {
                         setLastModified(lastBlock.path, lastBlock.lastModified);
                     }
                     channel = createAndOpenFile(block.path, block.totalSize);
+                    lastChannel = channel;
                     cursor = 0;
                 } else {
                     channel = lastChannel;
@@ -68,7 +70,7 @@ public abstract class WriteFileCall implements Callable<Void> {
                 }
                 recycleBuffer(block.data);
                 lastBlock = block;
-                lastChannel = channel;
+                block = null;
                 block = takeBlock();
             }
             if (lastChannel != null) {
@@ -82,6 +84,7 @@ public abstract class WriteFileCall implements Callable<Void> {
             cancel();
             throw e;
         } finally {
+            if (block != null) recycleBuffer(block.data);
             if (lastChannel != null) {
                 try {
                     closeFile();

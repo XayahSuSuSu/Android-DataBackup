@@ -176,15 +176,17 @@ class MediumBackupUtil @Inject constructor(
             return@run ShellResult(code = -1, input = listOf(), out = out)
         }
 
-        val sizeBytes = rootService.calculateSize(src)
-        t.updateInfo(state = OperationState.UPLOADING, bytes = sizeBytes)
+        val (estimatedBytes, measuredBytes) = streamSourceSize(
+            m.getDataBytes().takeIf { it > 0L } ?: m.mediaInfo.displayBytes,
+        ) { rootService.calculateSize(src) }
+        t.updateInfo(state = OperationState.UPLOADING, bytes = estimatedBytes)
         val cmd = Tar.buildCompressStreamCmd(
             exclusionList = listOf(),
             h = if (context.readFollowSymlinks().first()) "-h" else "",
             srcDir = srcDir,
             src = PathUtil.getFileName(src),
             extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
-            size = sizeBytes,
+            size = estimatedBytes,
         )
         val remoteTarget = mediaRepository.getArchiveDst(dstDir = remoteFileDir, ct = ct)
 
@@ -203,12 +205,17 @@ class MediumBackupUtil @Inject constructor(
         if (!streamResult.isSuccess) {
             log { "Streaming media failed: ${streamResult.logs.joinToString(" | ")}" }
         }
-        if (streamResult.isSuccess) {
-            m.setDataBytes(sizeBytes)
-            m.setDisplayBytes(streamResult.compressedBytes)
+        val finalRawBytes = if (streamResult.isSuccess) {
+            (Tar.parseTotalBytesWritten(streamResult.logs)?.takeIf { it > 0L } ?: estimatedBytes).also {
+                m.setDataBytes(measuredBytes)
+                m.setDisplayBytes(streamResult.compressedBytes)
+            }
+        } else {
+            estimatedBytes
         }
         t.updateInfo(
             state = if (streamResult.isSuccess) OperationState.DONE else OperationState.ERROR,
+            bytes = finalRawBytes,
             log = out.toLineString(),
             content = if (streamResult.isSuccess) formatCompactSize(streamResult.compressedBytes) else "ERROR",
         )

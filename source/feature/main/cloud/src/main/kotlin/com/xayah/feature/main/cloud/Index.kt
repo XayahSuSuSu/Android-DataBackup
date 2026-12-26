@@ -104,6 +104,7 @@ fun PageCloud() {
                                             CloudType.SMB -> MainRoutes.SMBSetup.getRoute(it.name.encodeURL())
                                             CloudType.SFTP -> MainRoutes.SFTPSetup.getRoute(it.name.encodeURL())
                                             CloudType.HYBRID_XFER -> MainRoutes.HybridXferSetup.getRoute(it.name.encodeURL())
+                                            CloudType.HYBRID_XFER_NCM -> MainRoutes.HybridXferNewLinkSetup.getRoute(it.name.encodeURL())
                                         }
                                     )
                                 }

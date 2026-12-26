@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 
 mod browser;
+mod diagnostics;
 mod hfx;
+mod net_guard;
 mod paths;
 mod ui;
 
@@ -26,7 +28,11 @@ use windows_sys::Win32::System::{Threading::CREATE_NO_WINDOW, IO::CancelIoEx};
 struct State {
     adb: AtomicBool,
     auto_device: OnceLock<(String, u16)>,
+    probing_usb: AtomicBool,
+    usb_routes: Mutex<net_guard::UsbRouteGuard>,
     routes: hfx::Routes,
+    resume: Mutex<Option<hfx::PausedStream>>,
+    diagnostics: diagnostics::TransferLog,
     secondary: OnceLock<SocketAddr>,
     cancelled: AtomicBool,
     sockets: Mutex<Vec<TcpStream>>,
@@ -61,6 +67,12 @@ impl Session {
         self.0.bytes.fetch_add(n, Ordering::Relaxed);
     }
 
+    // Only structured counters and lifecycle events belong in the on-disk log.
+    // UI status messages may contain paths, ADB serials and network addresses.
+    fn diagnostic(&self, msg: &str) {
+        self.0.diagnostics.record(msg);
+    }
+
     pub fn shutdown(&self) {
         self.0.routes.disconnect();
         for socket in self.0.sockets.lock().unwrap().drain(..) {
@@ -73,6 +85,14 @@ impl Session {
     fn stop(&self) {
         self.0.cancelled.store(true, Ordering::Release);
         self.shutdown();
+        // shutdown() is also used between connections, where the staged
+        // file must survive. Only an explicit stop or worker exit discards it.
+        let paused = self.0.resume.lock().unwrap().take();
+        drop(paused);
+        // Serialize restoration with both the background probe and the handshake.
+        if let Err(err) = self.0.usb_routes.lock().unwrap().restore() {
+            self.status(format!("未能恢复 USB 网卡跃点数，Windows 错误 {err}"));
+        }
     }
 }
 
@@ -111,8 +131,10 @@ impl Worker {
         let (tx, events) = mpsc::channel();
         let s = session.clone();
         thread::spawn(move || {
+            if !settings.browsing {
+                s.0.diagnostics.start();
+            }
             let result = work(settings, &s, rx, &tx);
-            s.shutdown();
             let reason = if s.stopped() {
                 "已停止".to_owned()
             } else {
@@ -121,6 +143,8 @@ impl Worker {
                     Err(e) => format!("{e:#}"),
                 }
             };
+            s.stop();
+            s.0.diagnostics.finish();
             let _ = tx.send(Event::Ended(reason));
         });
         Self {
@@ -159,19 +183,24 @@ fn work(
         let _ = s.0.secondary.set(SocketAddr::new(ip, settings.port));
         primary = usb;
     }
-    let target = Target::new(primary, settings.port)?;
-    s.0.adb.store(target.usb.is_some(), Ordering::Relaxed);
+    let mut target = Target::new(primary, settings.port, s)?;
+    let usb_mode = target.usb.is_some();
+    s.0.adb.store(usb_mode, Ordering::Relaxed);
+    let root = paths::prepare(&settings.root)?;
     if let Some(usb) = &target.usb {
         if usb.auto && s.0.secondary.get().is_none() {
             let _ = s.0.auto_device.set((usb.serial.clone(), settings.port));
+            if !settings.browsing {
+                spawn_usb_route_guard(usb.serial.clone(), s.clone());
+            }
         }
     }
-    let root = paths::prepare(&settings.root)?;
     if settings.browsing {
         s.status("正在连接手机文件互览…");
         return browser::run(target.addr, &root, s, rx, tx);
     }
     let mut waiting = false;
+    let mut last_forward = Instant::now();
     while !s.stopped() {
         match connect(target.addr, s) {
             Ok(socket) => {
@@ -185,7 +214,7 @@ fn work(
                     Ok(()) => s.status("本次会话完成，等待下一个任务"),
                     // ADB accepts locally even when the phone isn't listening.
                     Err(ref e)
-                        if target.usb.is_some()
+                        if usb_mode
                             && started.elapsed() < Duration::from_secs(1)
                             && e.downcast_ref::<io::Error>().is_some_and(|e| {
                                 matches!(
@@ -197,6 +226,18 @@ fn work(
                                 )
                             }) =>
                     {
+                        // A stale local ADB listener can accept then immediately
+                        // close every socket after a USB reset. While a stream
+                        // is paused, periodically renew the mapping even if the
+                        // local connect() itself keeps succeeding.
+                        if last_forward.elapsed() >= Duration::from_secs(5)
+                            && s.0.resume.lock().unwrap().is_some()
+                        {
+                            target = target.reconnect(settings.port, s)?;
+                            last_forward = Instant::now();
+                            waiting = false;
+                            continue;
+                        }
                         if !waiting {
                             s.status("等待手机发起备份或恢复…");
                         }
@@ -204,11 +245,26 @@ fn work(
                         pause(s);
                         continue;
                     }
-                    Err(e) => s.status(format!("会话中断，将重新连接。{e:#}")),
+                    Err(e) => {
+                        s.status(format!("会话中断，将重新连接。{e:#}"));
+                        s.diagnostic("link state=interrupted");
+                        if usb_mode {
+                            target = target.reconnect(settings.port, s)?;
+                            last_forward = Instant::now();
+                            waiting = false;
+                            continue;
+                        }
+                    }
                 }
                 waiting = false;
             }
             Err(e) => {
+                if usb_mode {
+                    target = target.reconnect(settings.port, s)?;
+                    last_forward = Instant::now();
+                    waiting = false;
+                    continue;
+                }
                 if !waiting {
                     s.status(format!("等待手机发起备份或恢复…  {e}"));
                 }
@@ -229,6 +285,42 @@ fn pause(s: &Session) {
     }
 }
 
+fn spawn_usb_route_guard(serial: String, session: Session) {
+    if session.0.probing_usb.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    thread::spawn(move || {
+        let mut warned_denied = false;
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while !session.stopped() && Instant::now() < deadline {
+            // ADB may reappear before Android publishes the NCM address or
+            // before DHCP finishes on Windows.
+            let ips = active_ipv4(&serial, &session)
+                .map(|output| hfx::usb_tether_ipv4s(&output))
+                .unwrap_or_default();
+            let mut need_retry = ips.is_empty();
+            for ip in ips {
+                if matches!(
+                    net_guard::protect_usb_tether_ip(ip, &session, &mut warned_denied),
+                    net_guard::RouteGuardOutcome::NotReady
+                ) {
+                    need_retry = true;
+                }
+            }
+            if !need_retry {
+                break;
+            }
+            for _ in 0..20 {
+                if session.stopped() || Instant::now() >= deadline {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+        session.0.probing_usb.store(false, Ordering::Release);
+    });
+}
+
 // Forward to a fresh ephemeral port. Never overwrite another program's mapping.
 struct Forward {
     serial: String,
@@ -240,16 +332,37 @@ struct Target {
     usb: Option<Forward>,
 }
 
-fn adb(serial: &str, args: &[&str]) -> Result<String> {
+fn adb(serial: &str, args: &[&str], session: Option<&Session>) -> Result<String> {
+    ensure!(!session.is_some_and(Session::stopped), "连接已停止");
     let mut cmd = Command::new("adb.exe");
     cmd.creation_flags(CREATE_NO_WINDOW);
     if !serial.is_empty() {
         cmd.args(["-s", serial]);
     }
-    let out = cmd
+    let mut child = cmd
         .args(args)
-        .output()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("USB 模式需要已安装的 adb.exe，请配置 PATH 或换用局域网 IP")?;
+    // A broken server or a disappearing handset must not block the retry
+    // loop indefinitely. Removal in Forward::drop is best effort and short.
+    let timeout = if session.is_some() {
+        Duration::from_secs(5)
+    } else {
+        Duration::from_millis(750)
+    };
+    let deadline = Instant::now() + timeout;
+    while child.try_wait()?.is_none() {
+        if Instant::now() >= deadline || session.is_some_and(Session::stopped) {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("ADB 命令超时或已取消");
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    let out = child.wait_with_output()?;
     ensure!(
         out.status.success(),
         "ADB 连接失败，请检查 USB 调试和授权。{}",
@@ -307,7 +420,7 @@ fn adb_mode(input: &str) -> Result<(bool, Option<&str>)> {
 }
 
 impl Target {
-    fn new(input: &str, port: u16) -> Result<Self> {
+    fn new(input: &str, port: u16, session: &Session) -> Result<Self> {
         ensure!(port != 0, "端口范围为 1–65535");
         if let Ok(ip) = input.parse::<IpAddr>() {
             ensure!(!ip.is_unspecified() && !ip.is_multicast(), "请输入手机 IP");
@@ -318,20 +431,71 @@ impl Target {
         }
         let (auto, serial) = adb_mode(input)?;
         let serial = match serial {
-            None => adb("", &["get-serialno"])?,
+            None => adb("", &["get-serialno"], Some(session))?,
             Some(serial) => serial.to_string(),
         };
         ensure!(
             !serial.is_empty() && serial != "unknown",
             "没有已授权的 ADB 设备"
         );
-        let local: u16 = adb(&serial, &["forward", "tcp:0", &format!("tcp:{port}")])?
-            .parse()
-            .context("无法取得 ADB 转发端口")?;
+        match Self::forward(&serial, port, auto, session) {
+            Ok(target) => Ok(target),
+            // The handset may switch USB profiles between get-serialno and
+            // the first forward. If we already know its identity, keep it.
+            Err(err)
+                if err.downcast_ref::<io::Error>().is_some_and(|e| {
+                    matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound | io::ErrorKind::PermissionDenied
+                    )
+                }) =>
+            {
+                Err(err)
+            }
+            Err(_) => Self::wait_for_forward(serial, port, auto, session),
+        }
+    }
+
+    fn reconnect(self, port: u16, session: &Session) -> Result<Self> {
+        // Re-enumeration after an NCM/RNDIS switch invalidates the forward.
+        // Never re-resolve bare "adb" to a different connected handset.
+        let usb = self.usb.context("此连接不使用 ADB")?;
+        let serial = usb.serial.clone();
+        let auto = usb.auto;
+        drop(usb);
+        Self::wait_for_forward(serial, port, auto, session)
+    }
+
+    fn wait_for_forward(serial: String, port: u16, auto: bool, session: &Session) -> Result<Self> {
+        session.status("USB 正在重连，等待原设备的 ADB 恢复…");
+        session.diagnostic("link state=reconnecting");
+        loop {
+            ensure!(!session.stopped(), "连接已停止");
+            if let Ok(target) = Self::forward(&serial, port, auto, session) {
+                if session.0.auto_device.get().is_some() {
+                    spawn_usb_route_guard(serial, session.clone());
+                }
+                session.diagnostic("link state=forwarded");
+                session.status("ADB 已重连，等待手机发起备份或恢复…");
+                return Ok(target);
+            }
+            pause(session);
+        }
+    }
+
+    fn forward(serial: &str, port: u16, auto: bool, session: &Session) -> Result<Self> {
+        let local: u16 = adb(
+            serial,
+            &["forward", "tcp:0", &format!("tcp:{port}")],
+            Some(session),
+        )?
+        .parse()
+        .context("无法取得 ADB 转发端口")?;
+        ensure!(local != 0, "ADB 返回了无效的转发端口");
         Ok(Self {
             addr: ([127, 0, 0, 1], local).into(),
             usb: Some(Forward {
-                serial,
+                serial: serial.to_owned(),
                 port: local,
                 auto,
             }),
@@ -344,6 +508,7 @@ impl Drop for Forward {
         let _ = adb(
             &self.serial,
             &["forward", "--remove", &format!("tcp:{}", self.port)],
+            None,
         );
     }
 }

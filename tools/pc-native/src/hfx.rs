@@ -4,17 +4,19 @@ use crate::{paths::resolve, Session};
 use anyhow::{bail, ensure, Context, Result};
 use socket2::SockRef;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{self, Metadata},
     io::{BufWriter, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream},
     os::windows::io::AsRawSocket,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
-    time::{Duration, UNIX_EPOCH},
+    thread,
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 mod transfer;
+pub(crate) use transfer::PausedStream;
 use transfer::{Channels, Staged};
 #[cfg(test)]
 mod tests;
@@ -22,7 +24,11 @@ mod tests;
 const VERSION: u32 = 401;
 const MAX_CHANNELS: usize = 32;
 const BLOCK: usize = 1024 * 1024;
+const DATA_TIMEOUT: Duration = Duration::from_secs(180);
 const SKIP_MARKER: &str = "#HFX-SKIP1";
+// Old Android peers supporting SKIP read and discard the filesystem word.
+// Only a peer recognizing HFX2 may start the acknowledged stream (op 26).
+const HFX2: u32 = 0x4846_5832;
 
 // The accepted sockets do not change during a transfer. Save the handles of
 // the direct connections once at handshake, without a syscall or a mutex for
@@ -152,53 +158,163 @@ pub(crate) fn device_wifi(serial: &str, session: &Session) -> Option<Ipv4Addr> {
     wifi_address(&crate::active_ipv4(serial, session).ok()?)
 }
 
+fn is_adb_channel(name: &str) -> bool {
+    name == "USB_ADB" || name.starts_with("USB_ADB_")
+}
+
+fn base_iface_name(name: &str) -> &str {
+    if is_adb_channel(name) {
+        return name;
+    }
+    if let Some((base, suffix)) = name.rsplit_once('_') {
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            return base;
+        }
+    }
+    name
+}
+
+fn is_usb_tether(iface: &str) -> bool {
+    let lower = iface.to_ascii_lowercase();
+    if lower == "usb_adb" || lower.starts_with("usb_adb_") {
+        return false;
+    }
+    ["rndis", "ncm", "usb"].iter().any(|p| lower.starts_with(p))
+}
+
+pub(crate) fn usb_tether_ipv4s(output: &str) -> Vec<Ipv4Addr> {
+    let mut seen = HashSet::new();
+    let mut ips = Vec::new();
+    for (_, iface, ip) in active_addresses(output) {
+        if is_usb_tether(iface) && seen.insert(ip) {
+            ips.push(ip);
+        }
+    }
+    ips
+}
+
 /// HFX only trusts interface/address pairs present both on the selected ADB
 /// device and in this handshake. Never follow addresses from a network peer.
+fn verified_lans(
+    output: &str,
+    offered: &[(String, IpAddr)],
+    port: u16,
+) -> Vec<(String, SocketAddr)> {
+    let mut matches: Vec<(u8, String, SocketAddr)> = Vec::new();
+    let mut seen: HashSet<(String, SocketAddr)> = HashSet::new();
+    for (rank, iface, addr) in active_addresses(output) {
+        let ip = IpAddr::V4(addr);
+        if offered.iter().any(|(name, offered_ip)| {
+            (name == iface || base_iface_name(name) == iface) && *offered_ip == ip
+        }) {
+            let endpoint = SocketAddr::new(ip, port);
+            if seen.insert((iface.to_string(), endpoint)) {
+                matches.push((rank, iface.to_string(), endpoint));
+            }
+        }
+    }
+    matches.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    matches
+        .into_iter()
+        .map(|(_, iface, endpoint)| (iface, endpoint))
+        .collect()
+}
+
+#[cfg(test)]
 fn verified_lan<'a>(
     output: &str,
     offered: &'a [(String, IpAddr)],
     port: u16,
 ) -> Option<(&'a str, SocketAddr)> {
-    active_addresses(output)
-        .filter_map(|(rank, iface, addr)| {
-            let (name, ip) = offered
-                .iter()
-                .find(|(name, ip)| name == iface && *ip == IpAddr::V4(addr))?;
-            Some((rank, name.as_str(), SocketAddr::new(*ip, port)))
-        })
-        .min_by_key(|(rank, _, _)| *rank)
-        .map(|(_, name, endpoint)| (name, endpoint))
+    let (iface, endpoint) = verified_lans(output, offered, port).into_iter().next()?;
+    let (name, _) = offered.iter().find(|(name, ip)| {
+        (name == &iface || base_iface_name(name) == iface) && *ip == endpoint.ip()
+    })?;
+    Some((name.as_str(), endpoint))
 }
 
-fn secondary_endpoint(session: &Session, offered: &[(String, IpAddr)]) -> Option<SocketAddr> {
+fn secondary_endpoints(
+    session: &Session,
+    offered: &[(String, IpAddr)],
+) -> Vec<(Option<String>, SocketAddr)> {
     if let Some(&addr) = session.0.secondary.get() {
         if !offered.iter().any(|(_, ip)| *ip == addr.ip()) {
-            session.status(format!("手机未公布指定 IP {}，仅使用 ADB", addr.ip()));
+            session.status(format!("手机未公布指定 IP {}，跳过该直连地址", addr.ip()));
+            return Vec::new();
         }
-        return Some(addr);
+        return vec![(None, addr)];
     }
-    let (serial, port) = session.0.auto_device.get()?;
+    let Some((serial, port)) = session.0.auto_device.get() else {
+        return Vec::new();
+    };
     if offered.iter().all(|(_, ip)| ip.is_loopback()) {
-        session.status("手机仅启用了 ADB。启用 Wi-Fi 网卡后可自动双路连接");
-        return None;
+        session.status("手机仅启用了 ADB。启用 Wi-Fi 或 USB 共享后可自动多路加速");
+        return Vec::new();
     }
     match crate::active_ipv4(serial, session) {
         Ok(output) => {
-            if let Some((name, addr)) = verified_lan(&output, offered, *port) {
-                session.status(format!("自动识别手机网卡 {name} · {}", addr.ip()));
-                return Some(addr);
+            let found = verified_lans(&output, offered, *port);
+            if found.is_empty() {
+                session.status("未匹配到手机已启用的局域网地址");
+                Vec::new()
             } else {
-                session.status("未匹配到手机已启用的局域网地址，仅使用 ADB");
+                let summary: Vec<String> = found
+                    .iter()
+                    .map(|(name, addr)| format!("{name} ({})", addr.ip()))
+                    .collect();
+                session.status(format!("自动识别手机网卡 {}", summary.join(", ")));
+                found
+                    .into_iter()
+                    .map(|(name, addr)| (Some(name), addr))
+                    .collect()
             }
         }
-        Err(e) => session.status(format!("自动识别手机网络失败，仅使用 ADB。{e}")),
+        Err(e) => {
+            session.status(format!("自动识别手机网络失败。{e}"));
+            Vec::new()
+        }
     }
-    None
 }
 
 /// Map announced interfaces to approved endpoints. With a legacy phone every
 /// entry must have a socket. Modern phones explicitly allow redundant routes
-/// to be skipped, but at least one working control path must always remain.
+/// to be skipped. An ADB control connection does not imply permission to
+/// transfer the payload over ADB if no loopback data channels were offered.
+fn plan_endpoints(
+    offered: &[(String, IpAddr)],
+    peer: SocketAddr,
+    adb: bool,
+    secondaries: &[(Option<String>, SocketAddr)],
+    can_skip: bool,
+) -> Vec<Option<SocketAddr>> {
+    let mut chosen: Vec<_> = offered
+        .iter()
+        .map(|(name, ip)| {
+            if adb && is_adb_channel(name) && ip.is_loopback() {
+                return Some(peer);
+            }
+            let base = base_iface_name(name);
+            if let Some((_, confirmed)) = secondaries.iter().find(|(iface_opt, addr)| {
+                addr.ip() == *ip
+                    && iface_opt
+                        .as_deref()
+                        .is_none_or(|iface| iface == name || iface == base)
+            }) {
+                Some(*confirmed)
+            } else if !can_skip || (!adb && peer.ip() == *ip) {
+                Some(peer)
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !adb && !chosen.is_empty() && chosen.iter().all(Option::is_none) {
+        chosen[0] = Some(peer);
+    }
+    chosen
+}
+
+#[cfg(test)]
 fn endpoints(
     offered: &[(String, IpAddr)],
     peer: SocketAddr,
@@ -206,22 +322,8 @@ fn endpoints(
     secondary: Option<SocketAddr>,
     can_skip: bool,
 ) -> Vec<Option<SocketAddr>> {
-    let mut chosen: Vec<_> = offered
-        .iter()
-        .map(|(_, ip)| {
-            if let Some(confirmed) = secondary.filter(|addr| addr.ip() == *ip) {
-                Some(confirmed)
-            } else if !can_skip || (adb && ip.is_loopback()) || (!adb && peer.ip() == *ip) {
-                Some(peer)
-            } else {
-                None
-            }
-        })
-        .collect();
-    if !chosen.is_empty() && chosen.iter().all(Option::is_none) {
-        chosen[0] = Some(peer);
-    }
-    chosen
+    let list: Vec<_> = secondary.into_iter().map(|addr| (None, addr)).collect();
+    plan_endpoints(offered, peer, adb, &list, can_skip)
 }
 
 // DataByteChannel uses big endian integers and *standard* UTF-8, with a
@@ -275,9 +377,49 @@ fn failure(out: &mut impl Write, error: &anyhow::Error, resume: bool) -> Result<
     Ok(())
 }
 
+fn connect_usb_tether(
+    addr: SocketAddr,
+    session: &Session,
+    max_wait: Duration,
+) -> std::io::Result<TcpStream> {
+    let deadline = Instant::now() + max_wait;
+    let mut warned_route_denied = false;
+    loop {
+        if session.stopped() {
+            return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        }
+        if let IpAddr::V4(v4) = addr.ip() {
+            crate::net_guard::protect_usb_tether_ip(v4, session, &mut warned_route_denied);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+        }
+        match TcpStream::connect_timeout(&addr, remaining.min(Duration::from_millis(1200))) {
+            Ok(stream) => {
+                if let IpAddr::V4(v4) = addr.ip() {
+                    crate::net_guard::protect_usb_tether_ip(v4, session, &mut warned_route_denied);
+                }
+                return Ok(stream);
+            }
+            Err(err) => {
+                if session.stopped() || Instant::now() >= deadline {
+                    return Err(err);
+                }
+                for _ in 0..5 {
+                    if session.stopped() || Instant::now() >= deadline {
+                        return Err(err);
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+        }
+    }
+}
+
 fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
     let peer = ct.peer_addr()?;
-    let timeout = Some(Duration::from_secs(15));
+    let timeout = Some(Duration::from_secs(25));
     ct.set_read_timeout(timeout)?;
     ct.set_write_timeout(timeout)?;
     ct.set_nodelay(true)?;
@@ -310,31 +452,74 @@ fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
         names.push((name, ip));
     }
     let adb = session.0.adb.load(Ordering::Relaxed);
-    let secondary = secondary_endpoint(session, &names);
-    let plan = endpoints(&names, peer, adb, secondary, can_skip);
-    let primary_planned = plan.contains(&Some(peer));
-    if adb && secondary.is_none() && names.iter().any(|(_, ip)| !ip.is_loopback()) {
+    let secondaries = secondary_endpoints(session, &names);
+    let mut warned_route_denied = false;
+    for (iface_opt, addr) in &secondaries {
+        if iface_opt.as_deref().is_some_and(is_usb_tether) {
+            if let IpAddr::V4(v4) = addr.ip() {
+                crate::net_guard::protect_usb_tether_ip(v4, session, &mut warned_route_denied);
+            }
+        }
+    }
+    let plan = plan_endpoints(&names, peer, adb, &secondaries, can_skip);
+    if adb && secondaries.is_empty() && names.iter().any(|(_, ip)| !ip.is_loopback()) {
         if !can_skip {
             session.status("旧版手机需保留全部通道，局域网通道也将使用 ADB");
-        } else if session.0.auto_device.get().is_none() {
+        } else if session.0.auto_device.get().is_none()
+            && session.0.secondary.get().is_none()
+            && plan.contains(&Some(peer))
+        {
             session.status("已选择 adb-only，仅使用 ADB 转发");
         }
     } else if !adb && names.iter().all(|(_, ip)| *ip != peer.ip()) {
         session.status(format!("未匹配手机网卡，使用手填 IP {} 直连", peer.ip()));
     }
     let mut sockets = Vec::with_capacity(count);
-    for ((name, _), endpoint) in names.into_iter().zip(plan) {
+    let mut failed_direct: HashSet<SocketAddr> = HashSet::new();
+    let mut logged_direct: HashSet<(String, SocketAddr)> = HashSet::new();
+    let mut usb_tether_connected = false;
+    for (index, ((name, ip), endpoint)) in names.into_iter().zip(plan).enumerate() {
         ensure!(!session.stopped(), "连接已取消");
+        let base_name = base_iface_name(&name).to_string();
         let socket = match endpoint {
+            Some(_)
+                if adb
+                    && can_skip
+                    && usb_tether_connected
+                    && is_adb_channel(&name)
+                    && ip.is_loopback() =>
+            {
+                None
+            }
+            Some(addr) if addr != peer && failed_direct.contains(&addr) => {
+                if can_skip {
+                    None
+                } else {
+                    Some(TcpStream::connect_timeout(&peer, Duration::from_secs(5)))
+                }
+            }
             Some(addr) if addr != peer => {
-                match TcpStream::connect_timeout(&addr, Duration::from_secs(2)) {
+                let dial = if is_usb_tether(&base_name) && !usb_tether_connected {
+                    connect_usb_tether(addr, session, Duration::from_secs(8))
+                } else {
+                    TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+                };
+                match dial {
                     Ok(stream) => {
-                        session.status(format!("已直连 {addr}，手机网卡 {name}"));
+                        if is_usb_tether(&base_name) {
+                            usb_tether_connected = true;
+                        }
+                        if logged_direct.insert((base_name.clone(), addr)) {
+                            session.status(format!("已直连 {addr}，手机网卡 {base_name}"));
+                        }
                         Some(Ok(stream))
                     }
                     Err(e) => {
-                        session.status(format!("直连 {addr} 失败，改用 ADB。{e}"));
-                        if can_skip && primary_planned {
+                        failed_direct.insert(addr);
+                        if logged_direct.insert((base_name.clone(), addr)) {
+                            session.status(format!("直连 {addr} 失败。{e}"));
+                        }
+                        if can_skip {
                             None
                         } else {
                             Some(TcpStream::connect_timeout(&peer, Duration::from_secs(5)))
@@ -347,6 +532,13 @@ fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
         };
         let Some(socket) = socket else {
             let mut skip = vec![0];
+            if sockets.is_empty() && index + 1 == count {
+                // Sending SKIP for the final channel with no accepted sockets
+                // cannot succeed. Explicitly end the handshake on both peers.
+                utf(&mut skip, &name)?;
+                ct.write_all(&skip)?;
+                bail!("手机未启用 ADB 数据通道，且没有可用的直连通道");
+            }
             utf(&mut skip, SKIP_MARKER)?;
             ct.write_all(&skip)?;
             ensure!(ct.flag()?, "手机拒绝跳过未使用的通道");
@@ -358,12 +550,12 @@ fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
         let socket = socket?;
         session.track(&socket)?;
         socket.set_nodelay(true)?;
-        let io_timeout = Some(Duration::from_secs(180));
+        let io_timeout = Some(DATA_TIMEOUT);
         socket.set_read_timeout(io_timeout)?;
         socket.set_write_timeout(io_timeout)?;
         let options = SockRef::from(&socket);
-        let _ = options.set_recv_buffer_size(4 * BLOCK);
-        let _ = options.set_send_buffer_size(4 * BLOCK);
+        let _ = options.set_recv_buffer_size(8 * BLOCK);
+        let _ = options.set_send_buffer_size(8 * BLOCK);
         ensure!(ct.flag()?, "手机拒绝数据通道");
         sockets.push(socket);
     }
@@ -372,7 +564,11 @@ fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
     let _requested_megabytes = ct.int()?;
     ct.write_all(&[1])?;
     ensure!(ct.flag()?, "手机分配缓冲区失败");
-    ct.write_all(&[0, 0, 0, 0, 0, 1, b'/'])?; // UNIX filesystem, virtual root
+    let mut root = [0, 0, 0, 0, 0, 1, b'/'];
+    if can_skip {
+        root[..4].copy_from_slice(&HFX2.to_be_bytes());
+    }
+    ct.write_all(&root)?;
     ct.set_read_timeout(None)?;
     ensure!(!sockets.is_empty(), "没有可用的传输通道");
     let (usb, direct) = session.0.routes.register(&sockets, adb.then_some(peer))?;
@@ -487,6 +683,11 @@ pub fn run(mut ct: TcpStream, root: &Path, session: &Session) -> Result<()> {
     let mut streams: HashMap<String, Staged> = HashMap::new();
     while !session.stopped() {
         let op = ct.short()?;
+        if matches!(op, 10 | 20 | 24 | 25) {
+            // A new upload supersedes the one resumable archive in this session.
+            let previous = session.0.resume.lock().unwrap().take();
+            drop(previous);
+        }
         match op {
             0 => break,
             1 => list(&mut ct, root)?,
@@ -561,6 +762,7 @@ pub fn run(mut ct: TcpStream, root: &Path, session: &Session) -> Result<()> {
                 ct.write_all(&[u8::from(ok)])?;
             }
             25 => channels.continuous(&mut ct, root, session)?,
+            26 => channels.windowed(&mut ct, root, session)?,
             _ => bail!("未知 HFX 命令 {op}"),
         }
     }

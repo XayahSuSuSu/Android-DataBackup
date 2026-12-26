@@ -103,6 +103,46 @@ fn route_plan_uses_only_explicit_endpoints_and_preserves_usb_parallelism() {
     let tether = "192.0.2.20:5740".parse().unwrap();
     let fallback = endpoints(&offered, tether, false, None, true);
     assert_eq!(fallback.into_iter().flatten().collect::<Vec<_>>(), [tether]);
+
+    // An ADB control socket by itself must not override disabled ADB fallback.
+    let ncm_only = vec![("ncm0".into(), tether.ip()), ("ncm0_2".into(), tether.ip())];
+    assert_eq!(endpoints(&ncm_only, usb, true, None, true), [None, None]);
+    assert_eq!(
+        endpoints(&ncm_only, usb, true, None, false),
+        [Some(usb), Some(usb)]
+    );
+}
+
+#[test]
+fn no_implicit_adb_fallback_for_unmatched_direct_channels() -> Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    let worker = thread::spawn(move || -> Result<()> {
+        let session = Session::default();
+        session.0.adb.store(true, Ordering::Relaxed);
+        let mut control = TcpStream::connect(addr)?;
+        match handshake(&mut control, &session) {
+            Err(e) => ensure!(e.to_string().contains("ADB"), "{e}"),
+            Ok(_) => bail!("unexpected implicit ADB payload connection"),
+        }
+        Ok(())
+    });
+    let mut ct = listener.accept()?.0;
+    ct.set_read_timeout(Some(Duration::from_secs(4)))?;
+    assert_eq!(&ct.field::<4>()?, b"HFXC");
+    assert_eq!(ct.int()?, 401);
+    let mut hello = vec![1, 0, 0, 0, 2];
+    for name in ["ncm0#HFX-SKIP1", "ncm0_2"] {
+        utf(&mut hello, name)?;
+        hello.extend([4, 192, 0, 2, 7, 0]);
+    }
+    ct.write_all(&hello)?;
+    assert!(!ct.flag()?);
+    assert_eq!(ct.utf()?, SKIP_MARKER);
+    ct.write_all(&[1])?;
+    assert!(!ct.flag()?);
+    assert_eq!(ct.utf()?, "ncm0_2");
+    worker.join().unwrap()
 }
 
 #[test]
@@ -154,7 +194,7 @@ fn exercise_usb_handshake(can_skip: bool) -> Result<()> {
     ct.write_all(&[1, 0, 0, 0, 128])?;
     assert!(ct.flag()?);
     ct.write_all(&[1])?;
-    assert_eq!(ct.int()?, 0);
+    assert_eq!(ct.int()?, if can_skip { HFX2 } else { 0 });
     assert_eq!(ct.utf()?, "/");
     begin(&mut ct)?;
     block(&mut data[0], 0, b"payload", crc32fast::hash(b"payload"))?;
@@ -209,6 +249,61 @@ fn jvm_peer() -> Result<()> {
     run(ct, &root, &Session::default())
 }
 
+/// Opt-in peer for a synthetic phone stream. Never reuse a user backup root,
+/// enable ADB discovery, or change routing to reach either endpoint.
+#[test]
+#[ignore = "requires an explicitly configured phone sending zero-filled payload.bin"]
+fn device_peer() -> Result<()> {
+    fn endpoint(key: &str) -> Result<SocketAddr> {
+        let addr = env::var(key)?.parse::<std::net::SocketAddrV4>()?;
+        ensure!(addr.ip().is_private() && addr.port() != 0, "invalid {key}");
+        Ok(SocketAddr::V4(addr))
+    }
+
+    let usb = endpoint("HFX_DEVICE_USB")?;
+    let session = Session::default();
+    if env::var_os("HFX_DEVICE_WIFI").is_some() {
+        let wifi = endpoint("HFX_DEVICE_WIFI")?;
+        ensure!(
+            wifi.ip() != usb.ip(),
+            "USB and Wi-Fi must use different IPs"
+        );
+        session.0.secondary.set(wifi).unwrap();
+    }
+    let mib = env::var("HFX_DEVICE_MIB")?.parse::<u64>()?;
+    let expected = mib.checked_mul(BLOCK as u64).context("invalid size")?;
+    ensure!(expected != 0, "HFX_DEVICE_MIB must be positive");
+    let root = Scratch::create()?;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let ct = loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        ensure!(!remaining.is_zero(), "device connection timed out");
+        match TcpStream::connect_timeout(&usb, remaining.min(Duration::from_millis(800))) {
+            Ok(ct) => break ct,
+            Err(_) if Instant::now() < deadline => thread::sleep(Duration::from_millis(50)),
+            Err(err) => return Err(err.into()),
+        }
+    };
+    let result = run(ct, &root.0, &session);
+    for entry in session.0.log.lock().unwrap().iter() {
+        println!("{entry}");
+    }
+    result?;
+    let mut archive = fs::File::open(root.0.join("payload.bin"))?;
+    ensure!(
+        archive.metadata()?.len() == expected,
+        "incorrect payload length"
+    );
+    let mut buf = vec![0; BLOCK];
+    let zeros = vec![0; BLOCK];
+    for index in 0..mib {
+        archive.read_exact(&mut buf)?;
+        ensure!(buf == zeros, "nonzero payload in MiB {index}");
+    }
+    println!("verified payload.bin: {mib} MiB of zeros");
+    Ok(())
+}
+
 struct Scratch(PathBuf);
 
 impl Scratch {
@@ -235,6 +330,14 @@ fn phone_with_session(
     root: &Path,
     session: Session,
 ) -> Result<(TcpStream, Vec<TcpStream>, thread::JoinHandle<Result<()>>)> {
+    phone_with_capability(root, session, false)
+}
+
+fn phone_with_capability(
+    root: &Path,
+    session: Session,
+    hfx2: bool,
+) -> Result<(TcpStream, Vec<TcpStream>, thread::JoinHandle<Result<()>>)> {
     let listener = TcpListener::bind(("127.0.0.1", 0))?;
     let addr = listener.local_addr()?;
     let root = root.to_path_buf();
@@ -245,7 +348,7 @@ fn phone_with_session(
     assert_eq!(&ct.field::<4>()?, b"HFXC");
     assert_eq!(ct.int()?, 401);
     let mut hello = vec![1, 0, 0, 0, 2];
-    for name in ["USB_1", "USB_2"] {
+    for name in [if hfx2 { "USB_1#HFX-SKIP1" } else { "USB_1" }, "USB_2"] {
         utf(&mut hello, name)?;
         hello.extend([4, 127, 0, 0, 1, 0]);
     }
@@ -260,9 +363,98 @@ fn phone_with_session(
     ct.write_all(&1024u32.to_be_bytes())?;
     assert!(ct.flag()?);
     ct.write_all(&[1])?;
-    assert_eq!(ct.int()?, 0);
+    assert_eq!(ct.int()?, if hfx2 { HFX2 } else { 0 });
     assert_eq!(ct.utf()?, "/");
     Ok((ct, data, worker))
+}
+
+fn open_window(ct: &mut TcpStream, id: &str, from: u64) -> Result<Option<u64>> {
+    let mut header = 26u16.to_be_bytes().to_vec();
+    utf(&mut header, "/payload.bin")?;
+    header.extend(42u64.to_be_bytes());
+    header.push(1);
+    utf(&mut header, id)?;
+    header.extend(from.to_be_bytes());
+    ct.write_all(&header)?;
+    if !ct.flag()? {
+        assert!(!ct.utf()?.is_empty());
+        return Ok(None);
+    }
+    Ok(Some(ct.long()?))
+}
+
+#[test]
+fn acknowledged_stream_resumes_at_disk_prefix_and_ignores_late_duplicates() -> Result<()> {
+    let root = Scratch::create()?;
+    let session = Session::default();
+    let id = "86954621-b199-4755-81c4-550a99e38248";
+    let dst = root.0.join("payload.bin");
+    fs::write(&dst, b"previous")?;
+    let first = vec![7; BLOCK];
+    let crc = crc32fast::hash(&first);
+    let (mut ct, mut data, worker) = phone_with_capability(&root.0, session.clone(), true)?;
+    assert_eq!(open_window(&mut ct, id, u64::MAX)?, Some(0));
+    block(&mut data[0], 0, &first, crc)?;
+    // Neither the next frame nor EOF may be needed to receive this ACK.
+    assert_eq!(ct.field::<1>()?, [2]);
+    assert_eq!(ct.long()?, BLOCK as u64);
+    data[1].shutdown(std::net::Shutdown::Write)?;
+    assert!(ct.field::<1>().is_err());
+    assert!(worker.join().unwrap().is_err());
+    session.shutdown();
+    assert_eq!(fs::read(&dst)?, b"previous");
+    let (mut ct, mut data, worker) = phone_with_capability(&root.0, session.clone(), true)?;
+    let wrong_id = "86954621-b199-4755-81c4-550a99e38249";
+    assert_eq!(open_window(&mut ct, wrong_id, 0)?, None);
+    assert_eq!(open_window(&mut ct, id, 2 * BLOCK as u64)?, None);
+    // Sender did not retain the last ACK. The receiver can still advance it.
+    assert_eq!(open_window(&mut ct, id, 0)?, Some(BLOCK as u64));
+    block(&mut data[1], 0, &first, crc)?;
+    let tail = b"last 9 bytes";
+    for wire in &mut data {
+        block(wire, BLOCK as u64, tail, crc32fast::hash(tail))?;
+        wire.write_all(&3u16.to_be_bytes())?;
+    }
+    let size = (BLOCK + tail.len()) as u64;
+    assert_eq!(ct.field::<1>()?, [1]);
+    assert_eq!(ct.long()?, size);
+    assert_eq!(fs::read(&dst)?, b"previous");
+    ct.write_all(&[1])?;
+    ct.write_all(&size.to_be_bytes())?;
+    assert!(ct.flag()?);
+    let archive = fs::read(&dst)?;
+    assert!(archive[..BLOCK] == first);
+    assert_eq!(&archive[BLOCK..], tail);
+    assert_eq!(session.0.bytes.load(Ordering::Relaxed), size);
+    assert!(session.0.resume.lock().unwrap().is_none());
+    ct.write_all(&6u16.to_be_bytes())?;
+    assert!(ct.flag()?);
+    worker.join().unwrap()
+}
+
+#[test]
+fn acknowledged_stream_rejects_conflicting_retries_and_crc_errors() -> Result<()> {
+    let root = Scratch::create()?;
+    let dst = root.0.join("payload.bin");
+    fs::write(&dst, b"previous")?;
+    for bad_crc in [false, true] {
+        let session = Session::default();
+        let (mut ct, mut data, worker) = phone_with_capability(&root.0, session.clone(), true)?;
+        let id = "86954621-b199-4755-81c4-550a99e38248";
+        assert_eq!(open_window(&mut ct, id, u64::MAX)?, Some(0));
+        if !bad_crc {
+            block(&mut data[0], 0, b"aaa", crc32fast::hash(b"aaa"))?;
+        }
+        let crc = if bad_crc { 0 } else { crc32fast::hash(b"bbb") };
+        block(&mut data[0], 0, b"bbb", crc)?;
+        assert_eq!(ct.field::<1>()?, [0]);
+        assert!(ct.utf()?.contains(if bad_crc { "CRC32" } else { "冲突" }));
+        assert!(worker.join().unwrap().is_err());
+        assert!(session.0.resume.lock().unwrap().is_none());
+        assert_eq!(fs::read(&dst)?, b"previous");
+        assert_eq!(fs::read_dir(&root.0)?.count(), 1);
+    }
+    Ok(())
 }
 
 fn begin(ct: &mut TcpStream) -> Result<()> {
@@ -426,4 +618,233 @@ fn loopback_benchmark() -> Result<()> {
     ct.write_all(&6u16.to_be_bytes())?;
     assert!(ct.flag()?);
     worker.join().unwrap()
+}
+
+#[test]
+fn multi_interface_discovery_maps_all_verified_direct_streams() {
+    assert_eq!(base_iface_name("wlan0"), "wlan0");
+    assert_eq!(base_iface_name("wlan0_4"), "wlan0");
+    assert_eq!(base_iface_name("rndis0_2"), "rndis0");
+    assert_eq!(base_iface_name("USB_ADB"), "USB_ADB");
+    assert_eq!(base_iface_name("USB_ADB_3"), "USB_ADB_3");
+    assert!(!is_usb_tether("USB_ADB"));
+    assert!(!is_usb_tether("USB_ADB_3"));
+    assert!(is_usb_tether("usb0"));
+    assert!(is_usb_tether("ncm0_8"));
+
+    let active = "1: lo    inet 127.0.0.1/8 scope host lo\n\
+        9: rndis0    inet 192.0.2.7/24 scope global rndis0\n\
+        18: wlan0@if2   inet 192.0.2.8/24 brd 192.0.2.255 scope global wlan0\n";
+    let usb: SocketAddr = "127.0.0.1:49786".parse().unwrap();
+    let rndis: SocketAddr = "192.0.2.7:5740".parse().unwrap();
+    let wifi: SocketAddr = "192.0.2.8:5740".parse().unwrap();
+    let offered = vec![
+        ("rndis0".into(), rndis.ip()),
+        ("rndis0_2".into(), rndis.ip()),
+        ("USB_ADB_1".into(), usb.ip()),
+        ("USB_ADB_2".into(), usb.ip()),
+        ("wlan0".into(), wifi.ip()),
+        ("wlan0_2".into(), wifi.ip()),
+    ];
+    let lans = verified_lans(active, &offered, 5740);
+    assert_eq!(lans, vec![("wlan0".into(), wifi), ("rndis0".into(), rndis)]);
+    let secondaries: Vec<_> = lans.into_iter().map(|(n, a)| (Some(n), a)).collect();
+    assert_eq!(
+        plan_endpoints(&offered, usb, true, &secondaries, true),
+        vec![
+            Some(rndis),
+            Some(rndis),
+            Some(usb),
+            Some(usb),
+            Some(wifi),
+            Some(wifi)
+        ]
+    );
+}
+
+#[test]
+fn interrupted_frame_wakes_other_channels_and_preserves_existing_archive() -> Result<()> {
+    let root = Scratch::create()?;
+    let archive = root.0.join("存档 🌈.tar");
+    fs::write(&archive, b"previous")?;
+    let (mut ct, mut data, worker) = phone(&root.0)?;
+    begin(&mut ct)?;
+    // Channel 0 is blocked in recv waiting for another header when channel 1
+    // disconnects in the middle of a full-sized block.
+    let mut partial = 2u16.to_be_bytes().to_vec();
+    partial.extend(0u64.to_be_bytes());
+    partial.extend((BLOCK as u32).to_be_bytes());
+    partial.extend(0u32.to_be_bytes());
+    partial.extend([42; 1024]);
+    data[1].write_all(&partial)?;
+    data[1].shutdown(std::net::Shutdown::Write)?;
+    assert!(!ct.flag()?);
+    assert!(!ct.utf()?.is_empty());
+    assert!(worker.join().unwrap().is_err());
+    assert_eq!(fs::read(&archive)?, b"previous");
+    assert_eq!(fs::read_dir(&root.0)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn continuous_reorders_short_frames_across_full_blocks_and_pack_abort() -> Result<()> {
+    let root = Scratch::create()?;
+    let archive = root.0.join("存档 🌈.tar");
+    fs::write(&archive, b"previous")?;
+    let (mut ct, mut data, worker) = phone(&root.0)?;
+    let mut pieces = vec![31; 65];
+    pieces.extend([BLOCK, 91, BLOCK, BLOCK, BLOCK, BLOCK, 4095]);
+    let expected: Vec<u8> = (0..pieces.iter().sum::<usize>())
+        .map(|i| (i * 37 + i / 4096 * 13) as u8)
+        .collect();
+    for pack_ok in [false, true] {
+        begin(&mut ct)?;
+        let mut pos = pieces[0];
+        for &len in &pieces[1..] {
+            let bytes = &expected[pos..pos + len];
+            block(&mut data[0], pos as u64, bytes, crc32fast::hash(bytes))?;
+            pos += len;
+        }
+        let first = &expected[..pieces[0]];
+        block(&mut data[1], 0, first, crc32fast::hash(first))?;
+        if pack_ok {
+            assert!(commit(&mut ct, &mut data, expected.len() as u64)?);
+            assert!(fs::read(&archive)? == expected);
+        } else {
+            for stream in &mut data {
+                stream.write_all(&3u16.to_be_bytes())?;
+            }
+            assert!(ct.flag()?);
+            let mut ack = vec![0];
+            ack.extend((expected.len() as u64).to_be_bytes());
+            utf(&mut ack, "pack failed")?;
+            ct.write_all(&ack)?;
+            assert!(ct.flag()?);
+            assert_eq!(fs::read(&archive)?, b"previous");
+        }
+    }
+    ct.write_all(&6u16.to_be_bytes())?;
+    assert!(ct.flag()?);
+    worker.join().unwrap()?;
+    assert_eq!(fs::read_dir(&root.0)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn usb_tether_connection_skips_redundant_adb_channels() -> Result<()> {
+    let root = Scratch::create()?;
+    let listener = TcpListener::bind(("127.0.0.1", 0))?;
+    let tether = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = listener.local_addr()?;
+    let tether_addr = tether.local_addr()?;
+    let folder = root.0.clone();
+    let session = Session::default();
+    session.0.adb.store(true, Ordering::Relaxed);
+    let _ = session.0.secondary.set(tether_addr);
+    let s = session.clone();
+    let worker = thread::spawn(move || run(TcpStream::connect(addr)?, &folder, &s));
+    let mut ct = listener.accept()?.0;
+    ct.set_read_timeout(Some(Duration::from_secs(4)))?;
+    ct.set_nodelay(true)?;
+    assert_eq!(&ct.field::<4>()?, b"HFXC");
+    assert_eq!(ct.int()?, 401);
+    let mut hello = vec![1, 0, 0, 0, 3];
+    utf(&mut hello, &format!("rndis0{SKIP_MARKER}"))?;
+    hello.extend([4, 127, 0, 0, 1, 0]);
+    utf(&mut hello, "USB_ADB_1")?;
+    hello.extend([4, 127, 0, 0, 1, 0]);
+    utf(&mut hello, "USB_ADB_2")?;
+    hello.extend([4, 127, 0, 0, 1, 0]);
+    ct.write_all(&hello)?;
+
+    assert!(ct.flag()?);
+    assert_eq!(ct.utf()?, "rndis0");
+    let mut data = vec![tether.accept()?.0];
+    ct.write_all(&[1])?;
+
+    for _ in 0..2 {
+        assert!(!ct.flag()?);
+        assert_eq!(ct.utf()?, SKIP_MARKER);
+        ct.write_all(&[1])?;
+    }
+    ct.write_all(&128u32.to_be_bytes())?;
+    assert!(ct.flag()?);
+    ct.write_all(&[1])?;
+    assert_eq!(ct.int()?, HFX2);
+    assert_eq!(ct.utf()?, "/");
+    begin(&mut ct)?;
+    block(&mut data[0], 0, b"tether", crc32fast::hash(b"tether"))?;
+    assert!(commit(&mut ct, &mut data, 6)?);
+    assert_eq!(fs::read(root.0.join("存档 🌈.tar"))?, b"tether");
+    ct.write_all(&6u16.to_be_bytes())?;
+    assert!(ct.flag()?);
+    worker.join().unwrap()
+}
+
+#[test]
+fn continuous_reorder_handles_lagging_slow_channel_with_exact_output() -> Result<()> {
+    let root = Scratch::create()?;
+    let (mut ct, mut data, worker) = phone(&root.0)?;
+    let total_blocks = 12usize;
+    let mut expected = Vec::with_capacity(total_blocks * BLOCK);
+    for idx in 0..total_blocks {
+        let mut blk = vec![(idx as u8).wrapping_mul(37).wrapping_add(11); BLOCK];
+        blk[0] = idx as u8;
+        blk[BLOCK - 1] = (idx as u8) ^ 0x5A;
+        expected.extend_from_slice(&blk);
+    }
+
+    begin(&mut ct)?;
+    // Channel 0 sends blocks 1..11 ahead of block 0; channel 1 sends block 0 last.
+    for idx in 1..total_blocks {
+        let start = idx * BLOCK;
+        let slice = &expected[start..start + BLOCK];
+        block(&mut data[0], start as u64, slice, crc32fast::hash(slice))?;
+    }
+    thread::sleep(Duration::from_millis(30));
+    let first = &expected[0..BLOCK];
+    block(&mut data[1], 0, first, crc32fast::hash(first))?;
+
+    assert!(commit(&mut ct, &mut data, expected.len() as u64)?);
+    let actual = fs::read(root.0.join("存档 🌈.tar"))?;
+    assert_eq!(actual.len(), expected.len());
+    assert!(actual == expected, "reordered stream content mismatch");
+    ct.write_all(&6u16.to_be_bytes())?;
+    assert!(ct.flag()?);
+    worker.join().unwrap()
+}
+
+#[test]
+fn usb_tether_connect_retries_until_interface_ready_and_respects_stop() -> Result<()> {
+    let probe = TcpListener::bind(("127.0.0.1", 0))?;
+    let addr = probe.local_addr()?;
+    drop(probe);
+
+    let session = Session::default();
+    let bind_thread = thread::spawn(move || -> Result<TcpStream> {
+        thread::sleep(Duration::from_millis(300));
+        let listener = TcpListener::bind(addr)?;
+        let (stream, _) = listener.accept()?;
+        Ok(stream)
+    });
+    let client = connect_usb_tether(addr, &session, Duration::from_secs(3))?;
+    let _server = bind_thread.join().unwrap()?;
+    drop(client);
+
+    let stopped = Session::default();
+    stopped.stop();
+    let ready = TcpListener::bind(("127.0.0.1", 0))?;
+    assert_eq!(
+        connect_usb_tether(ready.local_addr()?, &stopped, Duration::from_secs(5))
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::Interrupted
+    );
+    let dead_probe = TcpListener::bind(("127.0.0.1", 0))?;
+    let dead_addr = dead_probe.local_addr()?;
+    drop(dead_probe);
+    let started = Instant::now();
+    assert!(connect_usb_tether(dead_addr, &stopped, Duration::from_secs(5)).is_err());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    Ok(())
 }

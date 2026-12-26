@@ -198,4 +198,15 @@ object Tar {
         val safeTar = "($parts; rc=\$?; [ \$rc -eq 0 ] || [ \$rc -eq 1 ])"
         return StreamCommand(safeTar, extra)
     }
+
+    // GNU tar prints `Total bytes written: 123456789 (118MiB, 172MiB/s)` on stderr when `--totals` is set.
+    private val totalBytesRegex = Regex("""(?m)^Total bytes written:[ \t]*(\d+)(?=[ \t\r]|$)""")
+
+    fun parseTotalBytesWritten(logs: List<String>): Long? {
+        for (i in logs.indices.reversed()) {
+            val value = totalBytesRegex.findAll(logs[i]).lastOrNull()?.groupValues?.get(1)?.toLongOrNull()
+            if (value != null) return value
+        }
+        return null
+    }
 }

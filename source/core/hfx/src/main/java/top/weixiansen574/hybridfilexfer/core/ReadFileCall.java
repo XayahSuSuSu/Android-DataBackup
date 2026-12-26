@@ -186,7 +186,7 @@ public abstract class ReadFileCall implements Callable<Void> {
         }
     }
 
-    private void recycleAllBuffer() {
+    final void recycleAllBuffer() {
         FileBlock fileBlock;
         while ((fileBlock = deque.poll()) != null) {
             if (fileBlock.data != null) {

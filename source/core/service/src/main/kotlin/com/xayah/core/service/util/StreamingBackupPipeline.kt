@@ -5,9 +5,15 @@ import com.xayah.core.network.client.StreamingCloudClient
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.command.Tar
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -25,9 +31,52 @@ data class StreamBackupResult(
     val logs: List<String>,
 )
 
+// Directory sizes, tar records (headers and padding), and compressed bytes
+// have distinct meanings. Never persist an estimate as a fresh source size.
+internal data class StreamSourceSize(val estimate: Long, val measured: Long)
+
+internal inline fun streamSourceSize(hint: Long?, measure: () -> Long): StreamSourceSize {
+    if (hint != null && hint > 0) return StreamSourceSize(hint, 0L)
+    val measured = measure().coerceAtLeast(0L)
+    return StreamSourceSize(measured, measured)
+}
+
+internal fun resolveEffectiveCompressor(compressor: String, fastZstdMode: Boolean): String {
+    if (!fastZstdMode) return compressor
+    return if (compressor.trim() == "zstd -T0 -q -1") {
+        "zstd -T0 -q --fast=8"
+    } else {
+        compressor
+    }
+}
+
+// A partial or even full-length last chunk might not have passed CRC before
+// disconnect. Re-send it from its start, but never append after a failed resume
+// or create a hole when the receiver has lost an earlier, already-deleted chunk.
+internal inline fun appendChunkWithRetry(offset: Long, length: Long, resume: () -> Long, append: () -> Unit) {
+    repeat(5) { attempt ->
+        if (attempt > 0) {
+            val size = try {
+                resume()
+            } catch (e: IOException) {
+                if (attempt == 4) throw e
+                return@repeat
+            }
+            if (size !in offset..(offset + length)) {
+                throw IOException("Cannot resume at $size, expected $offset..${offset + length}")
+            }
+        }
+        try {
+            append()
+            return
+        } catch (e: IOException) {
+            if (attempt == 4) throw e
+        }
+    }
+}
+
 object StreamingBackupPipeline {
     private data class ChunkTask(
-        val chunkIndex: Int,
         val chunkFile: File,
         val offset: Long,
         val length: Long,
@@ -43,12 +92,15 @@ object StreamingBackupPipeline {
         remoteTargetPath: String,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long, bufferUsedBytes: Long, bufferMaxBytes: Long) -> Unit = { _, _, _, _ -> },
     ): StreamBackupResult {
+        val command = if (client.fastZstdMode) {
+            streamCommand.copy(compressor = resolveEffectiveCompressor(streamCommand.compressor, true))
+        } else streamCommand
         if (client.continuousStream) {
             return streamContinuousZeroDisk(
                 client = client,
                 rootService = rootService,
                 binDir = binDir,
-                streamCommand = streamCommand,
+                streamCommand = command,
                 remoteTargetPath = remoteTargetPath,
                 onProgress = onProgress,
             )
@@ -58,7 +110,7 @@ object StreamingBackupPipeline {
             rootService = rootService,
             bufferPool = bufferPool,
             binDir = binDir,
-            streamCommand = streamCommand,
+            streamCommand = command,
             remoteTargetPath = remoteTargetPath,
             onProgress = onProgress,
         )
@@ -76,18 +128,35 @@ object StreamingBackupPipeline {
         val lastModified = System.currentTimeMillis()
         var rootProcessStarted = false
         var stderrCollected = ""
+        val transferContext = currentCoroutineContext()
+        // Binder waitForExit and blocking pipe reads are not coroutine
+        // suspension points. Kill only this job's packer on cancellation.
+        val cancelPack = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                if (!transferContext.isActive) withContext(NonCancellable + Dispatchers.IO) {
+                    runCatching { rootService.killStreamingCommand(sessionId) }
+                }
+            }
+        }
         try {
+            transferContext.ensureActive()
             val pfd = rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)
             rootProcessStarted = true
             val totalCompressed = ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
+                transferContext.ensureActive()
                 client.streamContinuous(
                     inputStream = input,
                     targetVirtualPath = remoteTargetPath,
                     lastModified = lastModified,
+                    checkActive = { transferContext.ensureActive() },
                     validatePackResult = {
+                        transferContext.ensureActive()
                         val exitCode = runBlocking { rootService.waitStreamingCommand(sessionId) }
                         stderrCollected = runBlocking { rootService.getStreamingCommandStderr(sessionId) }
                         rootProcessStarted = false
+                        transferContext.ensureActive()
                         if (exitCode == 0) {
                             true to ""
                         } else {
@@ -107,9 +176,10 @@ object StreamingBackupPipeline {
             )
         } catch (e: Throwable) {
             if (rootProcessStarted) {
-                runCatching { rootService.killStreamingCommand(sessionId) }
-                runCatching { stderrCollected = rootService.getStreamingCommandStderr(sessionId) }
+                stderrCollected = withContext(NonCancellable) { rootService.killStreamingCommand(sessionId) }
             }
+            if (e is CancellationException) throw e
+            currentCoroutineContext().ensureActive()
             val logs = mutableListOf("Continuous stream error: ${e.message ?: e}")
             if (stderrCollected.isNotBlank()) logs.add(stderrCollected)
             StreamBackupResult(
@@ -117,6 +187,8 @@ object StreamingBackupPipeline {
                 compressedBytes = 0L,
                 logs = logs,
             )
+        } finally {
+            cancelPack.cancel()
         }
     }
 
@@ -137,17 +209,25 @@ object StreamingBackupPipeline {
         val totalProducedBytes = AtomicLong(0L)
         val uploadedTotalBytes = AtomicLong(0L)
         val lastSpeedBytesPerSec = AtomicLong(0L)
+        val abortStderr = AtomicReference("")
+        val chunkQueue = Channel<ChunkTask>(Channel.UNLIMITED, onUndeliveredElement = { bufferPool.release(it.length) })
         var streamStartedOnRemote = false
         var rootProcessStarted = false
+        var readEnd: ParcelFileDescriptor? = null
+
+        suspend fun abortPack() = withContext(NonCancellable) {
+            val stderr = rootService.killStreamingCommand(sessionId)
+            if (stderr.isNotBlank()) abortStderr.set(stderr)
+        }
 
         try {
             client.streamBegin(streamId, remoteTargetPath, lastModified)
             streamStartedOnRemote = true
 
             val pfd = rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)
+            readEnd = pfd
             rootProcessStarted = true
 
-            val chunkQueue = Channel<ChunkTask>(Channel.UNLIMITED)
             val chunkSize = bufferPool.effectiveChunkBytes
 
             coroutineScope {
@@ -157,7 +237,7 @@ object StreamingBackupPipeline {
                     var totalOffset = 0L
                     try {
                         ParcelFileDescriptor.AutoCloseInputStream(pfd).use { input ->
-                            var firstRead = input.read(readBuf)
+                            val firstRead = input.read(readBuf)
                             if (firstRead == -1) {
                                 // 0 字节空流：直接结束，后续 STREAM_COMMIT(0)
                                 return@use
@@ -165,7 +245,7 @@ object StreamingBackupPipeline {
 
                             var pendingLen = firstRead
                             while (pendingLen > 0 && failure.get() == null) {
-                                bufferPool.acquire(chunkSize) { failure.get() != null }
+                                bufferPool.acquire(chunkSize) { !isActive || failure.get() != null }
                                 val chunkFile = File(jobDir, "chunk_%06d.part".format(chunkIndex))
                                 val crc = CRC32()
                                 var writtenInChunk = 0L
@@ -180,6 +260,7 @@ object StreamingBackupPipeline {
                                         pendingLen = 0
 
                                         while (writtenInChunk < chunkSize && failure.get() == null) {
+                                            ensureActive()
                                             val maxRead = minOf(readBuf.size.toLong(), chunkSize - writtenInChunk).toInt()
                                             val n = input.read(readBuf, 0, maxRead)
                                             if (n == -1) {
@@ -193,17 +274,19 @@ object StreamingBackupPipeline {
                                         }
                                         fos.flush()
                                     }
+                                    ensureActive()
+                                    if (failure.get() != null) break
                                     bufferPool.adjustAndReleaseDelta(chunkSize, writtenInChunk)
+                                    // send() hands ownership to the receiver or onUndeliveredElement.
+                                    transferredToQueue = true
                                     chunkQueue.send(
                                         ChunkTask(
-                                            chunkIndex = chunkIndex,
                                             chunkFile = chunkFile,
                                             offset = totalOffset,
                                             length = writtenInChunk,
                                             crc32 = crc.value,
                                         )
                                     )
-                                    transferredToQueue = true
                                     totalOffset += writtenInChunk
                                     totalProducedBytes.set(totalOffset)
                                     chunkIndex++
@@ -222,10 +305,9 @@ object StreamingBackupPipeline {
                             }
                         }
                     } catch (e: Throwable) {
-                        if (e !is CancellationException) {
-                            failure.compareAndSet(null, e)
-                        }
-                        rootService.killStreamingCommand(sessionId)
+                        failure.compareAndSet(null, e)
+                        abortPack()
+                        if (e is CancellationException) throw e
                     } finally {
                         chunkQueue.close()
                     }
@@ -234,17 +316,14 @@ object StreamingBackupPipeline {
                 val consumer = launch(Dispatchers.IO) {
                     try {
                         for (task in chunkQueue) {
-                            if (failure.get() != null) {
-                                task.chunkFile.delete()
-                                bufferPool.release(task.length)
-                                continue
-                            }
-                            var attempts = 0
-                            var chunkSuccess = false
-                            var lastErr: Exception? = null
-                            while (attempts < 5 && !chunkSuccess && failure.get() == null) {
-                                attempts++
-                                try {
+                            try {
+                                if (failure.get() != null) break
+                                appendChunkWithRetry(task.offset, task.length, resume = {
+                                    ensureActive()
+                                    client.reconnectTransport()
+                                    client.streamResume(streamId, remoteTargetPath, lastModified)
+                                }) {
+                                    ensureActive()
                                     client.streamAppendChunk(
                                         streamId = streamId,
                                         chunkFilePath = task.chunkFile.absolutePath,
@@ -252,39 +331,19 @@ object StreamingBackupPipeline {
                                         chunkCrc32 = task.crc32,
                                         onProgress = { sent, _ ->
                                             onProgress(
-                                                uploadedTotalBytes.get() + sent,
+                                                task.offset + sent,
                                                 lastSpeedBytesPerSec.get(),
                                                 bufferPool.usedBytes.get(),
                                                 bufferPool.effectiveMaxBytes,
                                             )
                                         },
-                                        onSpeedBytesPerSec = { spd ->
-                                            lastSpeedBytesPerSec.set(spd)
-                                        },
+                                        onSpeedBytesPerSec = lastSpeedBytesPerSec::set,
                                     )
-                                    chunkSuccess = true
-                                } catch (ioe: IOException) {
-                                    lastErr = ioe
-                                    if (attempts >= 5) break
-                                    // 断线保护：不删除 task.chunkFile，等待 PC 自动重连后 STREAM_RESUME 续传当前分片
-                                    runCatching {
-                                        client.reconnectTransport()
-                                        client.streamResume(streamId, remoteTargetPath, lastModified)
-                                    }.onFailure { reconnectErr ->
-                                        lastErr = IOException("Reconnect/Resume failed: ${reconnectErr.message}", reconnectErr)
-                                    }
                                 }
-                            }
-                            if (!chunkSuccess) {
-                                val err = lastErr ?: IOException("Chunk ${task.chunkIndex} upload failed")
-                                failure.compareAndSet(null, err)
-                                rootService.killStreamingCommand(sessionId)
+                            } finally {
                                 task.chunkFile.delete()
                                 bufferPool.release(task.length)
-                                break
                             }
-                            task.chunkFile.delete()
-                            bufferPool.release(task.length)
                             val doneBytes = uploadedTotalBytes.addAndGet(task.length)
                             onProgress(
                                 doneBytes,
@@ -294,10 +353,9 @@ object StreamingBackupPipeline {
                             )
                         }
                     } catch (e: Throwable) {
-                        if (e !is CancellationException) {
-                            failure.compareAndSet(null, e)
-                        }
-                        rootService.killStreamingCommand(sessionId)
+                        failure.compareAndSet(null, e)
+                        abortPack()
+                        if (e is CancellationException) throw e
                     }
                 }
 
@@ -305,12 +363,16 @@ object StreamingBackupPipeline {
                 consumer.join()
             }
 
-            val exitCode = if (rootProcessStarted) rootService.waitStreamingCommand(sessionId) else -1
-            val stderrLog = if (rootProcessStarted) rootService.getStreamingCommandStderr(sessionId) else ""
+            val exitCode = rootService.waitStreamingCommand(sessionId)
+            val stderrLog = rootService.getStreamingCommandStderr(sessionId).ifBlank { abortStderr.get() }
+            rootProcessStarted = false
             val err = failure.get()
 
+            currentCoroutineContext().ensureActive()
+            if (err is CancellationException) throw err
             return if (err == null && exitCode == 0) {
                 val finalSize = totalProducedBytes.get()
+                check(uploadedTotalBytes.get() == finalSize) { "Some archive chunks were not uploaded" }
                 client.streamCommit(streamId, finalSize)
                 StreamBackupResult(
                     isSuccess = true,
@@ -333,17 +395,21 @@ object StreamingBackupPipeline {
             }
         } catch (e: Throwable) {
             if (rootProcessStarted) {
-                rootService.killStreamingCommand(sessionId)
+                abortPack()
             }
             if (streamStartedOnRemote) {
                 runCatching { client.streamAbort(streamId) }
             }
+            if (e is CancellationException) throw e
+            currentCoroutineContext().ensureActive()
             return StreamBackupResult(
                 isSuccess = false,
                 compressedBytes = 0L,
-                logs = listOf("Streaming pipeline exception: ${e.message ?: e}"),
+                logs = listOf("Streaming pipeline exception: ${e.message ?: e}", abortStderr.get()).filter { it.isNotBlank() },
             )
         } finally {
+            chunkQueue.cancel()
+            runCatching { readEnd?.close() }
             // 兜底清理该任务目录，确保绝不残留本地垃圾分片
             runCatching { jobDir.deleteRecursively() }
         }

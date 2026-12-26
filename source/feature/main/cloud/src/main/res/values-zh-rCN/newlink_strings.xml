@@ -1,0 +1,28 @@
+<resources>
+    <string name="newlink_setup">HybridXfer 新链路 (NCM)</string>
+    <string name="newlink_tether_status">USB NCM / RNDIS 网络共享状态</string>
+    <string name="newlink_tether_active">已检测到 USB 网络共享网卡：%1$s</string>
+    <string name="newlink_tether_missing">未检测到 USB 网络共享网卡 (ncm/rndis/usb)。开启系统「USB 网络共享」可绕开 ADB 转发约 200 MiB/s 的上限。</string>
+    <string name="newlink_open_tether_settings">打开系统网络共享设置</string>
+    <string name="newlink_ncm_parallel">USB NCM / RNDIS 并行通道数</string>
+    <string name="newlink_ncm_parallel_desc">这里设置并发上限。新版连续流最多从 6 路 USB 起步，遇到丢包或写入阻塞时降低并发，稳定后逐步恢复。</string>
+    <string name="newlink_confirmed_desc">开启 CRC32 并使用新版电脑端，可按电脑已写入的数据量显示进度。短暂断线时，保持两端程序运行可尝试续传。</string>
+    <string name="newlink_crc_desc">校验每个传输块。关闭后使用旧连续流协议，无法跨通道补发或在断线后续传当前连续流。</string>
+    <string name="newlink_fallback_adb">无 NCM 时自动回退 USB_ADB</string>
+    <string name="newlink_fallback_adb_desc">未开 USB 共享时仍可正常备份；一旦 NCM/RNDIS 建链成功将自动跳过 ADB。</string>
+    <string name="newlink_adb_fallback_parallel">ADB 回退并行通道数</string>
+    <string name="newlink_wifi_agg">叠加 Wi-Fi 高速直连</string>
+    <string name="newlink_wifi_agg_desc">新版连续流最多从 2 路 Wi-Fi 起步。USB 通道变慢时，Wi-Fi 可以补发尚未确认的数据块。</string>
+    <string name="newlink_wifi_parallel">Wi-Fi 直连并行通道数</string>
+    <string name="newlink_no_wifi_found">当前未检测到可用的 Wi-Fi 网卡。</string>
+    <string name="newlink_isolation_note">本模式与旧版 HybridXfer 完全隔离，新链路调优不会影响旧模式账号。</string>
+    <string name="newlink_auto_tether">自动开启 USB 高速共享 (Root)</string>
+    <string name="newlink_auto_tether_desc">连接时自动拉起本地 USB NCM/RNDIS 通道，并自动保护电脑默认上网路由不被接管，绕开约 200 MiB/s ADB 上限。</string>
+    <string name="newlink_prefer_ncm">优先使用 USB NCM（关闭则优先 RNDIS）</string>
+    <string name="newlink_prefer_ncm_desc">优先尝试 NCM，若当前系统/驱动未就绪则自动回退 RNDIS。</string>
+    <string name="newlink_stop_tether">关闭 USB 共享</string>
+    <string name="newlink_one_tap_enable">一键开启高速 USB 通道</string>
+    <string name="newlink_fast_zstd">ZSTD 极速流压缩 (--fast=8)</string>
+    <string name="newlink_fast_zstd_desc">仍生成标准 .tar.zst 归档，避免单流 zstd -1 成为 600+ MiB/s 链路的瓶颈。</string>
+</resources>
+

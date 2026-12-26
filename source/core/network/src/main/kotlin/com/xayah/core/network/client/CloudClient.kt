@@ -5,6 +5,7 @@ import com.xayah.core.model.CloudType
 import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.FTPExtra
 import com.xayah.core.model.database.HybridXferExtra
+import com.xayah.core.model.database.HybridXferNewLinkExtra
 import com.xayah.core.model.database.SFTPExtra
 import com.xayah.core.model.database.SMBExtra
 import com.xayah.core.model.database.WebDAVExtra
@@ -56,5 +57,10 @@ fun CloudEntity.getCloud() = when (this.type) {
     CloudType.HYBRID_XFER -> {
         val extra = getExtraEntity<HybridXferExtra>() ?: HybridXferExtra()
         HybridXferClientImpl(this, extra)
+    }
+
+    CloudType.HYBRID_XFER_NCM -> {
+        val extra = getExtraEntity<HybridXferNewLinkExtra>() ?: HybridXferNewLinkExtra()
+        HybridXferNewLinkClientImpl(this, extra)
     }
 }

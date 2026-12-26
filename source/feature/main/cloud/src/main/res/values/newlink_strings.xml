@@ -1,0 +1,28 @@
+<resources>
+    <string name="newlink_setup">HybridXfer New Link (NCM)</string>
+    <string name="newlink_tether_status">USB NCM / RNDIS status</string>
+    <string name="newlink_tether_active">Detected USB tether: %1$s</string>
+    <string name="newlink_tether_missing">No USB tether interface (ncm/rndis/usb) detected. Turn on USB tethering in system settings to bypass ADB throughput limits.</string>
+    <string name="newlink_open_tether_settings">Open USB tethering settings</string>
+    <string name="newlink_ncm_parallel">USB NCM / RNDIS parallel channels</string>
+    <string name="newlink_ncm_parallel_desc">Sets the maximum. Confirmed streams start with up to 6 USB channels and adjust concurrency as link conditions change.</string>
+    <string name="newlink_confirmed_desc">With CRC32 and a compatible PC, progress counts bytes written on the PC. Keep both apps running to allow recovery after a brief interruption.</string>
+    <string name="newlink_crc_desc">Checks every block. Disabling CRC32 uses the legacy continuous stream without cross-channel retries or in-session recovery.</string>
+    <string name="newlink_fallback_adb">Auto-fallback to USB_ADB when NCM is off</string>
+    <string name="newlink_fallback_adb_desc">Keeps backups working when USB tethering is disabled; skipped automatically once NCM/RNDIS connects.</string>
+    <string name="newlink_adb_fallback_parallel">ADB fallback parallel channels</string>
+    <string name="newlink_wifi_agg">Aggregate high-speed Wi-Fi direct link</string>
+    <string name="newlink_wifi_agg_desc">Confirmed streams start with up to 2 Wi-Fi channels. Wi-Fi can resend unconfirmed blocks when USB stalls.</string>
+    <string name="newlink_wifi_parallel">Wi-Fi direct parallel channels</string>
+    <string name="newlink_no_wifi_found">No active Wi-Fi interface detected.</string>
+    <string name="newlink_isolation_note">Isolated from the classic HybridXfer mode. Changes here will not affect existing HybridXfer accounts.</string>
+    <string name="newlink_auto_tether">Auto-enable USB high-speed tether (Root)</string>
+    <string name="newlink_auto_tether_desc">Automatically activates local USB NCM/RNDIS tethering on connect with automatic PC network route protection, bypassing the ~200 MiB/s ADB ceiling.</string>
+    <string name="newlink_prefer_ncm">Prefer USB NCM (off = prefer RNDIS)</string>
+    <string name="newlink_prefer_ncm_desc">Tries NCM first, falling back to RNDIS automatically if Windows/ROM does not bind NCM.</string>
+    <string name="newlink_stop_tether">Stop USB tether</string>
+    <string name="newlink_one_tap_enable">One-tap enable high-speed USB</string>
+    <string name="newlink_fast_zstd">ZSTD ultra-fast stream (--fast=8)</string>
+    <string name="newlink_fast_zstd_desc">Produces standard .tar.zst archives while preventing single-stream zstd -1 from capping 600+ MiB/s USB links.</string>
+</resources>
+

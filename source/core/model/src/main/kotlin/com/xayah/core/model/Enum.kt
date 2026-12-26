@@ -95,6 +95,7 @@ enum class CloudType(val title: String) {
     SMB("SMB / CIFS"),
     SFTP("SFTP"),
     HYBRID_XFER("HybridXfer"),
+    HYBRID_XFER_NCM("HybridXfer 新链路 (NCM)"),
 }
 
 enum class SmbVersion(val text: String) {

@@ -28,6 +28,7 @@ import java.nio.channels.Selector
 import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
+import java.util.Timer
 import java.util.concurrent.Callable
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingDeque
@@ -36,6 +37,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import java.util.zip.CRC32
 import kotlin.concurrent.withLock
+import kotlin.concurrent.schedule
 
 // V401 peers which predate selective linking treat this as an opaque interface
 // name and echo it back. A supporting receiver can decline individual links.
@@ -71,13 +73,24 @@ data class RemoteStat(
     val lastModified: Long,
 )
 
+enum class HfxLinkProfile {
+    CLASSIC,
+    NEW_LINK_NCM,
+}
+
 class HFXServerEngine(
     private val bufferAllocator: BufferAllocator = JvmDirectBufferAllocator,
+    private val linkProfile: HfxLinkProfile = HfxLinkProfile.CLASSIC,
 ) : HFXService() {
 
     private val controlLock = ReentrantLock()
-    private val allAllocatedBuffers = mutableListOf<ByteBuffer>()
+    private var allAllocatedBuffers = mutableListOf<ByteBuffer>()
+    private var poolOwner = bufferAllocator
     private var serverSocketChannel: ServerSocketChannel? = null
+    private class DataSocket(val channel: SocketChannel, var sendBuffer: Int)
+    private val dataSockets = mutableListOf<DataSocket>()
+    private var supportsConfirmedStream = false
+    private var configuredSocketBufferBytes: Int = 4 * 1024 * 1024
     // Only set under controlLock for the duration of one restore request.
     private var restoreDirectory: File? = null
 
@@ -90,6 +103,7 @@ class HFXServerEngine(
         connections?.map { it.iName }.orEmpty()
     }
 
+    @JvmOverloads
     fun startAndWaitClient(
         port: Int = 5740,
         interfaces: List<ServerNetInterface>,
@@ -97,38 +111,61 @@ class HFXServerEngine(
         remoteBufferCount: Int = 128,
         timeoutMs: Long = 30_000L,
         socketBufferMb: Int = 4,
+        deferBuffers: Boolean = false,
+        checkActive: (() -> Unit)? = null,
     ) = controlLock.withLock {
         forceCloseLocked()
         if (interfaces.isEmpty()) {
             throw IOException("至少需要启用一条传输通道（如 USB_ADB 或 Wi-Fi）")
         }
 
-        val ssc = ServerSocketChannel.open()
-        serverSocketChannel = ssc
-        ssc.setOption(StandardSocketOptions.SO_REUSEADDR, true)
-        ssc.bind(InetSocketAddress(port))
-
-        val deadline = System.currentTimeMillis() + timeoutMs
+        require(localBufferCount > 0) { "传输缓冲池不能为空" }
+        val handshakeTimer = Timer("HFX_handshake", true)
         try {
+            val ssc = ServerSocketChannel.open()
+            serverSocketChannel = ssc
+            ssc.setOption(StandardSocketOptions.SO_REUSEADDR, true)
+            ssc.bind(InetSocketAddress(port))
+            val waitingControl = java.util.concurrent.atomic.AtomicReference<DataByteChannel?>()
+            if (checkActive != null) handshakeTimer.schedule(250L, 250L) {
+                try {
+                    checkActive()
+                } catch (_: Throwable) {
+                    runCatching { ssc.close() }
+                    runCatching { waitingControl.get()?.close() }
+                    cancel()
+                }
+            }
+            val deadline = System.nanoTime() + timeoutMs * 1_000_000L
             while (true) {
-                val remaining = deadline - System.currentTimeMillis()
+                checkActive?.invoke()
+                val remaining = (deadline - System.nanoTime()) / 1_000_000L
                 if (remaining <= 0) {
                     throw IOException("等待电脑接收端连接超时（${timeoutMs / 1000}秒），请确认电脑已启动 DataBackup.exe 并连接数据线/同一 Wi-Fi")
                 }
-                val ctrlSocket = acceptWithTimeout(ssc, remaining)
+                val ctrlSocket = acceptWithTimeout(ssc, remaining, checkActive)
                     ?: throw IOException("等待电脑接收端连接超时（${timeoutMs / 1000}秒），请确认电脑已启动 DataBackup.exe 并连接数据线/同一 Wi-Fi")
 
                 val ct = DataByteChannel(ctrlSocket)
                 ctChannel = ct
+                waitingControl.set(ct)
+                checkActive?.invoke()
+                // SocketChannel reads ignore Socket.soTimeout. A stalled control
+                // peer must not pin the listener and the native pool indefinitely.
+                val timeout = handshakeTimer.schedule(((deadline - System.nanoTime()) / 1_000_000L).coerceAtLeast(1)) {
+                    runCatching { ctrlSocket.close() }
+                }
 
                 val headerBytes = ByteArray(4)
                 try {
                     ct.readFully(headerBytes)
                 } catch (_: IOException) {
+                    timeout.cancel()
                     runCatching { ct.close() }
                     continue
                 }
                 if (String(headerBytes, StandardCharsets.UTF_8) != CLIENT_HEADER) {
+                    timeout.cancel()
                     runCatching { ct.write("protocol error\n".toByteArray(StandardCharsets.UTF_8)) }
                     runCatching { ct.close() }
                     continue
@@ -162,6 +199,8 @@ class HFXServerEngine(
                 // 逐条建数据通道
                 val conns = ArrayList<TransferConnection>(interfaces.size)
                 connections = conns
+                configuredSocketBufferBytes = socketBufferMb.coerceIn(1, 16) * 1024 * 1024
+                val offeredGroups = interfaces.groupingBy { channelLinkGroup(it.name) }.eachCount()
                 var allChannelsOk = true
                 for (i in interfaces.indices) {
                     val ok = ct.readBoolean()
@@ -175,13 +214,17 @@ class HFXServerEngine(
                         allChannelsOk = false
                         break
                     }
-                    val dc = acceptWithTimeout(ssc, 10_000L)
+                    val dc = acceptWithTimeout(ssc, minOf(15_000L, (deadline - System.nanoTime()) / 1_000_000L), checkActive)
                         ?: throw IOException("数据通道 [$name] 建链超时")
-                    tuneDataSocket(dc, socketBufferMb)
-                    conns.add(TransferConnection(name.removeSuffix(SKIP_INTERFACE), DataByteChannel(dc)))
+                    val cleanName = name.removeSuffix(SKIP_INTERFACE)
+                    val group = channelLinkGroup(cleanName)
+                    val initialSndBuf = tuneDataSocket(dc, group, socketBufferMb, offeredGroups[group] ?: 1)
+                    dataSockets.add(DataSocket(dc, initialSndBuf))
+                    conns.add(TransferConnection(cleanName, DataByteChannel(dc)))
                     ct.writeBoolean(true)
                 }
                 if (!allChannelsOk) {
+                    timeout.cancel()
                     closeSocketsOnlyLocked()
                     continue
                 }
@@ -191,7 +234,7 @@ class HFXServerEngine(
                 if (!ct.readBoolean()) {
                     throw IOException("电脑端内存不足，无法分配 ${remoteBufferCount}MB 接收缓冲")
                 }
-                for (i in 0 until localBufferCount) {
+                for (i in 0 until (if (deferBuffers) 0 else localBufferCount)) {
                     val buf = bufferAllocator.allocate(FileBlock.BLOCK_SIZE)
                     if (buf == null) {
                         ct.writeBoolean(false)
@@ -203,8 +246,11 @@ class HFXServerEngine(
                 ct.writeBoolean(true)
 
                 // 读取对端文件系统与虚拟根路径
-                ct.readInt()
+                supportsConfirmedStream = ct.readInt() == 0x48465832
                 ct.readUTF()
+                waitingControl.set(null)
+                checkActive?.invoke()
+                if (!timeout.cancel()) throw IOException("电脑接收端握手超时")
 
                 // 握手完成后关闭监听 Socket，释放端口占用
                 runCatching { ssc.close() }
@@ -212,21 +258,31 @@ class HFXServerEngine(
                 connected = true
                 return@withLock
             }
-        } catch (e: Exception) {
+        } catch (e: Throwable) {
             forceCloseLocked()
+            checkActive?.invoke()
             throw e
+        } finally {
+            handshakeTimer.cancel()
         }
     }
 
-    private fun acceptWithTimeout(ssc: ServerSocketChannel, timeoutMs: Long): SocketChannel? {
+    private fun acceptWithTimeout(ssc: ServerSocketChannel, timeoutMs: Long, checkActive: (() -> Unit)?): SocketChannel? {
         ssc.configureBlocking(false)
         Selector.open().use { selector ->
             ssc.register(selector, SelectionKey.OP_ACCEPT)
-            val ready = selector.select(timeoutMs.coerceAtLeast(1L))
-            if (ready <= 0) return null
-            val client = ssc.accept() ?: return null
-            client.configureBlocking(true)
-            return client
+            val end = System.nanoTime() + timeoutMs * 1_000_000L
+            while (ssc.isOpen) {
+                checkActive?.invoke()
+                val left = (end - System.nanoTime()) / 1_000_000L
+                if (left <= 0) return null
+                if (selector.select(if (checkActive == null) left else minOf(left, 250L)) <= 0) continue
+                selector.selectedKeys().clear()
+                val client = ssc.accept() ?: continue
+                client.configureBlocking(true)
+                return client
+            }
+            return null
         }
     }
 
@@ -488,13 +544,26 @@ class HFXServerEngine(
         }
     }
 
-    private fun tuneDataSocket(sc: SocketChannel, socketBufferMb: Int) {
-        val bufBytes = socketBufferMb.coerceIn(1, 16) * 1024 * 1024
+    private fun tuneDataSocket(
+        sc: SocketChannel,
+        group: String,
+        socketBufferMb: Int,
+        parallel: Int,
+    ): Int {
+        val rcvBytes = socketBufferMb.coerceIn(1, 16) * 1024 * 1024
+        val sndBytes = when {
+            group == NetInterfaceDiscoverer.USB_ADB_NAME -> minOf(rcvBytes, 1 * 1024 * 1024)
+            linkProfile == HfxLinkProfile.NEW_LINK_NCM && NewLinkChannelResolver.isUsbTetherInterface(group) ->
+                NewLinkStreamScheduler.usbBufferBytes(rcvBytes, parallel)
+            else -> 512 * 1024
+        }
         runCatching { sc.setOption(StandardSocketOptions.TCP_NODELAY, true) }
-        runCatching { sc.setOption(StandardSocketOptions.SO_SNDBUF, bufBytes) }
-        runCatching { sc.setOption(StandardSocketOptions.SO_RCVBUF, bufBytes) }
+        runCatching { sc.setOption(StandardSocketOptions.SO_SNDBUF, sndBytes) }
+        runCatching { sc.setOption(StandardSocketOptions.SO_RCVBUF, rcvBytes) }
+        return sndBytes
     }
 
+    @JvmOverloads
     fun streamContinuousFromInputStream(
         inputStream: InputStream,
         targetVirtualPath: String,
@@ -502,8 +571,22 @@ class HFXServerEngine(
         verifyInlineCrc32: Boolean,
         validatePackResult: () -> Pair<Boolean, String>,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long) -> Unit = { _, _ -> },
+        onDiagnostics: ((String) -> Unit)? = null,
+        reconnect: (() -> HFXServerEngine)? = null,
+        checkActive: (() -> Unit)? = null,
+        usbDrops: (() -> Long?)? = null,
     ): Long = controlLock.withLock {
         ensureConnected()
+        if (linkProfile == HfxLinkProfile.NEW_LINK_NCM && supportsConfirmedStream &&
+            verifyInlineCrc32 && allAllocatedBuffers.size >= 8) {
+            return@withLock transferConfirmed(
+                inputStream, targetVirtualPath, lastModified, validatePackResult,
+                onProgress, onDiagnostics, reconnect, checkActive, usbDrops,
+            )
+        }
+        if (linkProfile == HfxLinkProfile.NEW_LINK_NCM) {
+            onDiagnostics?.invoke("mode=legacy ackPeer=$supportsConfirmedStream crc=$verifyInlineCrc32")
+        }
         val ct = ctChannel!!
         val conns = connections!!
         ct.writeShort(ControllerIdentifiers.STREAM_CONTINUOUS.toInt())
@@ -515,26 +598,56 @@ class HFXServerEngine(
             throw IOException("PC rejected continuous stream: ${ct.readUTF()}")
         }
 
-        val queue = LinkedBlockingDeque<ContinuousStreamBlock>()
+        val poolSize = allAllocatedBuffers.size.coerceAtLeast(buffers.size).coerceAtLeast(8)
+        val channelNames = conns.map { it.iName }
+        val scheduler: StreamScheduler = when (linkProfile) {
+            HfxLinkProfile.CLASSIC -> AdaptiveStreamScheduler(
+                channelNames = channelNames,
+                totalBufferCount = poolSize,
+            )
+            HfxLinkProfile.NEW_LINK_NCM -> NewLinkStreamScheduler(
+                channelNames = channelNames,
+                totalBufferCount = poolSize,
+            )
+        }
         val cancelled = AtomicBoolean(false)
         val totalSentBytes = AtomicLong(0L)
         val totalProducedBytes = AtomicLong(0L)
         val lastSpeed = AtomicLong(0L)
 
-        fun drainAndRecycleQueue() {
-            while (true) {
-                val b = queue.poll() ?: break
-                if (b.data != null) buffers.add(b.data)
+        fun drainAndRecycleQueue(sentinel: ContinuousStreamBlock = ContinuousStreamBlock.INTERRUPT) {
+            for (buf in scheduler.abort(sentinel)) {
+                buffers.add(buf)
             }
         }
 
+        val streamStartNs = System.nanoTime()
         val speedCb = object : TransferFileCallback {
+            private var lastSampleNs = streamStartNs
+            private var lastDiagNs = streamStartNs
+            private var lastSampleBytes = 0L
             override fun onFileUploading(iName: String, path: String, targetSize: Long, totalSize: Long) {}
             override fun onFileDownloading(iName: String, path: String, targetSize: Long, totalSize: Long) {}
             override fun onSpeedInfo(trafficInfoList: List<TrafficInfo>) {
-                val sum = trafficInfoList.sumOf { it.uploadTraffic }
+                // Connection counters can include the previous archive's final
+                // partial second. Sample this stream alone at the actual interval.
+                val now = System.nanoTime()
+                val sent = totalSentBytes.get()
+                val sum = ((sent - lastSampleBytes) * 1e9 / (now - lastSampleNs).coerceAtLeast(1L)).toLong()
+                lastSampleNs = now
+                lastSampleBytes = sent
                 lastSpeed.set(sum)
-                onProgress(totalSentBytes.get(), sum)
+                onProgress(sent, sum)
+                if (linkProfile == HfxLinkProfile.NEW_LINK_NCM && onDiagnostics != null) {
+                    if (now - lastDiagNs >= 5_000_000_000L) {
+                        lastDiagNs = now
+                        val summary = scheduler.formatStatsSummary()
+                        if (summary != null) {
+                            val speedMiB = sum / (1024.0 * 1024.0)
+                            onDiagnostics(String.format(java.util.Locale.US, "speed=%.1fMiB/s %s", speedMiB, summary))
+                        }
+                    }
+                }
             }
             override fun onChannelComplete(iName: String, traffic: Long, time: Long) {}
             override fun onChannelError(iName: String, errorType: Int, message: String?) {}
@@ -545,7 +658,6 @@ class HFXServerEngine(
         }
         val speedMonitor = SpeedMonitorThread(conns, speedCb).apply {
             name = "SpeedMonitor_CS"
-            start()
         }
 
         // AutoCloseInputStream is a FileInputStream. Its channel reads straight
@@ -560,8 +672,8 @@ class HFXServerEngine(
                     try {
                         val blkLen = source.fill(buf, cancelled)
                         if (blkLen == 0 || cancelled.get()) break
-                        queue.add(ContinuousStreamBlock(offset, blkLen, buf))
-                        enqueued = true
+                        enqueued = scheduler.enqueue(ContinuousStreamBlock(offset, blkLen, buf))
+                        if (!enqueued) break
                         offset += blkLen
                         totalProducedBytes.set(offset)
                     } finally {
@@ -569,36 +681,40 @@ class HFXServerEngine(
                     }
                 }
                 if (!cancelled.get()) {
-                    repeat(conns.size) { queue.add(ContinuousStreamBlock.END_POINT) }
+                    scheduler.finishProducer()
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 if (!cancelled.get()) {
                     cancelled.set(true)
-                    drainAndRecycleQueue()
-                    repeat(conns.size) { queue.addFirst(ContinuousStreamBlock.READ_ERROR) }
+                    drainAndRecycleQueue(ContinuousStreamBlock.READ_ERROR)
                     throw e
                 }
             }
             null
         })
-        val readerThread = Thread(readerTask, "StreamRead_CS").apply { start() }
+        val readerThread = Thread(readerTask, "StreamRead_CS")
 
         // Each sender owns a CRC accumulator and an iovec. No duplicate
         // ByteBuffer object or per-frame checksum object on the producer.
         val sendTasks = ArrayList<FutureTask<Void>>(conns.size)
         val sendThreads = ArrayList<Thread>(conns.size)
-        for (conn in conns) {
+        for ((connIndex, conn) in conns.withIndex()) {
+            val socket = dataSockets[connIndex]
+            val dynamicBuffer = channelLinkGroup(conn.iName) != NetInterfaceDiscoverer.USB_ADB_NAME &&
+                !(linkProfile == HfxLinkProfile.NEW_LINK_NCM && NewLinkChannelResolver.isUsbTetherInterface(conn.iName))
             conn.resetTotalTrafficInfo()
+            conn.resetCurrentTrafficInfo()
             val task = FutureTask(Callable<Void> {
                 val ch = conn.channel
-                val crc = if (verifyInlineCrc32) CRC32() else null
-                val headerBuf = ByteBuffer.allocateDirect(18).order(ByteOrder.BIG_ENDIAN)
-                val frame = arrayOf(headerBuf, headerBuf)
                 var blk: ContinuousStreamBlock? = null
                 var recycled = false
                 try {
+                    val crc = if (verifyInlineCrc32) CRC32() else null
+                    val headerBuf = ByteBuffer.allocateDirect(18).order(ByteOrder.BIG_ENDIAN)
+                    val frame = arrayOf(headerBuf, headerBuf)
+                    var firstFrame = true
                     while (true) {
-                        blk = queue.take()
+                        blk = scheduler.take(connIndex)
                         recycled = false
                         if (blk.offset < 0L) {
                             when {
@@ -623,14 +739,29 @@ class HFXServerEngine(
                         headerBuf.putInt(crc?.value?.toInt() ?: 0)
                         headerBuf.flip()
                         frame[1] = payload
+                        val sendStart = System.nanoTime()
                         ch.writeFrame(frame)
+                        val sendElapsed = System.nanoTime() - sendStart
                         val len = blk.length
+                        scheduler.complete(connIndex, blk.offset, len, sendElapsed)
+                        // Only Wi-Fi / direct channels have a varying recommendation.
+                        // Keep the applied value with the socket across archives.
+                        if (dynamicBuffer || firstFrame) {
+                            firstFrame = false
+                            val rec = scheduler.recommendedSendBufBytes(connIndex, configuredSocketBufferBytes)
+                            if (rec != null && rec != socket.sendBuffer) {
+                                runCatching {
+                                    socket.channel.setOption(StandardSocketOptions.SO_SNDBUF, rec)
+                                    socket.sendBuffer = rec
+                                }
+                            }
+                        }
                         buffers.add(blk.data)
                         recycled = true
                         conn.addUploadedBytes(len.toLong())
                         totalSentBytes.addAndGet(len.toLong())
                     }
-                } catch (e: Exception) {
+                } catch (e: Throwable) {
                     if (!recycled && blk != null && blk.data != null) {
                         buffers.add(blk.data)
                     }
@@ -638,14 +769,13 @@ class HFXServerEngine(
                     runCatching { ch.close() }
                     readerThread.interrupt()
                     runCatching { inputStream.close() }
-                    drainAndRecycleQueue()
-                    repeat(conns.size) { queue.addFirst(ContinuousStreamBlock.INTERRUPT) }
+                    drainAndRecycleQueue(ContinuousStreamBlock.INTERRUPT)
                     throw e
                 }
                 null
             })
             sendTasks.add(task)
-            sendThreads += Thread(task, "UL_CS_${conn.iName}").apply { start() }
+            sendThreads += Thread(task, "UL_CS_${conn.iName}")
         }
 
         fun abortStream() {
@@ -669,9 +799,15 @@ class HFXServerEngine(
 
         // 阶段 1：等待 PC 端接收落盘状态
         try {
+            // Register every owner before starting workers. Even a partial
+            // Thread.start failure must join all owners before native free.
+            speedMonitor.start()
+            readerThread.start()
+            sendThreads.forEach { it.start() }
             if (!ct.readBoolean()) throw IOException("电脑端写入或 CRC32 校验失败: ${ct.readUTF()}")
-        } catch (e: IOException) {
+        } catch (e: Throwable) {
             abortStream()
+            if (e !is IOException) throw e
             throw IOException("连续流传输连接中断: ${e.message}", e)
         } finally {
             speedMonitor.cancel()
@@ -690,6 +826,9 @@ class HFXServerEngine(
         // validation. A missing commit decision would stall the next request.
         val (packOk, packMsg) = try {
             readerTask.get()
+            if (totalSentBytes.get() != totalProducedBytes.get()) {
+                throw IOException("连续流发送不完整，已阻止提交")
+            }
             validatePackResult()
         } catch (e: InterruptedException) {
             abortStream()
@@ -719,6 +858,65 @@ class HFXServerEngine(
         finalTotalSize
     }
 
+    private fun transferConfirmed(
+        input: InputStream,
+        destination: String,
+        modified: Long,
+        validatePack: () -> Pair<Boolean, String>,
+        progress: (Long, Long) -> Unit,
+        diagnostic: ((String) -> Unit)?,
+        reconnect: (() -> HFXServerEngine)?,
+        checkActive: (() -> Unit)?,
+        usbDrops: (() -> Long?)?,
+    ): Long {
+        var owner = this
+        fun HFXServerEngine.peer(): StreamPeer {
+            ensureConnected()
+            if (!supportsConfirmedStream) throw StreamProtocolError("重连后的电脑端不支持连续流续传")
+            return StreamPeer(ctChannel!!, connections!!.toList())
+        }
+        fun releaseConnection() {
+            owner.connected = false
+            owner.closeSocketsOnlyLocked()
+        }
+        val next = reconnect?.let { connect ->
+            {
+                releaseConnection()
+                val candidate = connect()
+                require(candidate !== owner && candidate !== this)
+                candidate.controlLock.lock()
+                if (owner !== this) owner.controlLock.unlock()
+                owner = candidate
+                check(candidate.allAllocatedBuffers.isEmpty()) { "重连不得重复分配缓冲池" }
+                candidate.peer()
+            }
+        }
+        try {
+            check(buffers.size == allAllocatedBuffers.size)
+            val stream = ConfirmedStream(input, buffers, destination, modified, validatePack, progress, diagnostic, checkActive, usbDrops)
+            val result = stream.run(peer(), next)
+            check(buffers.size == allAllocatedBuffers.size)
+            if (owner !== this) {
+                // Only after the reader and all duplicate writers have exited.
+                // The deferred engine becomes the client for the next archive.
+                owner.buffers.addAll(allAllocatedBuffers)
+                val empty = owner.allAllocatedBuffers
+                owner.allAllocatedBuffers = allAllocatedBuffers
+                owner.poolOwner = poolOwner
+                allAllocatedBuffers = empty
+                buffers.clear()
+            }
+            return result
+        } catch (e: Throwable) {
+            releaseConnection()
+            if (owner !== this) owner.forceCloseLocked()
+            forceCloseLocked()
+            throw e
+        } finally {
+            if (owner !== this) owner.controlLock.unlock()
+        }
+    }
+
     fun streamAbort(streamId: String) = controlLock.withLock {
         if (!isConnected()) return@withLock
         val ct = ctChannel!!
@@ -730,13 +928,23 @@ class HFXServerEngine(
     }
 
     fun detach() = controlLock.withLock {
-        if (connected && ctChannel?.isOpen == true) {
-            runCatching {
-                ctChannel!!.writeShort(ControllerIdentifiers.DETACH.toInt())
-                ctChannel!!.readBoolean()
+        val ct = ctChannel
+        try {
+            if (connected && ct?.isOpen == true) {
+                val timer = Timer("HFX_detach", true)
+                try {
+                    timer.schedule(3_000L) { runCatching { ct.close() } }
+                    runCatching {
+                        ct.writeShort(ControllerIdentifiers.DETACH.toInt())
+                        ct.readBoolean()
+                    }
+                } finally {
+                    timer.cancel()
+                }
             }
+        } finally {
+            forceCloseLocked()
         }
-        forceCloseLocked()
     }
 
     fun forceClose() = controlLock.withLock {
@@ -754,6 +962,7 @@ class HFXServerEngine(
         ctChannel = null
         connections?.forEach { runCatching { it.close() } }
         connections = null
+        dataSockets.clear()
     }
 
     private fun forceCloseLocked() {
@@ -763,9 +972,10 @@ class HFXServerEngine(
         serverSocketChannel = null
         buffers.clear()
         for (buf in allAllocatedBuffers) {
-            runCatching { bufferAllocator.free(buf) }
+            runCatching { poolOwner.free(buf) }
         }
         allAllocatedBuffers.clear()
+        poolOwner = bufferAllocator
     }
 
     override fun createWriteFileCall(buffers: LinkedBlockingDeque<ByteBuffer>, dequeCount: Int): WriteFileCall {

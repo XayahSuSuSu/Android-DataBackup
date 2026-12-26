@@ -106,13 +106,46 @@ class RustReceiverInteropTest {
         }
     }
 
-    private fun withReceiver(exe: String, root: File, run: HFXServerEngine.() -> Unit) {
+    // Both groups use loopback. This exercises the 8+4 scheduler, protocol, CRC
+    // and durable commit; it cannot measure the phone's USB or Wi-Fi bandwidth.
+    @Test(timeout = 120_000)
+    fun newLinkContinuousAcrossTwelveSockets() {
+        val exe = System.getenv("HFX_TEST_EXE").orEmpty()
+        assumeTrue("HFX_TEST_EXE is not set", exe.isNotBlank())
+        val root = temp.newFolder("new-link")
+        val loopback = InetAddress.getByName("127.0.0.1")
+        val links = List(8) { ServerNetInterface("ncm0_${it + 1}", loopback, null) } +
+            List(4) { ServerNetInterface("wlan0_${it + 1}", loopback, null) }
+        val rounds = System.getenv("HFX_BENCH_ROUNDS")?.toIntOrNull()?.coerceIn(1, 50) ?: 1
+        val payload = Random(42).nextBytes((if (rounds > 1) 128 else 16) * FileBlock.BLOCK_SIZE + 313)
+        val source = temp.newFile("input").apply { writeBytes(payload) }
+        val target = File(root, "archive")
+        withReceiver(exe, root, links) {
+            for (round in 0..rounds) {
+                val start = System.nanoTime()
+                val size = source.inputStream().use { input ->
+                    streamContinuousFromInputStream(input, "/archive", 0L, true, { true to "" })
+                }
+                val elapsed = System.nanoTime() - start
+                assertEquals(payload.size.toLong(), size)
+                assertEquals(-1L, java.nio.file.Files.mismatch(source.toPath(), target.toPath()))
+                println("new-link round=$round bytes=$size elapsed_ns=$elapsed")
+            }
+        }
+    }
+
+    private fun withReceiver(
+        exe: String,
+        root: File,
+        newLinks: List<ServerNetInterface>? = null,
+        run: HFXServerEngine.() -> Unit,
+    ) {
         val port = ServerSocket(0).use { it.localPort }
-        val engine = HFXServerEngine()
+        val engine = if (newLinks == null) HFXServerEngine() else HFXServerEngine(linkProfile = HfxLinkProfile.NEW_LINK_NCM)
         // Announce a TEST-NET address only as metadata. The test peer has
         // neither an ADB device nor a secondary endpoint configured.
         val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
-        val offered = listOf(
+        val offered = newLinks ?: listOf(
             ServerNetInterface("USB_ADB_1", loopback, null),
             ServerNetInterface("wlan0", InetAddress.getByAddress(byteArrayOf(192.toByte(), 0, 2, 1)), null),
             ServerNetInterface("USB_ADB_2", loopback, null),
@@ -128,12 +161,12 @@ class RustReceiverInteropTest {
             engine.startAndWaitClient(
                 port = port,
                 interfaces = offered,
-                localBufferCount = 8,
+                localBufferCount = if (newLinks == null) 8 else 128,
                 timeoutMs = 15_000,
             )
             // A successful transfer alone would also pass if all three
             // advertised interfaces were silently mapped to loopback.
-            assertEquals(listOf("USB_ADB_1", "USB_ADB_2"), engine.negotiatedChannels())
+            assertEquals(newLinks?.map { it.name } ?: listOf("USB_ADB_1", "USB_ADB_2"), engine.negotiatedChannels())
             engine.run()
             engine.detach()
             assertTrue("Rust peer did not exit after DETACH", process.waitFor(15, TimeUnit.SECONDS))

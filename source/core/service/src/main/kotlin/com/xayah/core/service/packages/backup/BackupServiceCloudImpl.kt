@@ -15,7 +15,6 @@ import com.xayah.core.model.database.ProcessingInfoEntity
 import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
 import com.xayah.core.model.util.get
-import com.xayah.core.network.client.CloudClient
 import com.xayah.core.network.client.StreamingCloudClient
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.service.util.BoundedBufferPool
@@ -176,9 +175,12 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     override suspend fun clear() {
-        mBufferPool?.reset()
-        mRootService.deleteRecursively(mRootDir)
-        mClient.disconnect()
+        try {
+            mBufferPool?.reset()
+            mRootService.deleteRecursively(mRootDir)
+        } finally {
+            disconnectClient()
+        }
     }
 
     @Inject
@@ -198,7 +200,6 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     lateinit var mCloudRepo: CloudRepository
 
     private lateinit var mCloudEntity: CloudEntity
-    private lateinit var mClient: CloudClient
     private var mBufferPool: BoundedBufferPool? = null
     private lateinit var mRemotePath: String
     private lateinit var mRemoteAppsDir: String

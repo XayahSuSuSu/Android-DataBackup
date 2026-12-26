@@ -25,6 +25,7 @@ class StreamingProgressTest {
             progress.publish(mib, 0, 0, 0)
             val initial = stream.first()
             assertNotNull(initial)
+            assertTrue(initial!!.contains("连续流 · 手机暂存 0 MB"))
             now = 999_999_999
             progress.publish(2 * mib, mib, 0, 0)
             assertEquals(initial, stream.first())

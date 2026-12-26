@@ -548,8 +548,11 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                             val n = reader.read(buf)
                             if (n < 0) break
                             synchronized(stderr) {
-                                val keep = minOf(n, 60000 - stderr.length)
-                                if (keep > 0) stderr.append(buf, 0, keep)
+                                // tar --totals and the final failure reason are at the end.
+                                // Preserve the first diagnostic and a bounded tail for Binder.
+                                val overflow = stderr.length + n - 60000
+                                if (overflow > 0) stderr.delete(4096, 4096 + overflow)
+                                stderr.append(buf, 0, n)
                             }
                         }
                     }
@@ -582,13 +585,38 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             }
         }
 
+        // Called after the archive output has reached EOF, never while the
+        // stream is being transferred. Bound a child that closed stdout but
+        // failed to exit without imposing a time limit on large backups.
+        private fun waitAfterEof(process: Process, deadline: Long): Int {
+            while (true) {
+                try {
+                    return process.exitValue()
+                } catch (_: IllegalThreadStateException) {
+                    if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                        stop()
+                        synchronized(stderr) { stderr.append("\nArchive command timed out after EOF") }
+                        return -1
+                    }
+                    Thread.sleep(25L)
+                }
+            }
+        }
+
         fun waitForExit(): Int = try {
+            val deadline = android.os.SystemClock.elapsedRealtime() + 60_000L
             var code = 0
             for (process in processes) {
-                val status = process.waitFor()
+                val status = waitAfterEof(process, deadline)
                 if (status != 0 && code == 0) code = status
             }
-            pump?.join()
+            pump?.let {
+                it.join(5000)
+                if (it.isAlive) {
+                    stop()
+                    code = -1
+                }
+            }
             stderrReaders.forEach { it.join(5000) }
             if (pumpFailed) -1 else code
         } catch (_: InterruptedException) {
@@ -675,7 +703,180 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         return synchronized(session.stderr) { session.stderr.toString() }
     }
 
-    override fun killStreamingCommand(sessionId: String) {
-        streamingSessions.remove(sessionId)?.stop()
+    override fun killStreamingCommand(sessionId: String): String {
+        val session = streamingSessions.remove(sessionId) ?: return ""
+        session.stop()
+        return synchronized(session.stderr) { session.stderr.toString() }
     }
+
+    private val tetherTuning = UsbTetherTuning { cmd ->
+        runCatching {
+            val proc = ProcessBuilder("sh", "-c", cmd)
+                .redirectErrorStream(true)
+                .start()
+            proc.inputStream.use { it.readBytes() }
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+    }
+
+    @Synchronized
+    fun close() {
+        streamingSessions.keys.forEach { killStreamingCommand(it) }
+        tetherTuning.close()
+    }
+
+    private fun findActiveUsbTether(): Pair<String, String>? {
+        val enumIfaces = runCatching { java.net.NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
+        while (enumIfaces.hasMoreElements()) {
+            val ni = enumIfaces.nextElement() ?: continue
+            val isUp = runCatching { ni.isUp }.getOrDefault(false)
+            if (!isUp) continue
+            val name = ni.name ?: continue
+            val lower = name.lowercase()
+            if (lower == "usb_adb" || lower.startsWith("usb_adb_")) continue
+            if (!lower.startsWith("ncm") && !lower.startsWith("rndis") && !lower.startsWith("usb")) continue
+            val addrs = ni.inetAddresses ?: continue
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
+                    val host = addr.hostAddress ?: continue
+                    return name to host
+                }
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    override fun ensureUsbHighSpeedTether(preferNcm: Boolean): String {
+        findActiveUsbTether()?.let { (iface, ip) ->
+            tetherTuning.tuneInterface(iface)
+            return "already:$iface:$ip"
+        }
+        val tetheringManager = runCatching { systemContext.getSystemService("tethering") }.getOrNull()
+            ?: return "err:no_tethering_service"
+        val tmClass = tetheringManager.javaClass
+        val tetherNcm = runCatching { tmClass.getField("TETHERING_NCM").getInt(null) }.getOrDefault(4)
+        val tetherUsb = runCatching { tmClass.getField("TETHERING_USB").getInt(null) }.getOrDefault(1)
+        val scopeLocal = runCatching { tmClass.getField("CONNECTIVITY_SCOPE_LOCAL").getInt(null) }.getOrDefault(2)
+        val scopeGlobal = runCatching { tmClass.getField("CONNECTIVITY_SCOPE_GLOBAL").getInt(null) }.getOrDefault(1)
+        val attempts = if (preferNcm) {
+            listOf(tetherNcm to scopeLocal, tetherUsb to scopeLocal, tetherUsb to scopeGlobal)
+        } else {
+            listOf(tetherUsb to scopeLocal, tetherUsb to scopeGlobal, tetherNcm to scopeLocal)
+        }
+
+        val requestClass = runCatching { Class.forName("android.net.TetheringManager\$TetheringRequest") }.getOrNull()
+            ?: return "err:no_tethering_request_class"
+        val builderClass = runCatching { Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder") }.getOrNull()
+            ?: return "err:no_tethering_builder_class"
+        val callbackClass = runCatching { Class.forName("android.net.TetheringManager\$StartTetheringCallback") }.getOrNull()
+            ?: return "err:no_tethering_callback_class"
+        val startMethod = runCatching {
+            tmClass.getMethod(
+                "startTethering",
+                requestClass,
+                java.util.concurrent.Executor::class.java,
+                callbackClass,
+            )
+        }.getOrNull() ?: return "err:no_start_tethering_method"
+
+        val errors = mutableListOf<String>()
+        for ((type, scope) in attempts) {
+            if (type == tetherNcm) tetherTuning.prepareNcm() else tetherTuning.restoreNcm()
+            val failedCode = java.util.concurrent.atomic.AtomicInteger(Int.MIN_VALUE)
+            val attemptRes = runCatching {
+                val builder = builderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(type)
+                runCatching { builderClass.getMethod("setConnectivityScope", Int::class.javaPrimitiveType).invoke(builder, scope) }
+                runCatching { builderClass.getMethod("setExemptFromEntitlementCheck", Boolean::class.javaPrimitiveType).invoke(builder, true) }
+                runCatching { builderClass.getMethod("setShouldShowEntitlementUi", Boolean::class.javaPrimitiveType).invoke(builder, false) }
+                val request = builderClass.getMethod("build").invoke(builder)
+                val callbackProxy = java.lang.reflect.Proxy.newProxyInstance(
+                    callbackClass.classLoader,
+                    arrayOf(callbackClass),
+                ) { proxy, method, args ->
+                    when (method.name) {
+                        "onTetheringFailed" -> {
+                            failedCode.set((args?.getOrNull(0) as? Int) ?: -1)
+                        }
+                        "hashCode" -> return@newProxyInstance System.identityHashCode(proxy)
+                        "equals" -> return@newProxyInstance proxy === args?.getOrNull(0)
+                        "toString" -> return@newProxyInstance "DataBackupStartTetheringCallback"
+                    }
+                    null
+                }
+                startMethod.invoke(
+                    tetheringManager,
+                    request,
+                    java.util.concurrent.Executor { it.run() },
+                    callbackProxy,
+                )
+                val startMs = android.os.SystemClock.elapsedRealtime()
+                while (android.os.SystemClock.elapsedRealtime() - startMs < 4_500L) {
+                    findActiveUsbTether()?.let { (iface, ip) ->
+                        tetherTuning.tuneInterface(iface)
+                        android.util.Log.i("DataBackupUsbTether", "started type=$type scope=$scope iface=$iface ip=$ip")
+                        return "started:$iface:$ip"
+                    }
+                    val code = failedCode.get()
+                    if (code != Int.MIN_VALUE && android.os.SystemClock.elapsedRealtime() - startMs >= 600L) {
+                        errors.add("type=$type,scope=$scope,code=$code")
+                        break
+                    }
+                    Thread.sleep(200L)
+                }
+                if (failedCode.get() == Int.MIN_VALUE) {
+                    errors.add("type=$type,scope=$scope,timeout")
+                }
+                android.util.Log.i("DataBackupUsbTether", "attempt type=$type scope=$scope callback=${failedCode.get()}")
+            }
+            attemptRes.onFailure { e ->
+                val msg = e.cause?.message ?: e.message ?: e.javaClass.simpleName
+                errors.add("type=$type,scope=$scope,err=$msg")
+                android.util.Log.w("DataBackupUsbTether", "attempt failed type=$type scope=$scope: $msg")
+            }
+            findActiveUsbTether()?.let { (iface, ip) ->
+                tetherTuning.tuneInterface(iface)
+                return "started:$iface:$ip"
+            }
+        }
+        tetherTuning.restoreNcm()
+        return "failed:${errors.joinToString("; ")}"
+    }
+
+    @Synchronized
+    override fun stopUsbHighSpeedTether(): Boolean {
+        // NCM -> RNDIS switches keep the transfer's memory lease alive.
+        val tetheringManager = runCatching { systemContext.getSystemService("tethering") }.getOrNull() ?: return false
+        val tmClass = tetheringManager.javaClass
+        val tetherNcm = runCatching { tmClass.getField("TETHERING_NCM").getInt(null) }.getOrDefault(4)
+        val tetherUsb = runCatching { tmClass.getField("TETHERING_USB").getInt(null) }.getOrDefault(1)
+        val stopMethod = runCatching { tmClass.getMethod("stopTethering", Int::class.javaPrimitiveType) }.getOrNull() ?: return false
+        tetherTuning.restoreInterfaces()
+        var ok = false
+        for (type in listOf(tetherNcm, tetherUsb)) {
+            if (runCatching { stopMethod.invoke(tetheringManager, type) }.isSuccess) {
+                ok = true
+            }
+        }
+        val startMs = android.os.SystemClock.elapsedRealtime()
+        while (ok && android.os.SystemClock.elapsedRealtime() - startMs < 2_000L) {
+            if (findActiveUsbTether() == null) break
+            Thread.sleep(150L)
+        }
+        val active = findActiveUsbTether()
+        if (active == null) tetherTuning.restoreNcm() else tetherTuning.tuneInterface(active.first)
+        return ok && active == null
+    }
+
+    @Synchronized
+    override fun setUsbTetherMemoryGuard(enable: Boolean): Boolean {
+        if (enable) findActiveUsbTether()?.let { (iface, _) -> tetherTuning.tuneInterface(iface) }
+        val ok = if (enable) tetherTuning.acquire() else tetherTuning.release()
+        android.util.Log.i("DataBackupUsbTether", "vmGuard enable=$enable ok=$ok ${tetherTuning.status()}")
+        return ok
+    }
+
+    override fun getUsbTetherDiagnostics(): String =
+        UsbTetherDiagnostics.snapshot() + " vmGuard(${tetherTuning.status()})"
 }

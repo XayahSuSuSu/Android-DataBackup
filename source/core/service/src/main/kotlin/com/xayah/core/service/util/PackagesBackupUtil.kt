@@ -13,6 +13,7 @@ import com.xayah.core.model.CompressionType
 import com.xayah.core.model.DataType
 import com.xayah.core.model.OperationState
 import com.xayah.core.model.SelectionType
+import com.xayah.core.model.database.PackageDataStates.Companion.getDisplayStats
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.util.getCompressPara
@@ -436,13 +437,17 @@ class PackagesBackupUtil @Inject constructor(
             return@run ShellResult(code = -1, input = listOf(), out = out)
         }
 
-        val sizeBytes = rootService.calculateSize(srcDir)
-        t.updateInfo(dataType = dataType, state = OperationState.UPLOADING, bytes = sizeBytes)
+        val (estimatedBytes, measuredBytes) = streamSourceSize(
+            p.getDataBytes(dataType).takeIf { it > 0L }
+                ?: p.storageStats.appBytes.takeIf { it > 0L }
+                ?: dataType.getDisplayStats(p.displayStats),
+        ) { rootService.calculateSize(srcDir) }
+        t.updateInfo(dataType = dataType, state = OperationState.UPLOADING, bytes = estimatedBytes)
         val cmd = Tar.buildCompressInCurStreamCmd(
             cur = srcDir,
             src = "./*.apk",
             extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
-            size = sizeBytes,
+            size = estimatedBytes,
         )
         val remoteTarget = packageRepository.getArchiveDst(dstDir = remoteAppDir, dataType = dataType, ct = ct)
 
@@ -461,13 +466,18 @@ class PackagesBackupUtil @Inject constructor(
         if (!streamResult.isSuccess) {
             log { "Streaming apk failed: ${streamResult.logs.joinToString(" | ")}" }
         }
-        if (streamResult.isSuccess) {
-            p.setDataBytes(dataType, sizeBytes)
-            p.setDisplayBytes(dataType, streamResult.compressedBytes)
+        val finalRawBytes = if (streamResult.isSuccess) {
+            (Tar.parseTotalBytesWritten(streamResult.logs)?.takeIf { it > 0L } ?: estimatedBytes).also {
+                p.setDataBytes(dataType, measuredBytes)
+                p.setDisplayBytes(dataType, streamResult.compressedBytes)
+            }
+        } else {
+            estimatedBytes
         }
         t.updateInfo(
             dataType = dataType,
             state = if (streamResult.isSuccess) OperationState.DONE else OperationState.ERROR,
+            bytes = finalRawBytes,
             log = out.toLineString(),
             content = if (streamResult.isSuccess) formatCompactSize(streamResult.compressedBytes) else "ERROR",
         )
@@ -521,15 +531,19 @@ class PackagesBackupUtil @Inject constructor(
             else -> {}
         }
 
-        val sizeBytes = rootService.calculateSize(src)
-        t.updateInfo(dataType = dataType, state = OperationState.UPLOADING, bytes = sizeBytes)
+        val (estimatedBytes, measuredBytes) = streamSourceSize(
+            p.getDataBytes(dataType).takeIf { it > 0L }
+                ?: (if (dataType == DataType.PACKAGE_USER) p.storageStats.dataBytes.takeIf { it > 0L } else null)
+                ?: dataType.getDisplayStats(p.displayStats),
+        ) { rootService.calculateSize(src) }
+        t.updateInfo(dataType = dataType, state = OperationState.UPLOADING, bytes = estimatedBytes)
         val cmd = Tar.buildCompressStreamCmd(
             exclusionList = exclusionList,
             h = if (context.readFollowSymlinks().first()) "-h" else "",
             srcDir = srcDir,
             src = packageName,
             extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
-            size = sizeBytes,
+            size = estimatedBytes,
         )
         val remoteTarget = packageRepository.getArchiveDst(dstDir = remoteAppDir, dataType = dataType, ct = ct)
 
@@ -548,13 +562,18 @@ class PackagesBackupUtil @Inject constructor(
         if (!streamResult.isSuccess) {
             log { "Streaming ${dataType.type} failed: ${streamResult.logs.joinToString(" | ")}" }
         }
-        if (streamResult.isSuccess) {
-            p.setDataBytes(dataType, sizeBytes)
-            p.setDisplayBytes(dataType, streamResult.compressedBytes)
+        val finalRawBytes = if (streamResult.isSuccess) {
+            (Tar.parseTotalBytesWritten(streamResult.logs)?.takeIf { it > 0L } ?: estimatedBytes).also {
+                p.setDataBytes(dataType, measuredBytes)
+                p.setDisplayBytes(dataType, streamResult.compressedBytes)
+            }
+        } else {
+            estimatedBytes
         }
         t.updateInfo(
             dataType = dataType,
             state = if (streamResult.isSuccess) OperationState.DONE else OperationState.ERROR,
+            bytes = finalRawBytes,
             log = out.toLineString(),
             content = if (streamResult.isSuccess) formatCompactSize(streamResult.compressedBytes) else "ERROR",
         )

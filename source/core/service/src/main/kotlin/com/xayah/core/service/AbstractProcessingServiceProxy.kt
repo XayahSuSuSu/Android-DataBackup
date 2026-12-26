@@ -8,54 +8,64 @@ import android.os.IBinder
 import android.os.RemoteException
 import com.xayah.core.util.NotificationUtil
 import com.xayah.core.util.withMainContext
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 
 abstract class AbstractProcessingServiceProxy {
     private var mBinder: IBinder? = null
-    private var mService: AbstractProcessingService? = null
+    @Volatile private var mService: AbstractProcessingService? = null
     private var mConnection: ServiceConnection? = null
     abstract val context: Context
     abstract val intent: Intent
 
-    private suspend fun bindService(): AbstractProcessingService = suspendCoroutine { continuation ->
+    private suspend fun bindService(): AbstractProcessingService = suspendCancellableCoroutine { continuation ->
         if (mService == null) {
             mConnection = object : ServiceConnection {
                 override fun onServiceConnected(name: ComponentName, service: IBinder) {
+                    if (mConnection !== this) return
                     mBinder = service
 
                     mService = (mBinder as AbstractProcessingService.OperationLocalBinder).getService()
-                    continuation.resume(mService!!)
+                    if (continuation.isActive) continuation.resume(mService!!)
                 }
 
                 override fun onServiceDisconnected(name: ComponentName) {
+                    if (mConnection !== this) return
                     mBinder = null
                     mService = null
                     mConnection = null
                     val msg = "Service disconnected."
-                    continuation.resumeWithException(RemoteException(msg))
+                    if (continuation.isActive) continuation.resumeWithException(RemoteException(msg))
                 }
 
                 override fun onBindingDied(name: ComponentName) {
+                    if (mConnection !== this) return
                     mBinder = null
                     mService = null
                     mConnection = null
                     val msg = "Binding died."
-                    continuation.resumeWithException(RemoteException(msg))
+                    if (continuation.isActive) continuation.resumeWithException(RemoteException(msg))
                 }
 
                 override fun onNullBinding(name: ComponentName) {
+                    if (mConnection !== this) return
                     mBinder = null
                     mService = null
                     mConnection = null
                     val msg = "Null binding."
-                    continuation.resumeWithException(RemoteException(msg))
+                    if (continuation.isActive) continuation.resumeWithException(RemoteException(msg))
                 }
             }
-            context.bindService(intent, mConnection!!, Context.BIND_AUTO_CREATE)
+            if (!context.bindService(intent, mConnection!!, Context.BIND_AUTO_CREATE)) {
+                mConnection = null
+                continuation.resumeWithException(RemoteException("Unable to bind processing service."))
+            }
         } else {
-            mService
+            continuation.resume(checkNotNull(mService))
         }
     }
 
@@ -83,11 +93,23 @@ abstract class AbstractProcessingServiceProxy {
         }
     }
 
-    suspend fun initialize() = getService().initialize()
+    private suspend fun <T> runPhase(block: suspend AbstractProcessingService.() -> T): T {
+        var service = mService
+        try {
+            return getService().also { service = it }.block()
+        } catch (failure: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { service?.disconnectClient() }.onFailure { failure.addSuppressed(it) }
+            }
+            throw failure
+        }
+    }
 
-    suspend fun preprocessing() = getService().preprocessing()
+    suspend fun initialize() = runPhase { initialize() }
 
-    suspend fun processing() = getService().processing()
+    suspend fun preprocessing() = runPhase { preprocessing() }
 
-    suspend fun postProcessing() = getService().postProcessing()
+    suspend fun processing() = runPhase { processing() }
+
+    suspend fun postProcessing() = runPhase { postProcessing() }
 }

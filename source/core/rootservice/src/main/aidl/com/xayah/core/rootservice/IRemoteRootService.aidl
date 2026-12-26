@@ -51,6 +51,10 @@ interface IRemoteRootService {
     ParcelFileDescriptor startStreamingCommand(String sessionId, String binDir, String shellScript, String compressor);
     int waitStreamingCommand(String sessionId);
     String getStreamingCommandStderr(String sessionId);
-    void killStreamingCommand(String sessionId);
+    String killStreamingCommand(String sessionId);
     ParcelFileDescriptor listChildDirectories(String path);
+    String ensureUsbHighSpeedTether(boolean preferNcm);
+    boolean stopUsbHighSpeedTether();
+    boolean setUsbTetherMemoryGuard(boolean enable);
+    String getUsbTetherDiagnostics();
 }

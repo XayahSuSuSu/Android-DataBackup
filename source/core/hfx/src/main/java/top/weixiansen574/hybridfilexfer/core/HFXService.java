@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.LinkedBlockingDeque;
@@ -27,51 +28,44 @@ public abstract class HFXService {
     }
 
     protected boolean sendWithReadCall(ReadFileCall readFileCall, TransferFileCallback callback) throws IOException {
-        FutureTask<Void> readFileTask = new FutureTask<>(readFileCall);
-        Thread readThread = new Thread(readFileTask);
-        readThread.setName("FileRead");
-        readThread.start();
+        try (TransferWorkers workers = new TransferWorkers(callback)) {
+            return send(readFileCall, callback, workers);
+        } finally {
+            // A reader can enqueue one last block concurrently with shutdown.
+            readFileCall.recycleAllBuffer();
+        }
+    }
 
-        SpeedMonitorThread speedMonitorThread = new SpeedMonitorThread(connections, callback);
-        speedMonitorThread.setName("SpeedMonitor");
-        speedMonitorThread.start();
-
+    private boolean send(ReadFileCall readFileCall, TransferFileCallback callback, TransferWorkers workers) throws IOException {
+        FutureTask<Void> readFileTask = workers.start(readFileCall, "FileRead");
         long startTime = System.currentTimeMillis();
         List<FutureTask<Void>> transferTasks = new ArrayList<>(connections.size());
         for (TransferConnection connection : connections) {
-            FutureTask<Void> task = new FutureTask<>(new SendFileCall(readFileCall, connection, callback));
-            transferTasks.add(task);
-            Thread thread = new Thread(task);
-            thread.setName("UL_" + connection.iName);
-            thread.start();
+            transferTasks.add(workers.startChannel(new SendFileCall(readFileCall, connection, callback),
+                    "UL_" + connection.iName));
         }
 
         boolean complete;
         try {
             complete = ctChannel.readBoolean();
         } catch (IOException e) {
-            speedMonitorThread.cancel();
-            readFileCall.shutdownByConnectionBreak();
-            awaitTasksQuietly(transferTasks, readFileTask);
             callback.onIncomplete();
             return false;
         }
-        speedMonitorThread.cancel();
 
         if (!complete) {
             String errMsg = ctChannel.readUTF();
-            callback.onWriteFileError(errMsg);
             readFileCall.shutdownByWriteError();
-            awaitTasksQuietly(transferTasks, readFileTask);
-            return true;
+            boolean drained = workers.drain();
+            callback.onWriteFileError(errMsg);
+            return drained;
         }
 
         for (FutureTask<Void> transferTask : transferTasks) {
             try {
                 transferTask.get();
             } catch (ExecutionException | InterruptedException e) {
-                readFileCall.shutdownByConnectionBreak();
-                awaitTasksQuietly(transferTasks, readFileTask);
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 callback.onIncomplete();
                 return false;
             }
@@ -85,7 +79,11 @@ public abstract class HFXService {
         try {
             readFileTask.get();
             ctChannel.writeBoolean(true);
-        } catch (ExecutionException | InterruptedException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            callback.onIncomplete();
+            return false;
+        } catch (ExecutionException e) {
             Throwable cause = e.getCause();
             String ex = cause != null ? cause.toString() : e.toString();
             ctChannel.writeBoolean(false);
@@ -109,57 +107,54 @@ public abstract class HFXService {
             ThrowingRunnable onBeforeAckSuccess,
             Runnable onErrorCleanup
     ) throws IOException {
+        try (TransferWorkers workers = new TransferWorkers(callback)) {
+            return receive(writeFileCall, callback, onBeforeAckSuccess, onErrorCleanup, workers);
+        }
+    }
+
+    private boolean receive(WriteFileCall writeFileCall, TransferFileCallback callback,
+                            ThrowingRunnable onBeforeAckSuccess, Runnable onErrorCleanup,
+                            TransferWorkers workers) throws IOException {
         long startTime = System.currentTimeMillis();
-
-        SpeedMonitorThread speedMonitorThread = new SpeedMonitorThread(connections, callback);
-        speedMonitorThread.setName("SpeedMonitor");
-        speedMonitorThread.start();
-
         List<FutureTask<Void>> transferTasks = new ArrayList<>(connections.size());
         for (int i = 0; i < connections.size(); i++) {
             TransferConnection connection = connections.get(i);
-            FutureTask<Void> task = new FutureTask<>(new ReceiveFileCall(i, connection, writeFileCall, callback));
-            transferTasks.add(task);
-            Thread thread = new Thread(task);
-            thread.setName("DL_" + connection.iName);
-            thread.start();
+            transferTasks.add(workers.startChannel(new ReceiveFileCall(i, connection, writeFileCall, callback),
+                    "DL_" + connection.iName));
         }
-        FutureTask<Void> writeFileTask = new FutureTask<>(writeFileCall);
-        Thread thread = new Thread(writeFileTask);
-        thread.setName("FileWrite");
-        thread.start();
+        FutureTask<Void> writeFileTask = workers.start(writeFileCall, "FileWrite");
 
         try {
             writeFileTask.get();
-        } catch (InterruptedException | ExecutionException e) {
-            speedMonitorThread.cancel();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            writeFileCall.cancel();
+            if (onErrorCleanup != null) onErrorCleanup.run();
+            callback.onIncomplete();
+            return false;
+        } catch (ExecutionException e) {
             writeFileCall.cancel();
             if (onErrorCleanup != null) onErrorCleanup.run();
             Throwable cause = e.getCause();
             String ex = cause != null ? cause.toString() : e.toString();
             ctChannel.writeBoolean(false);
             ctChannel.writeUTF(ex);
-            awaitTasksQuietly(transferTasks, null);
+            boolean drained = workers.drain();
             callback.onWriteFileError(ex);
-            return true;
+            return drained;
         }
 
         for (FutureTask<Void> task : transferTasks) {
             try {
                 task.get();
             } catch (InterruptedException | ExecutionException e) {
-                speedMonitorThread.cancel();
+                if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 writeFileCall.cancel();
                 if (onErrorCleanup != null) onErrorCleanup.run();
-                try {
-                    ctChannel.writeBoolean(true);
-                } catch (IOException ignored) {
-                }
                 callback.onIncomplete();
                 return false;
             }
         }
-        speedMonitorThread.cancel();
 
         if (onBeforeAckSuccess != null) {
             try {
@@ -187,19 +182,78 @@ public abstract class HFXService {
         return true;
     }
 
-    private void awaitTasksQuietly(List<FutureTask<Void>> transferTasks, FutureTask<Void> ioTask) {
-        if (ioTask != null) {
-            try {
-                ioTask.get(3, TimeUnit.SECONDS);
-            } catch (Exception ignored) {
-                ioTask.cancel(true);
+    // The caller owns a JNI buffer pool. Future.cancel(true) marks a task done
+    // before its thread has necessarily stopped touching that pool.
+    private final class TransferWorkers implements AutoCloseable {
+        private final List<Thread> threads = new ArrayList<>(connections.size() + 1);
+        private final List<FutureTask<Void>> tasks = new ArrayList<>(connections.size() + 1);
+        private final SpeedMonitorThread monitor;
+
+        TransferWorkers(TransferFileCallback callback) {
+            monitor = new SpeedMonitorThread(connections, callback);
+            monitor.setName("SpeedMonitor");
+            monitor.start();
+        }
+
+        FutureTask<Void> start(Callable<Void> call, String name) {
+            FutureTask<Void> task = new FutureTask<>(call);
+            Thread thread = new Thread(task, name);
+            tasks.add(task);
+            threads.add(thread);
+            thread.start();
+            return task;
+        }
+
+        FutureTask<Void> startChannel(Callable<Void> call, String name) {
+            return start(() -> {
+                try {
+                    return call.call();
+                } catch (Exception | Error failure) {
+                    // The controller can be waiting for an ACK that will never arrive.
+                    disconnect();
+                    throw failure;
+                }
+            }, name);
+        }
+
+        private void disconnect() {
+            try { ctChannel.close(); } catch (IOException ignored) {}
+            for (TransferConnection connection : connections) {
+                try { connection.close(); } catch (IOException ignored) {}
             }
         }
-        for (FutureTask<Void> t : transferTasks) {
+
+        // A peer-reported write error can keep the session if all channels
+        // exchange their end markers within one shared grace period.
+        boolean drain() {
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
             try {
-                t.get(3, TimeUnit.SECONDS);
-            } catch (Exception ignored) {
-                t.cancel(true);
+                for (Thread thread : threads) {
+                    long left = deadline - System.nanoTime();
+                    if (left > 0) TimeUnit.NANOSECONDS.timedJoin(thread, left);
+                    if (thread.isAlive()) return false;
+                }
+                return ctChannel.isOpen();
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+
+        @Override public void close() {
+            monitor.cancel();
+            for (FutureTask<Void> task : tasks) {
+                if (task.isDone()) continue;
+                disconnect();
+                for (Thread thread : threads) thread.interrupt();
+                boolean interrupted = false;
+                for (Thread thread : threads) {
+                    while (thread.isAlive()) {
+                        try { thread.join(); } catch (InterruptedException e) { interrupted = true; }
+                    }
+                }
+                if (interrupted) Thread.currentThread().interrupt();
+                break;
             }
         }
     }

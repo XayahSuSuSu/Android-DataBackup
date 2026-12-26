@@ -75,6 +75,12 @@ fun PageCloudAddAccount() {
                 ) {
                     navController.navigateSingle(MainRoutes.HybridXferSetup.getRoute(encodedURLWithSpace))
                 }
+                Clickable(
+                    icon = CloudType.HYBRID_XFER_NCM.icon,
+                    title = CloudType.HYBRID_XFER_NCM.title,
+                ) {
+                    navController.navigateSingle(MainRoutes.HybridXferNewLinkSetup.getRoute(encodedURLWithSpace))
+                }
             }
         }
     }

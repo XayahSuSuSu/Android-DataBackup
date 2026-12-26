@@ -7,108 +7,60 @@ use std::{
     net::Shutdown,
     os::windows::{
         fs::OpenOptionsExt,
-        io::{AsRawHandle, AsRawSocket, FromRawHandle, OwnedHandle},
+        io::{AsRawHandle, AsRawSocket},
     },
     sync::{
         atomic::{AtomicU64, Ordering},
-        Mutex,
+        Condvar, Mutex,
     },
     thread,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    GetFileInformationByHandle, ReadFile, WriteFile, BY_HANDLE_FILE_INFORMATION,
-    FILE_FLAG_NO_BUFFERING, FILE_FLAG_OPEN_REPARSE_POINT, FILE_FLAG_OVERLAPPED,
+    GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_NO_BUFFERING,
+    FILE_FLAG_OPEN_REPARSE_POINT,
 };
-use windows_sys::Win32::{
-    Foundation::ERROR_IO_PENDING,
-    System::{
-        Threading::CreateEventW,
-        IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED, OVERLAPPED_0, OVERLAPPED_0_0},
-    },
-};
+use windows_sys::Win32::System::IO::CancelIoEx;
+
+mod windowed;
+pub(crate) use windowed::PausedStream;
 
 static TEMP_ID: AtomicU64 = AtomicU64::new(0);
 const PAGE: usize = 4096;
-
-// One completion event per receiver. At most one outstanding operation per
-// channel, no shared file cursor and no unbounded queue of payloads.
-struct PositionedIo(OwnedHandle);
-
-enum Operation<'a> {
-    Read(&'a mut [u8]),
-    Write(&'a [u8]),
-}
-
-impl PositionedIo {
-    fn new() -> Result<Self> {
-        // SAFETY: unnamed, initially non-signalled manual-reset event.
-        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
-        if event.is_null() {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        // SAFETY: CreateEventW returned a new handle owned by this receiver.
-        Ok(Self(unsafe { OwnedHandle::from_raw_handle(event) }))
-    }
-
-    fn run(&mut self, file: &File, offset: u64, op: Operation<'_>) -> Result<()> {
-        let mut overlapped = OVERLAPPED {
-            hEvent: self.0.as_raw_handle(),
-            Anonymous: OVERLAPPED_0 {
-                Anonymous: OVERLAPPED_0_0 {
-                    Offset: offset as u32,
-                    OffsetHigh: (offset >> 32) as u32,
-                },
-            },
-            ..Default::default()
-        };
-        let handle = file.as_raw_handle();
-        let mut done = 0;
-        // SAFETY: each transfer borrows the buffer and event exclusively until
-        // GetOverlappedResult completes. The file outlives all scoped threads.
-        let (ok, len) = unsafe {
-            match op {
-                Operation::Read(b) => (
-                    ReadFile(
-                        handle,
-                        b.as_mut_ptr(),
-                        b.len() as u32,
-                        std::ptr::null_mut(),
-                        &mut overlapped,
-                    ),
-                    b.len(),
-                ),
-                Operation::Write(b) => (
-                    WriteFile(
-                        handle,
-                        b.as_ptr(),
-                        b.len() as u32,
-                        std::ptr::null_mut(),
-                        &mut overlapped,
-                    ),
-                    b.len(),
-                ),
-            }
-        };
-        if ok == 0 {
-            let error = std::io::Error::last_os_error();
-            if error.raw_os_error() != Some(ERROR_IO_PENDING as i32) {
-                return Err(error.into());
-            }
-        }
-        // SAFETY: hEvent remains open and is not used by any other operation.
-        if unsafe { GetOverlappedResult(handle, &overlapped, &mut done, 1) } == 0 {
-            return Err(std::io::Error::last_os_error().into());
-        }
-        ensure!(done as usize == len, "文件读写长度不符，偏移 {offset}");
-        Ok(())
-    }
-}
+const WRITE_BATCH: usize = 4 * BLOCK;
+const REORDER_SOFT_LIMIT: usize = 192 * BLOCK;
+const REORDER_HARD_LIMIT: usize = 384 * BLOCK;
+const MAX_POOLED_BUFFERS: usize = 96;
+const MAX_READY_BUFFERS: usize = 8;
 
 // Sector alignment avoids bouncing every 1 MiB receive buffer through the
 // filesystem cache, which would then have to be drained again at commit.
 fn aligned(buffer: &mut [u8], size: usize) -> &mut [u8] {
     let skip = buffer.as_ptr().align_offset(PAGE);
     &mut buffer[skip..skip + size]
+}
+
+// The phone normally fills a whole block. Keep these page-aligned so an
+// in-order block can go directly from recv to an unbuffered file write.
+// Short frames must not each pin a full MiB in the reorder queue.
+struct StreamPayload {
+    raw: Vec<u8>,
+    len: usize,
+}
+
+impl StreamPayload {
+    fn bytes(&mut self) -> &mut [u8] {
+        if self.len == BLOCK {
+            aligned(&mut self.raw, BLOCK)
+        } else {
+            &mut self.raw[..self.len]
+        }
+    }
+
+    fn charge(&self) -> usize {
+        // Include the allocation, with a floor to bound the number of
+        // map entries even for a peer sending tiny out-of-order frames.
+        self.raw.capacity().max(PAGE)
+    }
 }
 
 // Only explicit STREAM_BEGIN/RESUME transfers retain a fixed .hfxtmp on
@@ -125,7 +77,7 @@ pub(super) struct Staged {
 
 impl Staged {
     pub(super) fn open(root: &Path, dest: &str, mtime: u64, resume: Option<bool>) -> Result<Self> {
-        Self::create(root, dest, mtime, resume, false)
+        Self::create(root, dest, mtime, resume, false, false)
     }
 
     fn create(
@@ -134,6 +86,7 @@ impl Staged {
         mtime: u64,
         resume: Option<bool>,
         mut direct: bool,
+        readback: bool,
     ) -> Result<Self> {
         let dest = dest.trim_end_matches('/');
         let final_path = target(root, dest)?;
@@ -147,6 +100,7 @@ impl Staged {
         };
         let mut options = OpenOptions::new();
         options
+            .read(readback)
             .write(true)
             .share_mode(0)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
@@ -165,20 +119,14 @@ impl Staged {
             options.create_new(true);
             if direct {
                 match options
-                    .read(true)
-                    .custom_flags(
-                        FILE_FLAG_OPEN_REPARSE_POINT
-                            | FILE_FLAG_NO_BUFFERING
-                            | FILE_FLAG_OVERLAPPED,
-                    )
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_NO_BUFFERING)
                     .open(&temp)
                 {
                     Ok(file) => file,
                     Err(_) => {
                         direct = false;
                         options
-                            .read(false)
-                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_OVERLAPPED)
+                            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
                             .open(&temp)?
                     }
                 }
@@ -209,36 +157,6 @@ impl Staged {
         file.write_all(bytes)?;
         self.position = offset + bytes.len() as u64;
         Ok(())
-    }
-
-    // The phone normally sends full blocks plus one short final frame.
-    // A fragmented peer can also send a frame crossing a sector boundary.
-    // Preserve any previously written part of each boundary sector.
-    fn write_partial(&self, io: &mut PositionedIo, offset: u64, data: &[u8]) -> Result<()> {
-        let start = offset / PAGE as u64 * PAGE as u64;
-        let first = (offset - start) as usize;
-        let last = first + data.len();
-        let span = last.next_multiple_of(PAGE);
-        let mut scratch = vec![0; span + PAGE];
-        let buf = aligned(&mut scratch, span);
-        let file = self.file.as_ref().unwrap();
-        let len = file.metadata()?.len();
-        for at in [0, span - PAGE] {
-            if (at == 0 && first != 0 || at + PAGE == span && last != span)
-                && start + (at as u64) < len
-            {
-                io.run(
-                    file,
-                    start + at as u64,
-                    Operation::Read(&mut buf[at..at + PAGE]),
-                )?;
-            }
-            if span == PAGE {
-                break;
-            }
-        }
-        buf[first..last].copy_from_slice(data);
-        io.run(file, start, Operation::Write(buf))
     }
 
     pub(super) fn commit(mut self, size: u64) -> Result<()> {
@@ -334,6 +252,10 @@ impl Ranges {
 pub(super) struct Channels {
     sockets: Vec<TcpStream>,
     buffers: Vec<Vec<u8>>,
+    // Reuse a small working set between archives on the same connection.
+    // The writer can temporarily borrow more buffers for heavily reordered data.
+    recycle: Vec<Vec<u8>>,
+    batch: Vec<u8>,
 }
 
 struct Header {
@@ -348,7 +270,12 @@ struct Header {
 impl Channels {
     pub(super) fn new(sockets: Vec<TcpStream>) -> Self {
         let buffers = (0..sockets.len()).map(|_| vec![0; BLOCK + PAGE]).collect();
-        Self { sockets, buffers }
+        Self {
+            sockets,
+            buffers,
+            recycle: Vec::new(),
+            batch: Vec::new(),
+        }
     }
 
     fn parallel(
@@ -551,56 +478,265 @@ impl Channels {
         let dest = ct.utf()?;
         let mtime = ct.long()?;
         let verify = ct.flag()?;
-        let stage = match Staged::create(root, &dest, mtime, None, true) {
+        let mut stage = match Staged::create(root, &dest, mtime, None, true, false) {
             Ok(stage) => stage,
             Err(e) => return failure(ct, &e, false),
         };
         session.status(format!("连续接收 · {dest}"));
         ct.write_all(&[1])?;
-        let ranges = Mutex::new(Ranges::default());
-        // Only short, unaligned frames can share physical sectors. Aligned
-        // frames never overlap those sectors once their logical range is reserved.
-        let boundaries = Mutex::new(());
-        let received = self.parallel(|wire, data| {
-            let mut io = PositionedIo::new()?;
-            let mut input = BufReader::new(wire);
-            loop {
-                match input.short()? {
-                    2 => (),
-                    3 => return Ok(()),
-                    kind => bail!("手机中止连续流，帧类型 {kind}"),
-                }
-                let offset = input.long()?;
-                let len = input.int()? as usize;
-                let expected = input.int()?;
-                ensure!((1..=BLOCK).contains(&len), "连续流块长度错误");
-                let bytes = &mut data[..len];
-                input.read_exact(bytes)?;
-                ensure!(
-                    !verify || crc32fast::hash(bytes) == expected,
-                    "连续流 CRC32 校验失败，偏移 {offset}"
-                );
-                ranges.lock().unwrap().insert(offset, len, None)?;
-                if stage.direct
-                    && (!offset.is_multiple_of(PAGE as u64) || !len.is_multiple_of(PAGE))
-                {
-                    let _guard = boundaries.lock().unwrap();
-                    stage.write_partial(&mut io, offset, bytes)?;
-                } else {
-                    io.run(
-                        stage.file.as_ref().unwrap(),
-                        offset,
-                        Operation::Write(bytes),
-                    )?;
-                }
-                session.add_channel_bytes(wire, len as u64);
-            }
+
+        struct ReorderState {
+            pending: BTreeMap<u64, StreamPayload>,
+            free_pool: Vec<Vec<u8>>,
+            ranges: Ranges,
+            next_offset: u64,
+            buffered_bytes: usize,
+            active_receivers: usize,
+            waiting_receivers: usize,
+            eof: bool,
+            error: Option<anyhow::Error>,
+        }
+
+        let state = Mutex::new(ReorderState {
+            pending: BTreeMap::new(),
+            free_pool: std::mem::take(&mut self.recycle),
+            ranges: Ranges::default(),
+            next_offset: 0,
+            buffered_bytes: 0,
+            active_receivers: self.sockets.len(),
+            waiting_receivers: 0,
+            eof: false,
+            error: None,
         });
-        if let Err(e) = received {
+        let cv_writer = Condvar::new();
+        let cv_space = Condvar::new();
+        let sockets = &self.sockets;
+        let batch_raw = &mut self.batch;
+
+        let wake_all_sockets = || {
+            for stream in sockets {
+                let _ = stream.shutdown(Shutdown::Both);
+                // Winsock shutdown alone may leave a pending synchronous recv()
+                // asleep on another thread.
+                // SAFETY: the borrowed socket outlives this call.
+                unsafe {
+                    CancelIoEx(stream.as_raw_socket() as _, std::ptr::null());
+                }
+            }
+        };
+
+        thread::scope(|scope| {
+            for (mut wire, scratch) in sockets.iter().zip(&mut self.buffers) {
+                let (state, cv_writer, cv_space) = (&state, &cv_writer, &cv_space);
+                let wake_all_sockets = &wake_all_sockets;
+                scope.spawn(move || {
+                    let res = (|| -> Result<()> {
+                        let mut kind_buf = [0u8; 2];
+                        let mut hdr = [0u8; 16];
+                        loop {
+                            wire.read_exact(&mut kind_buf)?;
+                            match u16::from_be_bytes(kind_buf) {
+                                2 => (),
+                                3 => return Ok(()),
+                                kind => bail!("手机中止连续流，帧类型 {kind}"),
+                            }
+                            wire.read_exact(&mut hdr)?;
+                            let offset = u64::from_be_bytes(hdr[0..8].try_into().unwrap());
+                            let len = u32::from_be_bytes(hdr[8..12].try_into().unwrap()) as usize;
+                            let expected = u32::from_be_bytes(hdr[12..16].try_into().unwrap());
+                            ensure!((1..=BLOCK).contains(&len), "连续流块长度错误");
+                            let mut frame = StreamPayload {
+                                raw: if len == BLOCK {
+                                    std::mem::take(scratch)
+                                } else {
+                                    vec![0; len]
+                                },
+                                len,
+                            };
+                            let bytes = frame.bytes();
+                            wire.read_exact(bytes)?;
+                            ensure!(
+                                !verify || crc32fast::hash(bytes) == expected,
+                                "连续流 CRC32 校验失败，偏移 {offset}"
+                            );
+
+                            let mut guard = state.lock().unwrap();
+                            if guard.error.is_some() {
+                                return Ok(());
+                            }
+                            guard.ranges.insert(offset, len, None)?;
+                            while guard.error.is_none()
+                                && offset != guard.next_offset
+                                && guard.buffered_bytes >= REORDER_SOFT_LIMIT
+                                && guard.waiting_receivers + 1 < guard.active_receivers
+                            {
+                                guard.waiting_receivers += 1;
+                                guard = cv_space.wait(guard).unwrap();
+                                guard.waiting_receivers -= 1;
+                            }
+                            if guard.error.is_some() {
+                                return Ok(());
+                            }
+                            ensure!(
+                                offset == guard.next_offset
+                                    || guard.buffered_bytes + frame.charge() <= REORDER_HARD_LIMIT,
+                                "连续流乱序缓存超限"
+                            );
+                            if len == BLOCK {
+                                *scratch = guard.free_pool.pop().unwrap_or_default();
+                            }
+                            guard.buffered_bytes += frame.charge();
+                            guard.pending.insert(offset, frame);
+                            if offset == guard.next_offset {
+                                cv_writer.notify_one();
+                            }
+                            drop(guard);
+                            if scratch.is_empty() {
+                                *scratch = vec![0; BLOCK + PAGE];
+                            }
+                            session.add_channel_bytes(wire, len as u64);
+                        }
+                    })();
+
+                    let mut guard = state.lock().unwrap();
+                    guard.active_receivers -= 1;
+                    let first_failure = res.is_err() && guard.error.is_none();
+                    if first_failure {
+                        guard.error = res.err();
+                    }
+                    guard.eof = guard.active_receivers == 0;
+                    if first_failure || guard.eof {
+                        cv_writer.notify_one();
+                    }
+                    cv_space.notify_all();
+                    drop(guard);
+                    if first_failure {
+                        wake_all_sockets();
+                    }
+                });
+            }
+
+            let stage_ref = &mut stage;
+            let (state, cv_writer, cv_space) = (&state, &cv_writer, &cv_space);
+            let wake_all_sockets = &wake_all_sockets;
+            scope.spawn(move || {
+                let res = (|| -> Result<()> {
+                    batch_raw.resize(WRITE_BATCH + BLOCK + PAGE, 0);
+                    let batch = aligned(batch_raw, WRITE_BATCH + BLOCK);
+                    let mut batch_len = 0usize;
+                    let mut ready: Vec<StreamPayload> = Vec::with_capacity(MAX_READY_BUFFERS);
+
+                    loop {
+                        let (done, pending_empty) = {
+                            let mut guard = state.lock().unwrap();
+                            while guard.error.is_none()
+                                && !guard.eof
+                                && !guard.pending.contains_key(&guard.next_offset)
+                            {
+                                guard = cv_writer.wait(guard).unwrap();
+                            }
+                            if guard.error.is_some() {
+                                return Ok(());
+                            }
+                            let mut ready_bytes = 0usize;
+                            while batch_len + ready_bytes < WRITE_BATCH
+                                && ready.len() < MAX_READY_BUFFERS
+                            {
+                                let next = guard.next_offset;
+                                let Some(frame) = guard.pending.remove(&next) else {
+                                    break;
+                                };
+                                guard.next_offset += frame.len as u64;
+                                guard.buffered_bytes -= frame.charge();
+                                ready_bytes += frame.len;
+                                ready.push(frame);
+                            }
+                            if !ready.is_empty() && guard.waiting_receivers != 0 {
+                                cv_space.notify_all();
+                            }
+                            let done = guard.eof && !guard.pending.contains_key(&guard.next_offset);
+                            (done, guard.pending.is_empty())
+                        };
+
+                        let file = stage_ref.file.as_mut().unwrap();
+                        if !ready.is_empty() {
+                            if batch_len == 0 && ready.len() == 1 && ready[0].len == BLOCK {
+                                file.write_all(ready[0].bytes())?;
+                            } else {
+                                for frame in &mut ready {
+                                    let end = batch_len + frame.len;
+                                    batch[batch_len..end].copy_from_slice(frame.bytes());
+                                    batch_len = end;
+                                }
+                            }
+                            if ready.iter().any(|frame| frame.len == BLOCK) {
+                                let mut guard = state.lock().unwrap();
+                                for frame in &mut ready {
+                                    if guard.free_pool.len() == MAX_POOLED_BUFFERS {
+                                        break;
+                                    }
+                                    if frame.len == BLOCK {
+                                        guard.free_pool.push(std::mem::take(&mut frame.raw));
+                                    }
+                                }
+                            }
+                            // Release excess buffers outside the receiver lock.
+                            ready.clear();
+                        }
+
+                        while batch_len >= WRITE_BATCH {
+                            file.write_all(&batch[..WRITE_BATCH])?;
+                            batch.copy_within(WRITE_BATCH..batch_len, 0);
+                            batch_len -= WRITE_BATCH;
+                        }
+                        if !done && pending_empty && batch_len >= BLOCK {
+                            let flush = batch_len / PAGE * PAGE;
+                            if flush > 0 {
+                                file.write_all(&batch[..flush])?;
+                                batch.copy_within(flush..batch_len, 0);
+                                batch_len -= flush;
+                            }
+                        }
+                        if done {
+                            if pending_empty && batch_len > 0 {
+                                if stage_ref.direct {
+                                    let padded = batch_len.next_multiple_of(PAGE);
+                                    batch[batch_len..padded].fill(0);
+                                    file.write_all(&batch[..padded])?;
+                                } else {
+                                    file.write_all(&batch[..batch_len])?;
+                                }
+                            }
+                            return Ok(());
+                        }
+                    }
+                })();
+
+                if let Err(e) = res {
+                    let mut guard = state.lock().unwrap();
+                    if guard.error.is_some() {
+                        return;
+                    }
+                    guard.error = Some(e);
+                    cv_space.notify_all();
+                    drop(guard);
+                    wake_all_sockets();
+                }
+            });
+        });
+
+        let ReorderState {
+            ranges,
+            error,
+            mut free_pool,
+            ..
+        } = state.into_inner().unwrap();
+        if let Some(e) = error {
             failure(ct, &e, false)?;
             return Err(e);
         }
-        let ranges = ranges.into_inner().unwrap();
+        free_pool.truncate((2 * sockets.len()).min(32));
+        self.recycle = free_pool;
         ct.write_all(&[1])?;
         let pack_ok = ct.flag()?;
         let size = ct.long()?;

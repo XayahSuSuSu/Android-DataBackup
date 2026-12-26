@@ -12,6 +12,7 @@ import com.xayah.core.model.SmbVersion
 import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.FTPExtra
 import com.xayah.core.model.database.HybridXferExtra
+import com.xayah.core.model.database.HybridXferNewLinkExtra
 import com.xayah.core.model.database.SFTPExtra
 import com.xayah.core.model.database.SMBExtra
 import com.xayah.core.model.database.WebDAVExtra
@@ -185,6 +186,79 @@ class IndexViewModel @Inject constructor(
                 type = CloudType.HYBRID_XFER,
                 url = ifaces.joinToString("+") + ":$parsedPort",
                 username = modeSummary,
+                password = "none",
+                extra = GsonUtil().toJson(extraObj),
+                remote = remote.ifEmpty { "/DataBackup" },
+            )
+        )
+    }
+
+    suspend fun updateHybridXferNewLinkEntity(
+        name: String,
+        remote: String,
+        port: String,
+        ncmParallelChannels: Int,
+        includeWifiAggregation: Boolean,
+        enabledWifiInterfaces: List<String>,
+        wifiParallelChannels: Int,
+        fallbackToAdb: Boolean,
+        adbFallbackChannels: Int,
+        maxBufferMb: String,
+        chunkSizeMb: Int,
+        continuousStream: Boolean,
+        socketBufferMb: Int,
+        localBufferCount: Int,
+        inlineCrc32: Boolean,
+        disableAutoUsbTether: Boolean = false,
+        preferRndisOverNcm: Boolean = false,
+        disableFastZstd: Boolean = false,
+    ) {
+        val parsedPort = port.toIntOrNull() ?: 5740
+        val parsedMaxBuffer = (maxBufferMb.toIntOrNull() ?: 1024).coerceIn(64, 16384)
+        val parsedChunk = chunkSizeMb.coerceIn(16, (parsedMaxBuffer / 2).coerceAtLeast(16))
+        val parsedNcm = ncmParallelChannels.coerceIn(1, 16)
+        val parsedWifi = wifiParallelChannels.coerceIn(1, 8)
+        val parsedAdb = adbFallbackChannels.coerceIn(1, 8)
+        val parsedSockBuf = socketBufferMb.coerceIn(1, 16)
+        val parsedLocalBuf = localBufferCount.coerceIn(32, 1024)
+        val extraObj = HybridXferNewLinkExtra(
+            port = parsedPort,
+            ncmParallelChannels = parsedNcm,
+            includeWifiAggregation = includeWifiAggregation,
+            enabledWifiInterfaces = enabledWifiInterfaces,
+            wifiParallelChannels = parsedWifi,
+            fallbackToAdb = fallbackToAdb,
+            adbFallbackChannels = parsedAdb,
+            maxBufferMb = parsedMaxBuffer,
+            chunkSizeMb = parsedChunk,
+            localBufferCount = parsedLocalBuf,
+            remoteBufferCount = maxOf(256, parsedLocalBuf).coerceIn(128, 1024),
+            continuousStream = continuousStream,
+            socketBufferMb = parsedSockBuf,
+            inlineCrc32 = inlineCrc32,
+            disableAutoUsbTether = disableAutoUsbTether,
+            preferRndisOverNcm = preferRndisOverNcm,
+            disableFastZstd = disableFastZstd,
+        )
+        val summaryParts = buildList {
+            add("NCM新链路×$parsedNcm")
+            if (!disableAutoUsbTether) add("自动共享")
+            if (includeWifiAggregation) add("Wi-Fi叠加")
+            if (!disableFastZstd) add("ZSTD极速")
+            if (fallbackToAdb) add("ADB回退")
+            add("RAM ${parsedLocalBuf}MB")
+        }
+        val hostParts = buildList {
+            add("NCM")
+            if (includeWifiAggregation) add("WiFi")
+            if (fallbackToAdb) add("ADB")
+        }
+        emitIntent(
+            IndexUiIntent.UpdateEntity(
+                name = name,
+                type = CloudType.HYBRID_XFER_NCM,
+                url = hostParts.joinToString("+") + ":$parsedPort",
+                username = summaryParts.joinToString(" | "),
                 password = "none",
                 extra = GsonUtil().toJson(extraObj),
                 remote = remote.ifEmpty { "/DataBackup" },

@@ -113,17 +113,29 @@ class CloudRepository @Inject constructor(
 
     suspend fun withClient(name: String? = null, block: suspend (client: CloudClient, entity: CloudEntity) -> Unit) = run {
         val (client, entity) = getClient(name)
-        block(client, entity)
-        client.disconnect()
+        try {
+            block(client, entity)
+        } finally {
+            client.disconnect()
+        }
     }
 
     suspend fun withActivatedClients(block: suspend (clients: List<Pair<CloudClient, CloudEntity>>) -> Unit) = run {
         val clients: MutableList<Pair<CloudClient, CloudEntity>> = mutableListOf()
-        cloudDao.queryActivated().forEach {
-            if (it.remote.isEmpty()) throw IllegalAccessException("${it.name}: Remote directory is not set.")
-            clients.add(it.getCloud().apply { connect() } to it)
+        try {
+            cloudDao.queryActivated().forEach {
+                if (it.remote.isEmpty()) throw IllegalAccessException("${it.name}: Remote directory is not set.")
+                clients.add(it.getCloud().apply { connect() } to it)
+            }
+            block(clients)
+        } finally {
+            // A later connection or the operation itself can fail after an
+            // earlier client has acquired its USB memory guard.
+            clients.asReversed().forEach { (client, entity) ->
+                runCatching { client.disconnect() }.onFailure {
+                    log { "Failed to disconnect ${entity.name}: ${it.message}" }
+                }
+            }
         }
-        block(clients)
-        clients.forEach { it.first.disconnect() }
     }
 }

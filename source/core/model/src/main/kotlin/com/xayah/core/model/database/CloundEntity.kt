@@ -43,6 +43,27 @@ data class HybridXferExtra(
     val inlineCrc32: Boolean = true,
 )
 
+data class HybridXferNewLinkExtra(
+    val port: Int = 5740,
+    val ncmParallelChannels: Int = 8,
+    val includeWifiAggregation: Boolean = true,
+    val enabledWifiInterfaces: List<String> = emptyList(),
+    val wifiParallelChannels: Int = 4,
+    val fallbackToAdb: Boolean = true,
+    val adbFallbackChannels: Int = 4,
+    val maxBufferMb: Int = 1024,
+    val chunkSizeMb: Int = 64,
+    val localBufferCount: Int = 128,
+    val remoteBufferCount: Int = 256,
+    val connectTimeoutSec: Int = 30,
+    val continuousStream: Boolean = true,
+    val socketBufferMb: Int = 4,
+    val inlineCrc32: Boolean = true,
+    val disableAutoUsbTether: Boolean = false,
+    val preferRndisOverNcm: Boolean = false,
+    val disableFastZstd: Boolean = false,
+)
+
 @Entity
 data class CloudEntity(
     @PrimaryKey var name: String,

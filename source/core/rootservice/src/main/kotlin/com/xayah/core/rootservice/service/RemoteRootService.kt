@@ -28,8 +28,11 @@ import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.model.ShellResult
 import com.xayah.core.util.withLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.ExperimentalSerializationApi
@@ -39,10 +42,16 @@ import kotlinx.serialization.protobuf.ProtoBuf
 import java.io.File
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
-import kotlin.coroutines.suspendCoroutine
 
 class RemoteRootService(private val context: Context) {
-    private var mService: IRemoteRootService? = null
+    companion object {
+        @Volatile
+        private var activeInstance: com.xayah.core.rootservice.service.RemoteRootService? = null
+
+        fun current(): com.xayah.core.rootservice.service.RemoteRootService? = activeInstance
+    }
+
+    @Volatile private var mService: IRemoteRootService? = null
     private var mConnection: ServiceConnection? = null
     private var mutex = Mutex()
     private var retries = 0
@@ -56,6 +65,10 @@ class RemoteRootService(private val context: Context) {
     // TODO: Will this cause memory leak? It needs to test.
     var onFailure: (Throwable) -> Unit = {}
 
+    init {
+        activeInstance = this
+    }
+
     private fun log(msg: () -> String) = LogUtil.log { "RemoteRootService" to msg() }
 
     class RemoteRootService : RootService() {
@@ -64,50 +77,63 @@ class RemoteRootService(private val context: Context) {
                 System.loadLibrary("nativelib")
         }
 
-        override fun onBind(intent: Intent): IBinder = RemoteRootServiceImpl(applicationContext)
+        private var binder: RemoteRootServiceImpl? = null
+
+        override fun onBind(intent: Intent): IBinder =
+            binder ?: RemoteRootServiceImpl(applicationContext).also { binder = it }
+
+        override fun onDestroy() {
+            binder?.close()
+            binder = null
+            super.onDestroy()
+        }
     }
 
     private suspend fun bindService(): IRemoteRootService = run {
         delay(1000)
-        suspendCoroutine { continuation ->
+        suspendCancellableCoroutine { continuation ->
             if (mService == null) {
                 retries++
                 destroyService()
                 log { "Trying to bind the service..." }
                 mConnection = object : ServiceConnection {
                     override fun onServiceConnected(name: ComponentName, service: IBinder) {
+                        if (mConnection !== this) return
                         mService = IRemoteRootService.Stub.asInterface(service)
-                        if (continuation.context.isActive) continuation.resume(mService!!)
+                        if (continuation.isActive) continuation.resume(mService!!)
                     }
 
                     override fun onServiceDisconnected(name: ComponentName) {
+                        if (mConnection !== this) return
                         mService = null
                         mConnection = null
                         val msg = "Service disconnected."
                         log { msg }
-                        if (continuation.context.isActive) continuation.resumeWithException(RemoteException(msg))
+                        if (continuation.isActive) continuation.resumeWithException(RemoteException(msg))
                     }
 
                     override fun onBindingDied(name: ComponentName) {
+                        if (mConnection !== this) return
                         mService = null
                         mConnection = null
                         val msg = "Binding died."
                         log { msg }
-                        if (continuation.context.isActive) continuation.resumeWithException(RemoteException(msg))
+                        if (continuation.isActive) continuation.resumeWithException(RemoteException(msg))
                     }
 
                     override fun onNullBinding(name: ComponentName) {
+                        if (mConnection !== this) return
                         mService = null
                         mConnection = null
                         val msg = "Null binding."
                         log { msg }
-                        if (continuation.context.isActive) continuation.resumeWithException(RemoteException(msg))
+                        if (continuation.isActive) continuation.resumeWithException(RemoteException(msg))
                     }
                 }
                 RootService.bind(intent, mConnection!!)
             } else {
                 retries = 0
-                mService
+                continuation.resume(checkNotNull(mService))
             }
         }
     }
@@ -129,6 +155,10 @@ class RemoteRootService(private val context: Context) {
     }
 
     private suspend fun getService(): IRemoteRootService = mutex.withLock {
+        currentCoroutineContext().ensureActive()
+        // Binder RPCs run on the caller's IO thread. Only binding/rebinding
+        // needs Main; a per-command round trip there stalls small archives.
+        mService?.let { if (it.asBinder().isBinderAlive) return@withLock it }
         return tryOnScope(
             block = {
                 withMainContext {
@@ -147,6 +177,7 @@ class RemoteRootService(private val context: Context) {
                 }
             },
             onException = {
+                if (it is CancellationException) throw it
                 withMainContext {
                     mService = null
                     val msg = it.message
@@ -395,7 +426,21 @@ class RemoteRootService(private val context: Context) {
     suspend fun getStreamingCommandStderr(sessionId: String): String =
         getService().getStreamingCommandStderr(sessionId)
 
-    suspend fun killStreamingCommand(sessionId: String) {
-        runCatching { getService().killStreamingCommand(sessionId) }
-    }
+    suspend fun killStreamingCommand(sessionId: String): String =
+        runCatching { getService().killStreamingCommand(sessionId) }.getOrDefault("")
+
+    suspend fun ensureUsbHighSpeedTether(preferNcm: Boolean = true): String =
+        getService().ensureUsbHighSpeedTether(preferNcm)
+
+    suspend fun stopUsbHighSpeedTether(): Boolean =
+        getService().stopUsbHighSpeedTether()
+
+    suspend fun setUsbTetherMemoryGuard(enable: Boolean): Boolean =
+        runCatching { getService().setUsbTetherMemoryGuard(enable) }.getOrDefault(false)
+
+    // A best-effort diagnostic must not bind a service, wait on the UI, or
+    // compete for the mutex used by archive start/finish. Call from IO only.
+    fun usbTetherDiagnostics(): String? = runCatching {
+        mService?.getUsbTetherDiagnostics()
+    }.getOrNull()
 }

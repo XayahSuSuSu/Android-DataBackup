@@ -80,13 +80,18 @@ class LocalWriteFileCall(
 
     override fun createAndOpenFile(path: String, length: Long): FileChannel {
         val raf = RandomAccessFile(destination(path), "rw")
-        if (raf.length() != length) {
-            raf.setLength(length)
+        try {
+            if (raf.length() != length) {
+                raf.setLength(length)
+            }
+            val ch = raf.channel
+            currentRaf = raf
+            currentChannel = ch
+            return ch
+        } catch (failure: Throwable) {
+            runCatching { raf.close() }
+            throw failure
         }
-        currentRaf = raf
-        val ch = raf.channel
-        currentChannel = ch
-        return ch
     }
 
     override fun closeFile() {

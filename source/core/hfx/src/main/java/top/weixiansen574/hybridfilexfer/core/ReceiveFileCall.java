@@ -48,9 +48,12 @@ public class ReceiveFileCall implements Callable<Void> {
                         long totalSize = channel.readLong();
                         int index = channel.readInt();
                         int length = channel.readInt();
-                        callback.onFileDownloading(iName, path,
-                                index * (long) FileBlock.BLOCK_SIZE + length,
-                                totalSize);
+                        long offset = index * (long) FileBlock.BLOCK_SIZE;
+                        if (index < 0 || totalSize < 0 || (index > 0 && offset >= totalSize)
+                                || length != Math.min(FileBlock.BLOCK_SIZE, totalSize - offset)) {
+                            throw new IOException("Invalid file block at " + offset + " for " + totalSize + " bytes");
+                        }
+                        callback.onFileDownloading(iName, path, offset + length, totalSize);
                         ByteBuffer buffer = writeFileCall.getBuffer();
                         boolean enqueued = false;
                         try {
@@ -98,10 +101,12 @@ public class ReceiveFileCall implements Callable<Void> {
                         callback.onChannelError(iName,
                                 TransferFileCallback.ERROR_TYPE_WRITE_ERROR,null);
                         return null;
+                    default:
+                        throw new IOException("Unexpected transfer header: " + header);
                 }
             }
-        } catch (IOException e){
-            writeFileCall.finishChannel(tIndex);
+        } catch (Exception | Error e) {
+            writeFileCall.cancel();
             callback.onChannelError(iName,
                     TransferFileCallback.ERROR_TYPE_EXCEPTION,e.toString());
             throw e;

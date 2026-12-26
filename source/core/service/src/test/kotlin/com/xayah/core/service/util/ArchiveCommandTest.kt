@@ -6,8 +6,10 @@ import com.xayah.core.util.PathUtil
 import com.xayah.core.util.command.Tar
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.IOException
 
 class ArchiveCommandTest {
     @Test
@@ -33,5 +35,72 @@ class ArchiveCommandTest {
         assertTrue(CompressionType.ZSTD.getStreamCompressPara(20).contains("--ultra"))
         assertTrue(CompressionType.LZ4.getStreamCompressPara(1).contains("--format=lz4"))
         assertEquals("", CompressionType.TAR.getStreamCompressPara(1))
+    }
+
+    @Test
+    fun parsesTarTotalBytesWrittenFromStderrLogs() {
+        assertEquals(null, Tar.parseTotalBytesWritten(emptyList()))
+        assertEquals(null, Tar.parseTotalBytesWritten(listOf("tar: file changed as we read it")))
+        assertEquals(null, Tar.parseTotalBytesWritten(listOf("tar: /Total bytes written: 999 changed")))
+        assertEquals(null, Tar.parseTotalBytesWritten(listOf("Total bytes written: 999xyz")))
+        assertEquals(4294967296L, Tar.parseTotalBytesWritten(listOf("Total bytes written: 1\nTotal bytes written: 4294967296\r\n")))
+        assertEquals(
+            20715520L,
+            Tar.parseTotalBytesWritten(
+                listOf("tar: file changed\nTotal bytes written: 20715520 (20MiB, 172MiB/s)")
+            ),
+        )
+    }
+
+    @Test
+    fun cachedSizesSkipTraversalWithoutPretendingToBeMeasured() {
+        assertEquals(StreamSourceSize(4096L, 0L), streamSourceSize(4096L) { error("Unexpected traversal") })
+        assertEquals(StreamSourceSize(8192L, 8192L), streamSourceSize(null) { 8192L })
+        assertEquals(StreamSourceSize(8192L, 8192L), streamSourceSize(0L) { 8192L })
+    }
+
+    @Test
+    fun resolvesFastZstdOnlyWhenNewLinkFastModeEnabled() {
+        assertEquals("zstd -T0 -q -1", resolveEffectiveCompressor("zstd -T0 -q -1", false))
+        assertEquals("zstd -T0 -q --fast=8", resolveEffectiveCompressor("zstd -T0 -q -1", true))
+        assertEquals("zstd -T0 -q -3", resolveEffectiveCompressor("zstd -T0 -q -3", true))
+        assertEquals("zstd -T0 -q --format=lz4 -1", resolveEffectiveCompressor("zstd -T0 -q --format=lz4 -1", true))
+        assertEquals("", resolveEffectiveCompressor("", true))
+    }
+
+    @Test
+    fun failedResumeNeverAppendsToAnUninitializedSession() {
+        var resumes = 0
+        var appends = 0
+        appendChunkWithRetry(8192, 1024, resume = {
+            if (++resumes == 1) throw IOException("receiver restarting")
+            9216L
+        }) {
+            if (++appends == 1) throw IOException("lost acknowledgement")
+        }
+        assertEquals(2, resumes)
+        assertEquals(2, appends)
+    }
+
+    @Test
+    fun rejectsMissingOrUnexpectedRemoteChunksAndBoundsRetries() {
+        for (size in listOf(8191L, 9217L)) {
+            var appends = 0
+            assertThrows(IOException::class.java) {
+                appendChunkWithRetry(8192, 1024, resume = { size }) {
+                    appends++
+                    throw IOException("interrupted")
+                }
+            }
+            assertEquals(1, appends)
+        }
+        var appends = 0
+        assertThrows(IOException::class.java) {
+            appendChunkWithRetry(8192, 1024, resume = { 8704L }) {
+                appends++
+                throw IOException("interrupted")
+            }
+        }
+        assertEquals(5, appends)
     }
 }
