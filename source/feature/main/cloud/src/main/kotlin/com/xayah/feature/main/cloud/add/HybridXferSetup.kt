@@ -53,6 +53,7 @@ import com.xayah.core.ui.theme.withState
 import com.xayah.core.ui.token.SizeTokens
 import com.xayah.core.ui.util.LocalNavController
 import com.xayah.feature.main.cloud.AccountSetupScaffold
+import com.xayah.feature.main.cloud.FileBrowserDialog
 import com.xayah.feature.main.cloud.R
 import com.xayah.feature.main.cloud.SetupTextField
 import kotlin.math.roundToInt
@@ -67,6 +68,8 @@ fun PageHybridXferSetup() {
     val navController = LocalNavController.current!!
     val viewModel = hiltViewModel<IndexViewModel>()
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    var browsing by remember { mutableStateOf(false) }
+    if (browsing) FileBrowserDialog { browsing = false }
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
 
     val savedExtra = uiState.cloudEntity?.getExtraEntity<HybridXferExtra>()
@@ -177,6 +180,13 @@ fun PageHybridXferSetup() {
             modifier = Modifier.fillMaxSize(),
             verticalArrangement = Arrangement.spacedBy(SizeTokens.Level24)
         ) {
+            Button(
+                modifier = Modifier.fillMaxWidth().paddingHorizontal(SizeTokens.Level24),
+                enabled = !uiState.isProcessing,
+                onClick = { browsing = true },
+            ) {
+                Text(stringResource(R.string.dbf_title))
+            }
             Title(
                 enabled = uiState.isProcessing.not(),
                 title = stringResource(id = R.string.server),

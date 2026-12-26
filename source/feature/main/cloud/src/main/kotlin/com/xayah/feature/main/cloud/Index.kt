@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -20,6 +21,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -49,6 +53,8 @@ fun PageCloud() {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(rememberTopAppBarState())
     val accounts by viewModel.accounts.collectAsStateWithLifecycle()
+    var browsing by remember { mutableStateOf(false) }
+    if (browsing) FileBrowserDialog { browsing = false }
 
     CloudScaffold(
         scrollBehavior = scrollBehavior,
@@ -63,6 +69,11 @@ fun PageCloud() {
             verticalArrangement = Arrangement.spacedBy(SizeTokens.Level24)
         ) {
             Title(title = stringResource(id = R.string.account)) {
+                Clickable(
+                    icon = Icons.Outlined.Devices,
+                    title = stringResource(R.string.dbf_title),
+                    enabled = !uiState.isProcessing,
+                ) { browsing = true }
                 accounts.forEach {
                     Clickable(
                         enabled = uiState.isProcessing.not(),

@@ -1,0 +1,199 @@
+package com.xayah.core.hfx
+
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertThrows
+import org.junit.Assert.assertTrue
+import org.junit.Assume.assumeTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.net.ServerSocket
+import java.util.concurrent.TimeUnit
+import java.util.zip.CRC32
+import kotlin.random.Random
+
+/** Set HFX_TEST_EXE to the Rust unit-test binary and rerun :core:hfx:test to exercise both peers. */
+class RustReceiverInteropTest {
+    @get:Rule val temp = TemporaryFolder()
+
+    @Test
+    fun restoreStaysInRequestedDirectory() {
+        val root = temp.newFolder("restore").canonicalFile
+        val writer = LocalWriteFileCall(java.util.concurrent.LinkedBlockingDeque(), 1, root)
+        val outside = File(root, "../restore-other/test.bin")
+        assertThrows(IOException::class.java) { writer.destination(outside.path) }
+        assertThrows(IOException::class.java) { writer.destination(root.path) }
+        val valid = File(root, "subdir/test.bin")
+        assertEquals(valid, writer.destination(valid.path))
+        assertFalse(outside.parentFile!!.exists())
+    }
+
+    // Opt in with a release-mode Rust test executable and the old Java receiver
+    // classpath. Include durable storage time for both, then verify every byte.
+    @Test(timeout = 180_000)
+    fun compareContinuousReceivers() {
+        val exe = System.getenv("HFX_TEST_EXE").orEmpty()
+        val legacy = System.getenv("HFX_LEGACY_CP").orEmpty()
+        assumeTrue("Optional loopback benchmark", exe.isNotBlank() && legacy.isNotBlank())
+        val payload = Random(42).nextBytes(64 * 1024 * 1024)
+        val engines = listOf(HFXServerEngine(), HFXServerEngine())
+        val peers = mutableListOf<Process>()
+        val folders = listOf(temp.newFolder("java"), temp.newFolder("rust"))
+        val elapsed = LongArray(2)
+        val interfaces = NetInterfaceDiscoverer.resolveEnabled(listOf(NetInterfaceDiscoverer.USB_ADB_NAME), 2)
+        try {
+            engines.forEachIndexed { index, engine ->
+                val port = ServerSocket(0).use { it.localPort }
+                val dir = folders[index].absolutePath
+                val builder = if (index == 0) {
+                    ProcessBuilder(
+                        File(System.getProperty("java.home"), "bin/java").absolutePath,
+                        "-cp", legacy, "top.weixiansen574.hybridfilexfer.Main",
+                        "--connect", "127.0.0.1", "--port", "$port", "--dir", dir, "--once",
+                    )
+                } else {
+                    ProcessBuilder(exe, "--ignored", "--exact", "hfx::tests::jvm_peer").apply {
+                        environment()["HFX_TEST_PORT"] = port.toString()
+                        environment()["HFX_TEST_ROOT"] = dir
+                    }
+                }
+                peers += builder.inheritIO().start()
+                engine.startAndWaitClient(
+                    port = port, localBufferCount = 64, remoteBufferCount = 128, timeoutMs = 15_000,
+                    interfaces = interfaces,
+                )
+            }
+            for (round in -1..8) {
+                for (index in if (round % 2 == 0) listOf(1, 0) else listOf(0, 1)) {
+                    val file = File(folders[index], "sample.bin")
+                    val start = System.nanoTime()
+                    engines[index].streamContinuousFromInputStream(
+                        payload.inputStream(), "/sample.bin", 0L, true, { true to "" },
+                    )
+                    val ack = System.nanoTime() - start
+                    RandomAccessFile(file, "rw").use { it.fd.sync() }
+                    val synced = System.nanoTime() - start
+                    if (round > 0) elapsed[index] += synced
+                    assertTrue(file.inputStream().buffered().use { stream ->
+                        val chunk = ByteArray(1024 * 1024)
+                        var pos = 0
+                        while (pos < payload.size) {
+                            val n = stream.readNBytes(chunk, 0, chunk.size)
+                            if (n != chunk.size || !java.util.Arrays.equals(payload, pos, pos + n, chunk, 0, n)) return@use false
+                            pos += n
+                        }
+                        stream.read() == -1
+                    })
+                    println("bench ${folders[index].name} round=$round ack_ns=$ack synced_ns=$synced pid=${peers[index].pid()}")
+                    assertTrue(file.delete())
+                    Thread.sleep(500)
+                }
+            }
+            elapsed.forEachIndexed { i, ns -> println("bench ${folders[i].name} MiB/s=${512e9 / ns}") }
+        } finally {
+            engines.forEach { runCatching { it.detach() } }
+            peers.forEach { if (!it.waitFor(3, TimeUnit.SECONDS)) it.destroyForcibly() }
+        }
+    }
+
+    private fun withReceiver(exe: String, root: File, run: HFXServerEngine.() -> Unit) {
+        val port = ServerSocket(0).use { it.localPort }
+        val engine = HFXServerEngine()
+        val process = ProcessBuilder(exe, "--ignored", "--exact", "hfx::tests::jvm_peer", "--nocapture")
+            .apply {
+                environment()["HFX_TEST_PORT"] = port.toString()
+                environment()["HFX_TEST_ROOT"] = root.absolutePath
+            }
+            .inheritIO()
+            .start()
+        try {
+            engine.startAndWaitClient(
+                port = port,
+                interfaces = NetInterfaceDiscoverer.resolveEnabled(listOf(NetInterfaceDiscoverer.USB_ADB_NAME), 2),
+                localBufferCount = 8,
+                timeoutMs = 15_000,
+            )
+            engine.run()
+            engine.detach()
+            assertTrue("Rust peer did not exit after DETACH", process.waitFor(15, TimeUnit.SECONDS))
+            assertEquals(0, process.exitValue())
+        } finally {
+            process.destroyForcibly().waitFor(5, TimeUnit.SECONDS)
+            engine.forceClose()
+        }
+    }
+
+    @Test(timeout = 120_000)
+    fun backupRestoreAndResumeAcrossSessions() {
+        val exe = System.getenv("HFX_TEST_EXE").orEmpty()
+        assumeTrue("HFX_TEST_EXE is not set", exe.isNotBlank())
+        val root = temp.newFolder("pc")
+        val restored = temp.newFolder("restored")
+        val payload = Random(42).nextBytes(10 * 1024 * 1024 + 313)
+        val chunk = temp.newFile("chunk").apply { writeBytes(payload) }
+        val crc = CRC32().apply { update(payload) }.value
+        val modified = 1_726_123_456_000L
+        val directory = "/照片 📁"
+        val archive = "$directory/应用.tar"
+        val id = "7f22ccd0-0f95-408e-ba3e-2e275e2bddb9"
+
+        withReceiver(exe, root) {
+            assertFalse(mkdir("/../outside"))
+            assertFalse(delete("/"))
+            assertTrue(mkdir("/", directory.drop(1)))
+            assertTrue(stat(directory).isDirectory)
+            for ((name, data) in listOf("空文件" to byteArrayOf(), "sample.bin" to payload)) {
+                val file = temp.newFile(name).apply { writeBytes(data) }
+                uploadFile(file, directory)
+                // A host JVM may sanitize its Windows drive prefix into the Android-style transfer name.
+                val item = listFiles(directory).single { it.name.endsWith(name) }
+                val target = "$directory/renamed-$name"
+                assertTrue(rename("$directory/${item.name}", target))
+                assertEquals(data.size.toLong(), stat(target).size)
+                downloadFile(target, restored)
+                assertArrayEquals(data, File(restored, "renamed-$name").readBytes())
+                assertTrue(delete(target))
+                assertFalse(stat(target).exists)
+            }
+            streamBegin(id, archive, modified)
+            streamAppendChunk(id, chunk, 0L, crc)
+            assertFalse(stat(archive).exists)
+        }
+
+        withReceiver(exe, root) {
+            val offset = streamResume(id, archive, modified)
+            assertEquals(chunk.length(), offset)
+            streamAppendChunk(id, chunk, offset, crc)
+            streamCommit(id, 2 * offset)
+            val saved = File(root, archive.drop(1))
+            assertArrayEquals(payload + payload, saved.readBytes())
+            assertEquals(modified, stat(archive).lastModified)
+            streamBegin(id, "$directory/cancelled", modified)
+            streamAbort(id)
+            assertFalse(stat("$directory/cancelled").exists)
+
+            // A mismatched final size must not replace the original backup.
+            streamBegin(id, archive, modified)
+            assertThrows(IOException::class.java) { streamCommit(id, 1) }
+            assertArrayEquals(payload + payload, saved.readBytes())
+
+            // A failed pack must leave the previously committed archive intact.
+            assertThrows(IOException::class.java) {
+                streamContinuousFromInputStream(payload.inputStream(), archive, modified, true, { false to "test" })
+            }
+            assertArrayEquals(payload + payload, saved.readBytes())
+            for (verify in listOf(true, false)) {
+                val sent = streamContinuousFromInputStream(payload.inputStream(), archive, modified, verify, { true to "" })
+                assertEquals(payload.size.toLong(), sent)
+                assertArrayEquals(payload, saved.readBytes())
+            }
+            assertTrue(delete(directory))
+            assertFalse(stat(directory).exists)
+        }
+    }
+}

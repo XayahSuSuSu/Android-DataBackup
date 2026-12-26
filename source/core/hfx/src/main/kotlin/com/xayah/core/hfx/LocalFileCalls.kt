@@ -5,6 +5,7 @@ import top.weixiansen574.hybridfilexfer.core.WriteFileCall
 import top.weixiansen574.hybridfilexfer.core.bean.Directory
 import top.weixiansen574.hybridfilexfer.core.bean.RemoteFile
 import java.io.File
+import java.io.IOException
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
@@ -52,26 +53,33 @@ class LocalReadFileCall(
 class LocalWriteFileCall(
     buffers: LinkedBlockingDeque<ByteBuffer>,
     dequeCount: Int,
+    private val root: File,
 ) : WriteFileCall(buffers, dequeCount) {
     private var currentRaf: RandomAccessFile? = null
     private var currentChannel: FileChannel? = null
 
+    internal fun destination(path: String): File {
+        val file = File(path).canonicalFile
+        if (file == root || !file.startsWith(root)) throw IOException("Restore path outside destination")
+        return file
+    }
+
     override fun createParentDirIfNotExists(path: String) {
-        val parent = File(path).parentFile
+        val parent = destination(path).parentFile
         if (parent != null && !parent.exists()) {
             parent.mkdirs()
         }
     }
 
     override fun tryMkdirs(path: String) {
-        val dir = File(path)
+        val dir = destination(path)
         if (!dir.exists()) {
             dir.mkdirs()
         }
     }
 
     override fun createAndOpenFile(path: String, length: Long): FileChannel {
-        val raf = RandomAccessFile(path, "rw")
+        val raf = RandomAccessFile(destination(path), "rw")
         if (raf.length() != length) {
             raf.setLength(length)
         }
@@ -95,7 +103,7 @@ class LocalWriteFileCall(
     }
 
     override fun setFileLastModified(path: String, time: Long): Boolean {
-        val file = File(path)
+        val file = destination(path)
         return if (file.exists() && time > 0) file.setLastModified(time) else true
     }
 }

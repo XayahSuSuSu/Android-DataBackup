@@ -51,6 +51,8 @@ class HFXServerEngine(
     private val controlLock = ReentrantLock()
     private val allAllocatedBuffers = mutableListOf<ByteBuffer>()
     private var serverSocketChannel: ServerSocketChannel? = null
+    // Only set under controlLock for the duration of one restore request.
+    private var restoreDirectory: File? = null
 
     @Volatile
     private var connected: Boolean = false
@@ -346,7 +348,12 @@ class HFXServerEngine(
                 errorMsg = "Download interrupted"
             }
         }
-        val ok = receiveFiles(cb)
+        restoreDirectory = localDstDir.canonicalFile
+        val ok = try {
+            receiveFiles(cb)
+        } finally {
+            restoreDirectory = null
+        }
         if (!ok || errorMsg != null) {
             if (!ok) connected = false
             throw IOException(errorMsg ?: "Download failed: $remoteVirtualFile")
@@ -748,7 +755,7 @@ class HFXServerEngine(
     }
 
     override fun createWriteFileCall(buffers: LinkedBlockingDeque<ByteBuffer>, dequeCount: Int): WriteFileCall {
-        return LocalWriteFileCall(buffers, dequeCount)
+        return LocalWriteFileCall(buffers, dequeCount, checkNotNull(restoreDirectory))
     }
 
     override fun createReadFileCall(
