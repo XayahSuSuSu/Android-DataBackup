@@ -77,22 +77,26 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
 
 @Composable
-private fun ProcessingDataCardItem.liveContent(taskId: Long?): String? {
-    if (taskId == null || items.getOrNull(processingIndex)?.state != OperationState.UPLOADING) return null
-    // Changing stage must not show the previous collector's last sample.
-    return key(taskId, detailId, processingIndex) {
-        val updates = remember { StreamingProgress.observe(taskId, detailId, processingIndex) }
-        val content by updates.collectAsStateWithLifecycle(initialValue = null)
+private fun ProcessingDataCardItem.liveContent(taskId: Long?): Map<Int, String> {
+    if (taskId == null || items.none { it.state == OperationState.UPLOADING }) return emptyMap()
+    return key(taskId, detailId) {
+        val updates = remember { StreamingProgress.observeDetail(taskId, detailId) }
+        val content by updates.collectAsStateWithLifecycle(initialValue = emptyMap())
         content
     }
 }
 
 @Composable
 private fun ProcessingSubtitle(taskId: Long?, item: ProcessingDataCardItem?, fallback: String) {
-    val live = item?.liveContent(taskId)
+    val parallel = if (taskId != null) key(taskId) {
+        val updates = remember { StreamingProgress.observeParallel(taskId) }
+        val content by updates.collectAsStateWithLifecycle(initialValue = null)
+        content
+    } else null
+    val live = item?.liveContent(taskId)?.entries?.firstOrNull()
     BodyLargeText(
         modifier = Modifier.paddingTop(SizeTokens.Level4).paddingBottom(SizeTokens.Level24),
-        text = if (item != null && live != null) "${item.items[item.processingIndex].title} ($live)" else fallback,
+        text = parallel ?: if (item != null && live != null) "${item.items[live.key].title} (${live.value})" else fallback,
         color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value,
     )
 }
@@ -120,6 +124,13 @@ fun PageProcessing(
     val postItemsProgress by viewModel.postItemsProgress.collectAsStateWithLifecycle()
     val postItems by viewModel.postItems.collectAsStateWithLifecycle()
     val dataItems by viewModel.dataItems.collectAsStateWithLifecycle()
+    // Completed count and the index of the first active app can now differ.
+    val displayIndex = task?.processingIndex?.let { index ->
+        if (index in 1..dataItems.size) {
+            val active = dataItems.indexOfFirst { it.state == OperationState.PROCESSING }
+            if (active >= 0) active + 1 else index
+        } else index
+    }
     val navController = LocalNavController.current!!
     val dialogState = LocalSlotScope.current!!.dialogSlot
     val progress: Float by remember(task?.processingIndex, dataItems.size) {
@@ -250,7 +261,7 @@ fun PageProcessing(
                 val animatedImageVector = AnimatedImageVector.animatedVectorResource(com.xayah.core.ui.R.drawable.ic_animated_tick)
                 var atEnd by remember { mutableStateOf(false) }
 
-                AnimatedContent(modifier = Modifier.fillMaxWidth(), targetState = task?.processingIndex, label = AnimationTokens.AnimatedContentLabel) {
+                AnimatedContent(modifier = Modifier.fillMaxWidth(), targetState = displayIndex, label = AnimationTokens.AnimatedContentLabel) {
                     Box(
                         modifier = Modifier
                             .paddingTop(SizeTokens.Level24)
@@ -337,7 +348,7 @@ fun PageProcessing(
                 HeadlineMediumText(text = title)
                 ProcessingSubtitle(
                     taskId = task?.id,
-                    item = dataItems.getOrNull((task?.processingIndex ?: 0) - 1),
+                    item = dataItems.getOrNull((displayIndex ?: 0) - 1),
                     fallback = subtitle,
                 )
             }
@@ -345,10 +356,10 @@ fun PageProcessing(
             Surface(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(SizeTokens.Level12), color = ThemedColorSchemeKeyTokens.SurfaceContainerLowest.value, shadowElevation = SizeTokens.Level1) {
                 val lazyListState = rememberLazyListState()
 
-                LaunchedEffect(task) {
-                    if (task != null) {
+                LaunchedEffect(displayIndex) {
+                    if (displayIndex != null && displayIndex > 0) {
                         runCatching {
-                            lazyListState.animateScrollToItem((task!!.processingIndex - 1))
+                            lazyListState.animateScrollToItem(displayIndex - 1)
                         }
                     }
                 }
@@ -372,7 +383,7 @@ fun PageProcessing(
                                 title = item.title,
                                 state = item.state,
                                 packageName = item.key,
-                                expanded = expanded,
+                                expanded = expanded || item.state == OperationState.PROCESSING,
                                 items = item.items,
                                 processingIndex = item.processingIndex,
                                 streamingContent = item.liveContent(task?.id),

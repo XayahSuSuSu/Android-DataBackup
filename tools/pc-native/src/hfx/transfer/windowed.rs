@@ -122,7 +122,7 @@ impl PausedStream {
                 }),
             "无效的连续流 UUID"
         );
-        let mut paused = session.0.resume.lock().unwrap();
+        let mut paused = session.slot().resume.lock().unwrap();
         ensure!(!session.stopped(), "连接已停止");
         if from == u64::MAX {
             let old = paused.take();
@@ -162,7 +162,7 @@ impl PausedStream {
     }
 
     fn pause(self, session: &Session) {
-        let mut paused = session.0.resume.lock().unwrap();
+        let mut paused = session.slot().resume.lock().unwrap();
         if !session.stopped() {
             *paused = Some(self);
         }
@@ -248,6 +248,7 @@ fn read_lane(
 }
 
 struct Metrics {
+    partition: &'static str,
     channels: usize,
     received: u64,
     peak: u64,
@@ -322,7 +323,8 @@ impl Metrics {
             commit_part.push_str(&format!(" free_mib={free}"));
         }
         session.diagnostic(&format!(
-            "stream state={state} channels={} written={} received={} rate_mib_s={rate:.1} max_write_ms={:.2} peak_write_ms={:.2} write_ms={:.2} wait_ms={:.2} ack_ms={:.2} readback_cnt={} readback_ms={:.2} lane_drops={} backlog_mib={:.2} peak_backlog_mib={:.2} duplicates={} resumes={}{commit_part}",
+            "stream state={state} partition={} channels={} written={} received={} rate_mib_s={rate:.1} max_write_ms={:.2} peak_write_ms={:.2} write_ms={:.2} wait_ms={:.2} ack_ms={:.2} readback_cnt={} readback_ms={:.2} lane_drops={} backlog_mib={:.2} peak_backlog_mib={:.2} duplicates={} resumes={}{commit_part}",
+            self.partition,
             self.channels,
             written.min(self.received),
             self.received,
@@ -349,6 +351,7 @@ struct Window<'a> {
     tail: Option<u64>,
     tail_acked: bool,
     window_bytes: u64,
+    archive_count: usize,
     hfx3: bool,
     dropped_lanes: &'a mut [bool],
     pool: &'a Mutex<Vec<Vec<u8>>>,
@@ -361,7 +364,7 @@ struct Window<'a> {
 impl Window<'_> {
     fn recycle(&self, frame: Frame) {
         let mut pool = self.pool.lock().unwrap();
-        if pool.len() < MAX_POOLED_BUFFERS {
+        if pool.len() < MAX_POOLED_BUFFERS / self.archive_count {
             pool.push(frame.raw);
         }
     }
@@ -458,7 +461,7 @@ impl Window<'_> {
                 let frame = self.pending.remove(&(start + pos as u64)).unwrap();
                 self.session
                     .add_channel_bytes(&self.sockets[frame.lane], BLOCK as u64);
-                if self.recent.len() == RECENT_BLOCKS {
+                if self.recent.len() == RECENT_BLOCKS / self.archive_count {
                     let old = self.recent.pop_front().unwrap();
                     self.recycle(old);
                 }
@@ -608,9 +611,11 @@ impl Channels {
             stream.dest, stream.prefix
         ));
         let sockets = &self.sockets;
-        let window_bytes = if hfx3 { WINDOW_HFX3 } else { WINDOW_HFX2 };
+        let archive_count = self.archive_count;
+        let window_bytes = if hfx3 { WINDOW_HFX3 / archive_count as u64 } else { WINDOW_HFX2 };
         let mut dropped_lanes = vec![false; sockets.len()];
         let mut metrics = Metrics {
+            partition: crate::diagnostics::partition(&stream.dest),
             channels: sockets.len(),
             received: stream.prefix,
             peak: 0,
@@ -644,7 +649,7 @@ impl Channels {
         let pool = Mutex::new(std::mem::take(&mut self.recycle));
         self.batch.resize(WRITE_BATCH + PAGE, 0);
         let result = thread::scope(|scope| {
-            let (tx, rx) = mpsc::sync_channel(MAX_READY_BUFFERS);
+            let (tx, rx) = mpsc::sync_channel(MAX_READY_BUFFERS / archive_count);
             for (lane, (wire, scratch)) in sockets.iter().zip(&mut self.buffers).enumerate() {
                 let tx = tx.clone();
                 let pool = &pool;
@@ -660,10 +665,11 @@ impl Channels {
             drop(tx);
             let mut window = Window {
                 pending: BTreeMap::new(),
-                recent: VecDeque::with_capacity(RECENT_BLOCKS),
+                recent: VecDeque::with_capacity(RECENT_BLOCKS / archive_count),
                 tail: None,
                 tail_acked: false,
                 window_bytes,
+                archive_count,
                 hfx3,
                 dropped_lanes: &mut dropped_lanes,
                 pool: &pool,

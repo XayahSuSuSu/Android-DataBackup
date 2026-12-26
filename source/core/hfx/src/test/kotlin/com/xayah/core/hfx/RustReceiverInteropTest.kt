@@ -18,6 +18,10 @@ import java.io.IOException
 import java.io.RandomAccessFile
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.util.concurrent.CyclicBarrier
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.zip.CRC32
 import kotlin.random.Random
@@ -130,6 +134,114 @@ class RustReceiverInteropTest {
                 assertEquals(payload.size.toLong(), size)
                 assertEquals(-1L, java.nio.file.Files.mismatch(source.toPath(), target.toPath()))
                 println("new-link round=$round bytes=$size elapsed_ns=$elapsed")
+            }
+        }
+    }
+
+    @Test(timeout = 90_000)
+    fun sameAppPartitionsCommitIndependentlyAndReuseWorkers() {
+        val exe = System.getenv("HFX_TEST_EXE").orEmpty()
+        assumeTrue("HFX_TEST_EXE is not set", exe.isNotBlank())
+        val root = temp.newFolder("parallel")
+        val links = List(8) { ServerNetInterface("ncm0_${it + 1}", InetAddress.getByName("127.0.0.1"), null) }
+        withReceiver(exe, root, links) {
+            val count = prepareArchiveWorkers(4)
+            assertEquals(4, count)
+            val workers = List(count) { openArchiveWorker(it, count, 30) {} }.toMutableList()
+            val pool = Executors.newFixedThreadPool(count)
+            try {
+                val partitions = listOf("user", "data", "media", "obb")
+                repeat(2) { round ->
+                    val directory = "app-$round"
+                    assertTrue(mkdir("/$directory"))
+                    val barrier = CyclicBarrier(count)
+                    val jobs = workers.mapIndexed { index, worker ->
+                        pool.submit {
+                            assertEquals(2, worker.negotiatedChannels().size)
+                            val bytes = Random(index + round * count).nextBytes(5 * FileBlock.BLOCK_SIZE + 31 + index)
+                            val path = "$directory/${partitions[index]}.tar"
+                            val target = File(root, path)
+                            val abort = round == 0 && index == 1
+                            if (abort) target.writeText("original")
+                            fun send() = worker.streamContinuousFromInputStream(
+                                bytes.inputStream(), "/$path", 42, true, {
+                                    // Serial transfers cannot reach this barrier before commit.
+                                    barrier.await(15, TimeUnit.SECONDS)
+                                    !abort to "packer failure"
+                                },
+                            )
+                            if (abort) {
+                                assertThrows(IOException::class.java) { send() }
+                                assertEquals("original", target.readText())
+                            } else {
+                                assertEquals(bytes.size.toLong(), send())
+                                assertArrayEquals(bytes, target.readBytes())
+                            }
+                        }
+                    }
+                    jobs.forEach { it.get(30, TimeUnit.SECONDS) }
+                    if (round == 0) workers[1] = openArchiveWorker(1, count, 30) {}
+                }
+                assertTrue(mkdir("/metadata"))
+            } finally {
+                pool.shutdownNow()
+                workers.forEach { it.detach() }
+            }
+        }
+    }
+
+    @Test(timeout = 60_000)
+    fun interruptedWorkerResumesWhileSiblingCommits() {
+        val exe = System.getenv("HFX_TEST_EXE").orEmpty()
+        assumeTrue("HFX_TEST_EXE is not set", exe.isNotBlank())
+        val root = temp.newFolder("resume-parallel")
+        val links = List(4) { ServerNetInterface("ncm0_${it + 1}", InetAddress.getByName("127.0.0.1"), null) }
+        withReceiver(exe, root, links) {
+            assertEquals(2, prepareArchiveWorkers(2))
+            val first = openArchiveWorker(0, 2, 60) {}
+            val sibling = openArchiveWorker(1, 2, 60) {}
+            val replacement = CompletableFuture<HFXServerEngine>()
+            val ack = CountDownLatch(1)
+            val resume = CountDownLatch(1)
+            val bytes = Random(124).nextBytes(7 * FileBlock.BLOCK_SIZE + 563)
+            val input = object : ByteArrayInputStream(bytes) {
+                override fun read(dst: ByteArray, off: Int, len: Int): Int {
+                    if (pos >= 3 * FileBlock.BLOCK_SIZE) check(resume.await(15, TimeUnit.SECONDS))
+                    return super.read(dst, off, len)
+                }
+            }
+            val pool = Executors.newSingleThreadExecutor()
+            try {
+                val task = pool.submit<Long> {
+                    first.streamContinuousFromInputStream(
+                        input, "/first.tar", 42, true, { true to "" },
+                        onProgress = { confirmed, _ -> if (confirmed > 0) ack.countDown() },
+                        reconnect = { replacement.get(10, TimeUnit.SECONDS) },
+                    )
+                }
+                assertTrue(ack.await(10, TimeUnit.SECONDS))
+                // Replacing only slot 0 forces a transport failure while the
+                // packer is still alive. Its replay pool must move exactly once.
+                replacement.complete(openArchiveWorker(0, 2, 0) {})
+                val second = Random(345).nextBytes(FileBlock.BLOCK_SIZE + 74)
+                sibling.streamContinuousFromInputStream(second.inputStream(), "/second.tar", 42, true, { true to "" })
+                assertArrayEquals(second, File(root, "second.tar").readBytes())
+                // A finished app publishes its restore metadata without
+                // stealing or invalidating a sibling's pending checkpoint.
+                val config = temp.newFile("config.json").apply { writeText("""{"version":1}""") }
+                assertTrue(mkdir("/finished-app"))
+                uploadFile(config, "/finished-app")
+                val uploaded = File(root, "finished-app").walk().single { it.name.endsWith("config.json") }
+                assertEquals(config.readText(), uploaded.readText())
+                resume.countDown()
+                assertEquals(bytes.size.toLong(), task.get(15, TimeUnit.SECONDS))
+                assertArrayEquals(bytes, File(root, "first.tar").readBytes())
+            } finally {
+                resume.countDown()
+                pool.shutdownNow()
+                first.forceClose()
+                replacement.getNow(null)?.detach()
+                sibling.detach()
             }
         }
     }

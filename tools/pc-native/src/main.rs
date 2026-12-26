@@ -31,21 +31,37 @@ struct State {
     probing_usb: AtomicBool,
     usb_routes: Mutex<net_guard::UsbRouteGuard>,
     routes: hfx::Routes,
-    resume: Mutex<Option<hfx::PausedStream>>,
+    transfers: [TransferSlot; 5],
     diagnostics: diagnostics::TransferLog,
     secondary: OnceLock<SocketAddr>,
     cancelled: AtomicBool,
-    sockets: Mutex<Vec<TcpStream>>,
     log: Mutex<VecDeque<String>>,
     bytes: AtomicU64,
 }
 
+// Slot 0 is the original connection. Each additional archive owns its own
+// socket lifetime and checkpoint, including across a control reconnect.
+#[derive(Default)]
+struct TransferSlot {
+    resume: Mutex<Option<hfx::PausedStream>>,
+    sockets: Mutex<Vec<TcpStream>>,
+    routes: hfx::Routes,
+}
+
 #[derive(Clone, Default)]
-pub struct Session(Arc<State>);
+pub struct Session(Arc<State>, usize);
 
 impl Session {
+    fn slot(&self) -> &TransferSlot {
+        &self.0.transfers[self.1]
+    }
+
+    fn has_resume(&self) -> bool {
+        self.0.transfers.iter().any(|slot| slot.resume.lock().unwrap().is_some())
+    }
+
     pub fn track(&self, socket: &TcpStream) -> Result<()> {
-        let mut sockets = self.0.sockets.lock().unwrap();
+        let mut sockets = self.slot().sockets.lock().unwrap();
         ensure!(!self.stopped(), "连接已停止");
         sockets.push(socket.try_clone()?);
         Ok(())
@@ -70,12 +86,22 @@ impl Session {
     // Only structured counters and lifecycle events belong in the on-disk log.
     // UI status messages may contain paths, ADB serials and network addresses.
     fn diagnostic(&self, msg: &str) {
-        self.0.diagnostics.record(msg);
+        if self.1 == 0 {
+            self.0.diagnostics.record(msg);
+        } else {
+            self.0.diagnostics.record(&format!("{msg} slot={}", self.1));
+        }
     }
 
     pub fn shutdown(&self) {
         self.0.routes.disconnect();
-        for socket in self.0.sockets.lock().unwrap().drain(..) {
+        for slot in &self.0.transfers {
+            Self::close_slot(slot);
+        }
+    }
+
+    fn close_slot(slot: &TransferSlot) {
+        for socket in slot.sockets.lock().unwrap().drain(..) {
             let _ = socket.shutdown(Shutdown::Both);
             // Best effort on Windows, where synchronous reads can remain pending.
             unsafe { CancelIoEx(socket.as_raw_socket() as _, std::ptr::null()) };
@@ -87,8 +113,10 @@ impl Session {
         self.shutdown();
         // shutdown() is also used between connections, where the staged
         // file must survive. Only an explicit stop or worker exit discards it.
-        let paused = self.0.resume.lock().unwrap().take();
-        drop(paused);
+        for slot in &self.0.transfers {
+            let paused = slot.resume.lock().unwrap().take();
+            drop(paused);
+        }
         // Serialize restoration with both the background probe and the handshake.
         if let Err(err) = self.0.usb_routes.lock().unwrap().restore() {
             self.status(format!("未能恢复 USB 网卡跃点数，Windows 错误 {err}"));
@@ -111,6 +139,7 @@ enum Request {
 }
 
 enum Event {
+    RootReady(PathBuf),
     List(String, Vec<browser::Entry>),
     Saved(PathBuf),
     Preview(String, Vec<u8>),
@@ -187,6 +216,8 @@ fn work(
     let usb_mode = target.usb.is_some();
     s.0.adb.store(usb_mode, Ordering::Relaxed);
     let root = paths::prepare(&settings.root)?;
+    // Keep the selected spelling, not the canonical Windows extended path.
+    let _ = tx.send(Event::RootReady(settings.root));
     if let Some(usb) = &target.usb {
         if usb.auto && s.0.secondary.get().is_none() {
             let _ = s.0.auto_device.set((usb.serial.clone(), settings.port));
@@ -231,7 +262,7 @@ fn work(
                         // is paused, periodically renew the mapping even if the
                         // local connect() itself keeps succeeding.
                         if last_forward.elapsed() >= Duration::from_secs(5)
-                            && s.0.resume.lock().unwrap().is_some()
+                            && s.has_resume()
                         {
                             target = target.reconnect(settings.port, s)?;
                             last_forward = Instant::now();

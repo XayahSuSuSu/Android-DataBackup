@@ -48,14 +48,20 @@ internal inline fun streamSourceSize(hint: Long?, measure: () -> Long): StreamSo
     return StreamSourceSize(measured, measured)
 }
 
-internal fun resolveEffectiveCompressor(compressor: String, fastZstdMode: Boolean): String {
-    if (!fastZstdMode) return compressor
+internal fun resolveEffectiveCompressor(
+    compressor: String,
+    fastZstdMode: Boolean,
+    archives: Int = 1,
+    cores: Int = Runtime.getRuntime().availableProcessors(),
+): String {
     val trimmed = compressor.trim()
-    return if (trimmed.startsWith("zstd ") && !trimmed.contains("--format=lz4")) {
+    if (!trimmed.startsWith("zstd ")) return compressor
+    val command = if (fastZstdMode && !trimmed.contains("--format=lz4")) {
         "zstd -T0 -q --fast=8"
     } else {
         compressor
     }
+    return if (archives > 1) command.replace("-T0", "-T${(cores / archives).coerceAtLeast(1)}") else command
 }
 
 // A partial or even full-length last chunk might not have passed CRC before
@@ -101,9 +107,9 @@ object StreamingBackupPipeline {
         nativeTarSpec: NativeTarSpec? = null,
         onProgress: (uploadedBytes: Long, speedBytesPerSec: Long, bufferUsedBytes: Long, bufferMaxBytes: Long) -> Unit = { _, _, _, _ -> },
     ): StreamBackupResult {
-        val command = if (client.fastZstdMode) {
-            streamCommand.copy(compressor = resolveEffectiveCompressor(streamCommand.compressor, true))
-        } else streamCommand
+        val command = streamCommand.copy(
+            compressor = resolveEffectiveCompressor(streamCommand.compressor, client.fastZstdMode, client.archiveConcurrency)
+        )
         val activeNative = if (client.enableNativeFastTar && nativeTarSpec != null) nativeTarSpec else null
         if (client.continuousStream) {
             return streamContinuousZeroDisk(
@@ -168,6 +174,7 @@ object StreamingBackupPipeline {
                     followSymlinks = nativeTarSpec.followSymlinks,
                     compressor = streamCommand.compressor,
                     prefetchThreads = prefetchThreads,
+                    archiveCount = client.archiveConcurrency,
                 )
             } else {
                 rootService.startStreamingCommand(sessionId, binDir, streamCommand.pack, streamCommand.compressor)

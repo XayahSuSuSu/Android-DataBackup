@@ -16,6 +16,10 @@ interface StreamingCloudClient : CloudClient {
         get() = false
     val nativeTarPrefetchThreads: Int
         get() = 3
+    /** Only package backups opt into independent confirmed streams. */
+    fun prepareArchiveWorkers(): Int = 1
+    val archiveConcurrency: Int
+        get() = 1
     fun isTransportConnected(): Boolean
     fun reconnectTransport()
     fun streamBegin(streamId: String, targetVirtualPath: String, lastModified: Long)

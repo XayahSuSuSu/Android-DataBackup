@@ -195,7 +195,7 @@ fn exercise_usb_handshake(can_skip: bool) -> Result<()> {
     assert!(ct.flag()?);
     ct.write_all(&[1])?;
     assert_eq!(ct.int()?, if can_skip { HFX2 } else { 0 });
-    assert_eq!(ct.utf()?, "/");
+    assert_eq!(ct.utf()?, if can_skip { ROOT_CAPABILITIES } else { "/" });
     begin(&mut ct)?;
     block(&mut data[0], 0, b"payload", crc32fast::hash(b"payload"))?;
     assert!(commit(&mut ct, &mut data, 7)?);
@@ -364,7 +364,7 @@ fn phone_with_capability(
     assert!(ct.flag()?);
     ct.write_all(&[1])?;
     assert_eq!(ct.int()?, if hfx2 { HFX2 } else { 0 });
-    assert_eq!(ct.utf()?, "/");
+    assert_eq!(ct.utf()?, if hfx2 { ROOT_CAPABILITIES } else { "/" });
     Ok((ct, data, worker))
 }
 
@@ -426,7 +426,7 @@ fn acknowledged_stream_resumes_at_disk_prefix_and_ignores_late_duplicates() -> R
     assert!(archive[..BLOCK] == first);
     assert_eq!(&archive[BLOCK..], tail);
     assert_eq!(session.0.bytes.load(Ordering::Relaxed), size);
-    assert!(session.0.resume.lock().unwrap().is_none());
+    assert!(!session.has_resume());
     ct.write_all(&6u16.to_be_bytes())?;
     assert!(ct.flag()?);
     worker.join().unwrap()
@@ -450,7 +450,7 @@ fn acknowledged_stream_rejects_conflicting_retries_and_crc_errors() -> Result<()
         assert_eq!(ct.field::<1>()?, [0]);
         assert!(ct.utf()?.contains(if bad_crc { "CRC32" } else { "冲突" }));
         assert!(worker.join().unwrap().is_err());
-        assert!(session.0.resume.lock().unwrap().is_none());
+        assert!(!session.has_resume());
         assert_eq!(fs::read(&dst)?, b"previous");
         assert_eq!(fs::read_dir(&root.0)?.count(), 1);
     }
@@ -771,7 +771,7 @@ fn usb_tether_connection_skips_redundant_adb_channels() -> Result<()> {
     assert!(ct.flag()?);
     ct.write_all(&[1])?;
     assert_eq!(ct.int()?, HFX2);
-    assert_eq!(ct.utf()?, "/");
+    assert_eq!(ct.utf()?, ROOT_CAPABILITIES);
     begin(&mut ct)?;
     block(&mut data[0], 0, b"tether", crc32fast::hash(b"tether"))?;
     assert!(commit(&mut ct, &mut data, 6)?);

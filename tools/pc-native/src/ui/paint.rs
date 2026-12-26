@@ -48,29 +48,36 @@ pub(super) unsafe fn fonts(hwnd: HWND, dpi: i32) {
     }
 }
 
-pub(super) unsafe fn icon(instance: HINSTANCE) -> HICON {
-    // The pair of transfer arrows also appears in the window header.
-    let mut bits = [0u32; 32 * 32];
-    for y in 0i32..32 {
-        for x in 0i32..32 {
-            let (u, v) = if y < 16 { (x, y) } else { (31 - x, 31 - y) };
-            let arrow = ((6..=24).contains(&u) && (9..=11).contains(&v))
-                || ((18..=26).contains(&u) && ((v - 10).abs() - (24 - u)).abs() <= 1);
-            let corner = (6 - x.min(31 - x)).max(0).pow(2) + (6 - y.min(31 - y)).max(0).pow(2);
-            if corner <= 36 {
-                bits[(y * 32 + x) as usize] = if arrow { 0xffffffff } else { 0xff1e5cb7 };
-            }
+pub(super) unsafe fn icon(instance: HINSTANCE, size: i32) -> HICON {
+    // Shared class icons live as long as the executable's resource module.
+    LoadImageW(
+        instance,
+        101usize as *const u16,
+        IMAGE_ICON,
+        size,
+        size,
+        LR_SHARED,
+    ) as HICON
+}
+
+#[test]
+fn executable_has_loadable_icons() {
+    unsafe {
+        let module = GetModuleHandleW(null());
+        for size in [16, 20, 24, 32, 40, 48, 64, 96, 128, 256] {
+            let handle = icon(module, size);
+            assert!(!handle.is_null(), "missing {size}px icon");
+            let mut info = ICONINFO::default();
+            assert_ne!(GetIconInfo(handle, &mut info), 0);
+            let mut bitmap = BITMAP::default();
+            let bytes = size_of::<BITMAP>() as i32;
+            let copied = GetObjectW(info.hbmColor, bytes, (&mut bitmap as *mut BITMAP).cast());
+            DeleteObject(info.hbmColor);
+            DeleteObject(info.hbmMask);
+            assert_eq!(copied, bytes);
+            assert_eq!((bitmap.bmWidth, bitmap.bmHeight), (size, size));
         }
     }
-    CreateIcon(
-        instance,
-        32,
-        32,
-        1,
-        32,
-        [0u8; 128].as_ptr(),
-        bits.as_ptr().cast(),
-    )
 }
 
 unsafe fn fill(dc: HDC, r: RECT, color: u32) {

@@ -31,9 +31,17 @@
     <string name="newlink_archive_mode_tar_desc">Outputs uncompressed standard .tar archives directly without spawning zstd. Updates archive extension and restore metadata consistently.</string>
     <string name="newlink_archive_mode_fast_zstd_desc">Outputs standard .tar.zst using zstd --fast=8 for high throughput with light compression.</string>
     <string name="newlink_archive_mode_global_desc">Follows the app-wide compression format and level setting.</string>
-    <string name="newlink_native_fast_tar">Native parallel-prefetch TAR (experimental)</string>
-    <string name="newlink_native_fast_tar_desc">Single-pass traversal with bounded multi-thread file prefetch for small-file workloads. Default OFF; falls back to GNU tar when disabled.</string>
-    <string name="newlink_native_tar_threads">Prefetch reader threads</string>
+    <string name="newlink_packing_mode">App backup parallelism</string>
+    <string name="newlink_native_fast_tar">A · Read</string>
+    <string name="newlink_native_fast_tar_desc">Native TAR reads small files in parallel and writes one ordered data archive. Experimental. Test restoration before relying on it.</string>
+    <string name="newlink_parallel_archives">B · Parallel</string>
+    <string name="newlink_parallel_archives_desc">Pack and upload partitions such as user and data from the same app concurrently. Free workers pick up the next app. Defaults to 2 archives. Choose 1 for serial transfers. Available channels and memory limit concurrency. Older receivers use one task.</string>
+    <string name="newlink_hybrid_archives">A+B</string>
+    <string name="newlink_hybrid_archives_desc">Upload several partitions in parallel with native TAR prefetch for each data archive. APKs use system TAR. Older receivers retain prefetch only. Native TAR is experimental. Test restoration first.</string>
+    <string name="newlink_hybrid_readers">Up to %1$d prefetch threads in total. Lower either setting if the phone gets hot or slows down.</string>
+    <string name="newlink_parallel_requires_crc">Parallel uploads require continuous streaming and CRC32. Current settings allow one task at a time.</string>
+    <string name="newlink_archive_count">Concurrent partition archives</string>
+    <string name="newlink_native_tar_threads">Prefetch threads per archive</string>
     <string name="newlink_aggressive_vm_guard">Enhanced VM watermark guard (opt-in)</string>
     <string name="newlink_aggressive_vm_guard_desc">Low-frequency bounded watermark re-apply only when high-order memory shortage and USB drops occur together. Restored on exit.</string>
 </resources>

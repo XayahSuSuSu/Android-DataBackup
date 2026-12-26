@@ -250,7 +250,8 @@ impl Ranges {
 }
 
 pub(super) struct Channels {
-    sockets: Vec<TcpStream>,
+    pub(super) sockets: Vec<TcpStream>,
+    pub(super) archive_count: usize,
     buffers: Vec<Vec<u8>>,
     // Reuse a small working set between archives on the same connection.
     // The writer can temporarily borrow more buffers for heavily reordered data.
@@ -272,6 +273,7 @@ impl Channels {
         let buffers = (0..sockets.len()).map(|_| vec![0; BLOCK + PAGE]).collect();
         Self {
             sockets,
+            archive_count: 1,
             buffers,
             recycle: Vec::new(),
             batch: Vec::new(),

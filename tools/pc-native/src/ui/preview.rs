@@ -13,7 +13,7 @@ use windows_sys::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{EM_SETLIMITTEXT, EM_SETMARGINS, EM_SETSEL},
-            HiDpi::GetDpiForWindow,
+            HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_A, VK_CONTROL, VK_ESCAPE},
             Shell::{
                 DefSubclassProc, IUnknown_AtomicRelease, RemoveWindowSubclass, SHCreateMemStream,
@@ -345,19 +345,21 @@ pub(super) unsafe fn show(parent: HWND, name: &str, bytes: Vec<u8>) -> Result<()
         font: null_mut(),
     });
     let instance = GetModuleHandleW(null());
-    let class = WNDCLASSW {
+    let dpi = GetDpiForWindow(parent).max(96) as i32;
+    let class = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
         style: CS_HREDRAW | CS_VREDRAW,
         lpszClassName: w!("DataBackup.FilePreview"),
         hCursor: LoadCursorW(null_mut(), IDC_ARROW),
-        hIcon: LoadIconW(null_mut(), IDI_APPLICATION),
+        hIcon: super::paint::icon(instance, GetSystemMetricsForDpi(SM_CXICON, dpi as u32)),
+        hIconSm: super::paint::icon(instance, GetSystemMetricsForDpi(SM_CXSMICON, dpi as u32)),
         ..Default::default()
     };
-    if RegisterClassW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+    if RegisterClassExW(&class) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
         return Err(std::io::Error::last_os_error().into());
     }
-    let dpi = GetDpiForWindow(parent).max(96) as i32;
     let mut monitor = MONITORINFO {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..Default::default()

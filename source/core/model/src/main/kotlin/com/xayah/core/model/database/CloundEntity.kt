@@ -43,6 +43,12 @@ data class HybridXferExtra(
     val inlineCrc32: Boolean = true,
 )
 
+enum class NewLinkPackingMode(val prefetch: Boolean, val parallel: Boolean) {
+    A(true, false),
+    B(false, true),
+    AB(true, true),
+}
+
 data class HybridXferNewLinkExtra(
     val port: Int = 5740,
     val ncmParallelChannels: Int = 8,
@@ -67,7 +73,18 @@ data class HybridXferNewLinkExtra(
     val enableNativeFastTar: Boolean = false,
     val nativeTarPrefetchThreads: Int = 3,
     val aggressiveVmGuard: Boolean = false,
+    val parallelArchives: Int = 2,
+    // Older profiles only have enableNativeFastTar. Keep their explicit A/B choice.
+    val packingMode: NewLinkPackingMode? = null,
 ) {
+    fun effectivePackingMode(): NewLinkPackingMode =
+        packingMode ?: if (enableNativeFastTar) NewLinkPackingMode.A else NewLinkPackingMode.B
+
+    fun archiveConcurrency(): Int = when {
+        !effectivePackingMode().parallel || !continuousStream || !inlineCrc32 -> 1
+        else -> parallelArchives.coerceIn(1, 4)
+    }
+
     fun effectiveArchiveMode(): String = when (archiveMode) {
         ARCHIVE_MODE_TAR_DIRECT, ARCHIVE_MODE_FAST_ZSTD, ARCHIVE_MODE_FOLLOW_GLOBAL -> archiveMode
         else -> if (!disableFastZstd) ARCHIVE_MODE_FAST_ZSTD else ARCHIVE_MODE_FOLLOW_GLOBAL

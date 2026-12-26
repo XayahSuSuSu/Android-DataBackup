@@ -33,6 +33,7 @@ object NativeLib {
         followSymlinks: Boolean,
         outFd: Int,
         prefetchThreads: Int,
+        archiveCount: Int,
     ): String
     external fun cancelPackSession(sessionId: String)
 }

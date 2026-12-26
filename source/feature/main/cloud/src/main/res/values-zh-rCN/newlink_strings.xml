@@ -31,9 +31,17 @@
     <string name="newlink_archive_mode_tar_desc">跳过 zstd 子进程直接输出标准无压缩 .tar 归档；数据库、扩展名和恢复配置保持完全一致，不影响其他账号或旧备份。</string>
     <string name="newlink_archive_mode_fast_zstd_desc">使用 zstd --fast=8 输出标准 .tar.zst 归档，兼顾轻度压缩与高吞吐。</string>
     <string name="newlink_archive_mode_global_desc">完全沿用应用全局的压缩格式和压缩等级设置。</string>
-    <string name="newlink_native_fast_tar">原生并行预读 TAR 引擎（实验性）</string>
-    <string name="newlink_native_fast_tar_desc">单次遍历 + 有界任务队列 + 多线程预读小文件，保持标准 PAX/USTAR 归档顺序。默认关闭，开启前请确保已验证恢复兼容性。</string>
-    <string name="newlink_native_tar_threads">预读线程数</string>
+    <string name="newlink_packing_mode">应用备份多线程模式</string>
+    <string name="newlink_native_fast_tar">A 预读</string>
+    <string name="newlink_native_fast_tar_desc">原生 TAR 多线程预读应用数据，按顺序写入一个归档。适合大量小文件。此功能仍在试验，建议先验证恢复。</string>
+    <string name="newlink_parallel_archives">B 并发</string>
+    <string name="newlink_parallel_archives_desc">同一应用的 user、data 等分区可同时打包上传。空闲线程会处理后续应用。默认 2 个归档，选 1 可串行传输。实际并发数受通道和内存限制，旧电脑端自动串行。</string>
+    <string name="newlink_hybrid_archives">A+B 混合</string>
+    <string name="newlink_hybrid_archives_desc">多个分区同时打包上传，每个数据归档独立使用原生 TAR 多线程预读。APK 使用系统 TAR。旧电脑端仅启用预读。原生 TAR 仍在试验，建议先验证恢复。</string>
+    <string name="newlink_hybrid_readers">最多同时使用 %1$d 个预读线程。若手机发热或速度下降，可调低任一项。</string>
+    <string name="newlink_parallel_requires_crc">并发上传需要开启连续流和 CRC32 校验。当前设置将串行传输。</string>
+    <string name="newlink_archive_count">并发归档数（按分区）</string>
+    <string name="newlink_native_tar_threads">每个归档的预读线程数</string>
     <string name="newlink_aggressive_vm_guard">增强水位保护（可选）</string>
     <string name="newlink_aggressive_vm_guard_desc">仅在出现高阶连续内存紧张且伴随 USB 丢包时低频有界补写水位（最多 10 次、间隔≥30秒），退出时恢复原值；默认关闭。</string>
 </resources>

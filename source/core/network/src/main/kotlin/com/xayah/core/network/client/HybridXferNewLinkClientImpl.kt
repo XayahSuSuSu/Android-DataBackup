@@ -33,6 +33,7 @@ import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.nio.ByteBuffer
+import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -61,12 +62,13 @@ class HybridXferNewLinkClientImpl(
     private val lifecycle = Any()
     @Volatile private var engine: HFXServerEngine? = null
     @Volatile private var disconnectRequested = false
-    private var streamRunning = false
+    private var runningStreams = 0
+    private val streamRunning get() = runningStreams > 0
+    @Volatile private var archivePool: ArchivePool? = null
     private var recoverAtNextArchive = false
     private val guardOwner = AtomicReference<RemoteRootService?>(null)
     private val diagnosticsBusy = AtomicBoolean()
-    private val dropCounter = Regex("""tx_dropped=(\d+)""")
-    private val dropSampleSeq = java.util.concurrent.atomic.AtomicLong(0L)
+    private val dropCounter = Regex("""(\S+)\(tx_dropped=(\d+)""")
     @Volatile private var sampledDrops: UsbDropSample? = null
     private var lastSampleNs: Long? = null
 
@@ -90,13 +92,16 @@ class HybridXferNewLinkClientImpl(
             Dispatchers.IO.asExecutor().execute {
                 try {
                     val line = if (sample) {
+                        // Timestamp before Binder so a delayed reply cannot supersede a newer local read.
+                        val sampledAt = System.nanoTime()
                         val snapshot = runCatching { RemoteRootService.current()?.usbTetherDiagnostics() }.getOrNull()
-                        val parsedDrops = snapshot?.let { line ->
-                            dropCounter.findAll(line).mapNotNull { it.groupValues[1].toLongOrNull() }
-                                .reduceOrNull { sum, count -> sum + count }
+                        val counters = snapshot?.let { stats ->
+                            dropCounter.findAll(stats).mapNotNull { match ->
+                                match.groupValues[2].toLongOrNull()?.let { match.groupValues[1] to it }
+                            }.toMap()
                         }
-                        if (parsedDrops != null) {
-                            sampledDrops = UsbDropSample(dropSampleSeq.incrementAndGet(), parsedDrops)
+                        if (!counters.isNullOrEmpty()) {
+                            sampledDrops = UsbDropSample(sampledAt, counters)
                         }
                         "$message ${snapshot ?: "kernelStats=na"}"
                     } else message
@@ -151,10 +156,53 @@ class HybridXferNewLinkClientImpl(
         }
 
     override val enableNativeFastTar: Boolean
-        get() = extra.enableNativeFastTar
+        get() = extra.effectivePackingMode().prefetch
 
     override val nativeTarPrefetchThreads: Int
-        get() = extra.nativeTarPrefetchThreads.coerceIn(2, 4)
+        get() = extra.nativeTarPrefetchThreads.coerceIn(2, 8)
+
+    override val archiveConcurrency: Int get() = archivePool?.count ?: 1
+
+    override fun prepareArchiveWorkers(): Int = synchronized(lifecycle) {
+        archivePool?.let { return it.count }
+        check(!streamRunning && !disconnectRequested)
+        val count = requireEngine().prepareArchiveWorkers(extra.archiveConcurrency())
+        if (count > 1) archivePool = ArchivePool(count)
+        log { "Packing mode=${extra.effectivePackingMode()} requested=${extra.parallelArchives} concurrent=$count prefetchPerArchive=${if (enableNativeFastTar) nativeTarPrefetchThreads else 0}" }
+        count
+    }
+
+    // Slot identity, replay buffers and PC checkpoints stay paired for the
+    // lifetime of an archive. Only handshakes share the listening port.
+    private inner class ArchivePool(val count: Int) {
+        val available = ArrayBlockingQueue<Int>(count).apply { repeat(count) { add(it) } }
+        val workers = arrayOfNulls<HFXServerEngine>(count)
+        private val blocks = (extra.localBufferCount.coerceIn(32, 1024) - HFXServerEngine.METADATA_BLOCKS) / count
+
+        @Synchronized
+        fun open(index: Int, resume: Boolean, active: () -> Unit): HFXServerEngine {
+            active()
+            val parent = engine
+            val size = if (resume) 0 else blocks
+            val worker = try {
+                requireEngine().openArchiveWorker(index, count, size, active)
+            } catch (failure: IOException) {
+                active()
+                if (parent?.isConnected() == true && failure !is java.io.EOFException &&
+                    failure !is java.net.SocketException) throw failure
+                // Re-establish the metadata connection once. Other streams
+                // reconnect their own slots and keep their original buffers.
+                parent?.forceClose()
+                engine = null
+                openConnection(checkActive = active, metadataOnly = true)
+                    .openArchiveWorker(index, count, size, active)
+            }
+            workers[index] = worker
+            return worker
+        }
+
+        fun close() = workers.filterNotNull().forEach { runCatching { it.detach() } }
+    }
 
     override fun isTransportConnected(): Boolean = engine?.isConnected() == true
 
@@ -207,6 +255,7 @@ class HybridXferNewLinkClientImpl(
     private fun openConnection(
         deferBuffers: Boolean = false,
         checkActive: (() -> Unit)? = null,
+        metadataOnly: Boolean = false,
     ): HFXServerEngine {
         checkActive?.invoke()
         var discovered = NetInterfaceDiscoverer.discoverAll()
@@ -237,7 +286,7 @@ class HybridXferNewLinkClientImpl(
         if (resolvedInterfaces.isEmpty()) {
             throw IOException("未检测到 USB 网络共享网卡 (ncm/rndis/usb)，请在系统设置中开启「USB 网络共享」或启用 ADB 自动回退")
         }
-        val localBuf = extra.localBufferCount.coerceIn(32, 1024)
+        val localBuf = if (metadataOnly) HFXServerEngine.METADATA_BLOCKS else extra.localBufferCount.coerceIn(32, 1024)
         val remoteBuf = extra.remoteBufferCount.coerceIn(128, 1024)
         val timeoutMs = maxOf(extra.connectTimeoutSec, 45).toLong() * 1000L
         log {
@@ -271,7 +320,7 @@ class HybridXferNewLinkClientImpl(
             var negotiated = newEngine.negotiatedChannels()
             // Mid-stream recovery must keep the first working transport. A
             // gadget mode switch would tear down that just-negotiated session.
-            if (!deferBuffers && !extra.disableAutoUsbTether &&
+            if (!deferBuffers && !metadataOnly && !extra.disableAutoUsbTether &&
                 !extra.preferRndisOverNcm &&
                 tether.interfaces.any { it.name.lowercase().startsWith("ncm") } &&
                 !hasNegotiatedUsbTether(negotiated)
@@ -330,10 +379,14 @@ class HybridXferNewLinkClientImpl(
             // The engine's watchdog observes the flag. Let the transfer
             // unwind and relinquish native buffers before closing anything.
             if (streamRunning) return
-            engine.also { engine = null }
+            (engine to archivePool).also {
+                engine = null
+                archivePool = null
+            }
         }
         log { "Detaching HybridXfer NewLink session." }
-        runCatching { current?.detach() }
+        current.second?.close()
+        runCatching { current.first?.detach() }
         releaseVmGuardIfActive()
     }
 
@@ -574,11 +627,41 @@ class HybridXferNewLinkClientImpl(
             if (disconnectRequested) throw CancellationException("NewLink disconnected")
         }
         active()
+        val pool = synchronized(lifecycle) {
+            active()
+            archivePool?.also { runningStreams++ }
+        }
+        if (pool != null) {
+            val slot = pool.available.poll()
+            try {
+                checkNotNull(slot) { "Archive concurrency exceeded" }
+                val worker = pool.workers[slot]?.takeIf { it.isConnected() }
+                    ?: pool.open(slot, resume = false, active)
+                return worker.streamContinuousFromInputStream(
+                    inputStream, normalizeVirtualPath(targetVirtualPath), lastModified, true,
+                    validatePackResult, onProgress,
+                    onDiagnostics = { diagnostics("$it slot=${slot + 1}") },
+                    reconnect = { pool.open(slot, resume = true, active) },
+                    checkActive = active,
+                    usbDrops = { sampledDrops },
+                )
+            } finally {
+                if (slot != null) {
+                    pool.workers[slot]?.takeUnless { it.isConnected() }?.forceClose()
+                    pool.available.add(slot)
+                }
+                val closing = synchronized(lifecycle) {
+                    runningStreams--
+                    disconnectRequested && !streamRunning
+                }
+                if (closing) disconnect()
+            }
+        }
         recoverForNextArchive(active)
         val initial = synchronized(lifecycle) {
             active()
             check(!streamRunning) { "Continuous stream already running" }
-            requireEngine().also { streamRunning = true }
+            requireEngine().also { runningStreams++ }
         }
         try {
             return initial.streamContinuousFromInputStream(
@@ -609,7 +692,7 @@ class HybridXferNewLinkClientImpl(
                 releaseVmGuardIfActive()
             }
             val closing = synchronized(lifecycle) {
-                streamRunning = false
+                runningStreams--
                 if (!connected) {
                     engine = null
                     recoverAtNextArchive = !disconnectRequested

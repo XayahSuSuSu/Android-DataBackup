@@ -72,6 +72,59 @@ class HFXServerEngineTest {
     }
 
     @Test(timeout = 8000)
+    fun oldHfx3PeerDoesNotReceiveWorkerCommands() {
+        val port = ServerSocket(0).use { it.localPort }
+        val engine = HFXServerEngine(linkProfile = HfxLinkProfile.NEW_LINK_NCM)
+        val peer = FutureTask {
+            val control = (1..100).firstNotNullOf {
+                runCatching { Socket("127.0.0.1", port) }.getOrElse { Thread.sleep(10); null }
+            }
+            control.use {
+                it.soTimeout = 3000
+                val input = DataInputStream(it.getInputStream())
+                val output = DataOutputStream(it.getOutputStream())
+                output.writeBytes("HFXC")
+                output.writeInt(401)
+                assertTrue(input.readBoolean())
+                assertEquals(2, input.readInt())
+                val names = List(2) {
+                    val name = input.readUTF().removeSuffix(SKIP_INTERFACE)
+                    repeat(2) { input.readFully(ByteArray(input.readUnsignedByte())) }
+                    name
+                }
+                val sockets = names.map { name ->
+                    Socket("127.0.0.1", port).apply {
+                        output.writeBoolean(true)
+                        output.writeUTF(name)
+                        assertTrue(input.readBoolean())
+                    }
+                }
+                try {
+                    input.readInt()
+                    output.writeBoolean(true)
+                    assertTrue(input.readBoolean())
+                    output.writeInt(0x48465832)
+                    output.writeUTF("/#HFX3")
+                    assertEquals(ControllerIdentifiers.DETACH, input.readShort())
+                    output.writeBoolean(true)
+                } finally {
+                    sockets.forEach { socket -> socket.close() }
+                }
+            }
+        }
+        thread(isDaemon = true) { peer.run() }
+        try {
+            val links = NetInterfaceDiscoverer.resolveEnabled(listOf(NetInterfaceDiscoverer.USB_ADB_NAME), 2)
+            engine.startAndWaitClient(port, links, localBufferCount = 32, timeoutMs = 3000)
+            assertEquals(1, engine.prepareArchiveWorkers(2))
+            engine.detach()
+            peer.get(3, TimeUnit.SECONDS)
+        } finally {
+            engine.forceClose()
+        }
+    }
+
+    @Test(timeout = 8000)
     fun failedSenderWakesControllerWithoutPeerAck() {
         val src = temp.newFile("upload").apply { writeBytes(byteArrayOf(1)) }
         withPeer({ input, _ ->

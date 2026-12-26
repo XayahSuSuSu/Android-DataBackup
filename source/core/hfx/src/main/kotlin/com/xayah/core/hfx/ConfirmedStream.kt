@@ -54,7 +54,6 @@ internal class ConfirmedStream(
     private val sourceError = AtomicReference<Throwable?>()
     private val current = AtomicReference<StreamPeer?>()
     private val lastSpeed = AtomicLong()
-    private val fastDropSeq = AtomicLong(1_000_000L)
     private val reader = Thread(::readSource, "HFX_pack")
     private var started = false
     private var finalReceived = false
@@ -215,23 +214,15 @@ internal class ConfirmedStream(
         }
     }
 
-    private fun pollUsbDrops(usbIfaces: List<String>): UsbDropSample? {
-        if (usbIfaces.isNotEmpty()) {
-            var sum = 0L
-            var any = false
-            for (iface in usbIfaces) {
-                val value = runCatching {
-                    java.io.File("/sys/class/net/$iface/statistics/tx_dropped")
-                        .readText().trim().toLong()
-                }.getOrNull()
-                if (value != null) {
-                    sum += value
-                    any = true
-                }
-            }
-            if (any) return UsbDropSample(fastDropSeq.incrementAndGet(), sum)
-        }
-        return usbDrops?.invoke()
+    private fun pollUsbDrops(usbIfaces: List<String>, now: Long): UsbDropSample {
+        val counters = usbIfaces.mapNotNull { iface ->
+            val value = runCatching {
+                java.io.File("/sys/class/net/$iface/statistics/tx_dropped")
+                    .readText().trim().toLongOrNull()
+            }.getOrNull()
+            value?.let { iface to it }
+        }.toMap()
+        return UsbDropSample(now, counters)
     }
 
     private fun attempt(peer: StreamPeer) {
@@ -250,7 +241,7 @@ internal class ConfirmedStream(
             }
         }
         val monitor = Thread({
-            var lastFastDropNs = 0L
+            var lastFastDropNs = System.nanoTime() - 1_000_000_000L
             try {
                 while (!done.get()) {
                     Thread.sleep(100)
@@ -262,13 +253,14 @@ internal class ConfirmedStream(
                         fail(IOException("电脑或传输通道长时间无响应 (response_timeout)"))
                         break
                     }
-                    val dropSample = if (now - lastFastDropNs >= 1_000_000_000L) {
+                    val tick = if (usbIfaces.isNotEmpty() && now - lastFastDropNs >= 1_000_000_000L) {
                         lastFastDropNs = now
-                        pollUsbDrops(usbIfaces)
+                        val direct = pollUsbDrops(usbIfaces, now)
+                        val fallback = if (direct.counters.size < usbIfaces.size) usbDrops?.invoke() else null
+                        window.tick(direct, fallback)
                     } else {
-                        usbDrops?.invoke()
+                        window.tick()
                     }
-                    val tick = window.tick(dropSample)
                     for (idx in tick.retiredLanes) {
                         val name = peer.lanes.getOrNull(idx)?.iName ?: idx.toString()
                         runCatching { peer.lanes.getOrNull(idx)?.close() }

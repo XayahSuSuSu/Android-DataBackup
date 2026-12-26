@@ -15,6 +15,7 @@ import top.weixiansen574.hybridfilexfer.core.bean.ServerNetInterface
 import top.weixiansen574.hybridfilexfer.core.bean.TrafficInfo
 import top.weixiansen574.hybridfilexfer.core.callback.TransferFileCallback
 import top.weixiansen574.nio.DataByteChannel
+import java.io.DataInputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.IOException
@@ -29,6 +30,7 @@ import java.nio.channels.ServerSocketChannel
 import java.nio.channels.SocketChannel
 import java.nio.charset.StandardCharsets
 import java.util.Timer
+import java.util.UUID
 import java.util.concurrent.Callable
 import java.util.concurrent.FutureTask
 import java.util.concurrent.LinkedBlockingDeque
@@ -92,6 +94,7 @@ class HFXServerEngine(
     private var negotiatedCounts: Map<String, Int> = emptyMap()
     private var supportsConfirmedStream = false
     private var supportsLaneIsolation = false
+    private var parallelPort: Int? = null
     private var negotiatedWindowCap = 128
     private var configuredSocketBufferBytes: Int = 4 * 1024 * 1024
     // Only set under controlLock for the duration of one restore request.
@@ -256,6 +259,7 @@ class HFXServerEngine(
                     linkProfile == HfxLinkProfile.NEW_LINK_NCM &&
                     (capWord == 0x48465833 || rootTag.contains("#HFX3"))
                 negotiatedWindowCap = if (supportsLaneIsolation) 192 else 128
+                parallelPort = port.takeIf { supportsLaneIsolation && rootTag.contains("#PAR1") }
                 negotiatedCounts = conns.groupingBy { channelLinkGroup(it.iName) }.eachCount()
                 waitingControl.set(null)
                 checkActive?.invoke()
@@ -292,6 +296,112 @@ class HFXServerEngine(
                 return client
             }
             return null
+        }
+    }
+
+    /** Keep a small metadata pool. Archive workers split the remaining RAM. */
+    fun prepareArchiveWorkers(requested: Int): Int = controlLock.withLock {
+        ensureConnected()
+        if (parallelPort == null || requested <= 1) return@withLock 1
+        val count = minOf(requested, 4, dataSockets.size, (allAllocatedBuffers.size - METADATA_BLOCKS) / 8)
+        if (count < 2) return@withLock 1
+        check(buffers.size == allAllocatedBuffers.size)
+        buffers.clear()
+        while (allAllocatedBuffers.size > METADATA_BLOCKS) {
+            poolOwner.free(allAllocatedBuffers.removeAt(allAllocatedBuffers.lastIndex))
+        }
+        buffers.addAll(allAllocatedBuffers)
+        count
+    }
+
+    // PAR1 uses the original port (including adb forward). The per-open nonce
+    // and lane tags disambiguate late arrivals and out-of-order IP connections.
+    fun openArchiveWorker(
+        index: Int,
+        count: Int,
+        blocks: Int,
+        checkActive: () -> Unit,
+    ): HFXServerEngine = controlLock.withLock {
+        ensureConnected()
+        val port = parallelPort ?: throw IOException("接收端不支持并发归档")
+        require(count in 2..4 && index in 0 until count && (blocks == 0 || blocks >= 8))
+        if (dataSockets.size < count) throw IOException("重连后的通道数不足")
+        val lanes = (index until dataSockets.size step count).toList()
+        val worker = HFXServerEngine(bufferAllocator, linkProfile)
+        val token = UUID.randomUUID()
+        val ct = ctChannel!!
+        val accepted = mutableMapOf<Int, SocketChannel>()
+        val timer = Timer("HFX_archive_open", true)
+        try {
+            checkActive()
+            ServerSocketChannel.open().use { listener ->
+                listener.setOption(StandardSocketOptions.SO_REUSEADDR, true)
+                listener.bind(InetSocketAddress(port), 40)
+                val deadline = System.nanoTime() + 15_000_000_000L
+                val guard = timer.schedule(250L, 250L) {
+                    if (System.nanoTime() >= deadline || runCatching(checkActive).isFailure) {
+                        runCatching { ct.close() }
+                        runCatching { listener.close() }
+                        cancel()
+                    }
+                }
+                ct.writeShort(28)
+                ct.writeByte(index)
+                ct.writeByte(count)
+                ct.writeLong(token.mostSignificantBits)
+                ct.writeLong(token.leastSignificantBits)
+                if (!ct.readBoolean()) throw IOException("并发连接失败: ${ct.readUTF()}")
+                while (accepted.size <= lanes.size) {
+                    val remaining = (deadline - System.nanoTime()) / 1_000_000L
+                    val socket = acceptWithTimeout(listener, remaining, checkActive)
+                        ?: throw IOException("并发连接超时")
+                    try {
+                        socket.socket().soTimeout = 3000
+                        val header = DataInputStream(socket.socket().getInputStream())
+                        val nonce = UUID(header.readLong(), header.readLong())
+                        val lane = header.readUnsignedByte() - 1
+                        if (nonce != token || (lane != -1 && lane !in lanes) || lane in accepted) {
+                            throw IOException("并发通道标识不匹配")
+                        }
+                        socket.socket().soTimeout = 0
+                        socket.setOption(StandardSocketOptions.TCP_NODELAY, true)
+                        accepted[lane] = socket
+                    } catch (e: Throwable) {
+                        socket.close()
+                        throw e
+                    }
+                }
+                guard.cancel()
+            }
+            checkActive()
+            worker.ctChannel = DataByteChannel(accepted.getValue(-1))
+            worker.connections = lanes.map { lane ->
+                val socket = accepted.getValue(lane)
+                val name = connections!![lane].iName
+                val group = channelLinkGroup(name)
+                val send = tuneDataSocket(socket, group, configuredSocketBufferBytes / FileBlock.BLOCK_SIZE, negotiatedCounts[group] ?: 1)
+                worker.dataSockets.add(DataSocket(socket, send))
+                TransferConnection(name, DataByteChannel(socket))
+            }
+            worker.negotiatedCounts = worker.connections.groupingBy { channelLinkGroup(it.iName) }.eachCount()
+            worker.configuredSocketBufferBytes = configuredSocketBufferBytes
+            worker.supportsConfirmedStream = true
+            worker.supportsLaneIsolation = true
+            worker.negotiatedWindowCap = 192 / count
+            repeat(blocks) {
+                val buffer = bufferAllocator.allocate(FileBlock.BLOCK_SIZE) ?: throw IOException("并发归档内存不足")
+                worker.allAllocatedBuffers.add(buffer)
+                worker.buffers.add(buffer)
+            }
+            worker.connected = true
+            worker
+        } catch (e: Throwable) {
+            accepted.values.forEach { runCatching { it.close() } }
+            worker.forceClose()
+            checkActive()
+            throw e
+        } finally {
+            timer.cancel()
         }
     }
 
@@ -994,6 +1104,7 @@ class HFXServerEngine(
     }
 
     private fun forceCloseLocked() {
+        parallelPort = null
         connected = false
         closeSocketsOnlyLocked()
         runCatching { serverSocketChannel?.close() }
@@ -1004,6 +1115,10 @@ class HFXServerEngine(
         }
         allAllocatedBuffers.clear()
         poolOwner = bufferAllocator
+    }
+
+    companion object {
+        const val METADATA_BLOCKS = 8
     }
 
     override fun createWriteFileCall(buffers: LinkedBlockingDeque<ByteBuffer>, dequeCount: Int): WriteFileCall {

@@ -536,7 +536,6 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         var pumpOutput: ParcelFileDescriptor? = null
         var nativeThread: Thread? = null
         var nativeSessionId: String? = null
-        var nativeOutFd: ParcelFileDescriptor? = null
         @Volatile var nativeExitCode: Int = 0
         @Volatile var pumpFailed = false
 
@@ -566,7 +565,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
 
         fun stop() {
             nativeSessionId?.let { runCatching { NativeLib.cancelPackSession(it) } }
-            runCatching { nativeOutFd?.close() }
+            // Only the native writer closes its fd. Closing it here could let
+            // another simultaneous archive reuse it before the final write.
             for (child in processes.asReversed()) {
                 runCatching {
                     if (Build.VERSION.SDK_INT >= 26) child.destroyForcibly() else child.destroy()
@@ -720,6 +720,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         followSymlinks: Boolean,
         compressor: String,
         prefetchThreads: Int,
+        archiveCount: Int,
     ): ParcelFileDescriptor {
         if (!NativeLib.ensureLoaded()) {
             val excl = exclusions.filter { it.isNotBlank() }.joinToString(" ") { "--exclude=$it" }
@@ -766,9 +767,8 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
             }
 
             session.nativeSessionId = sessionId
-            session.nativeOutFd = targetWriteEnd
             val exclArray = exclusions.toTypedArray()
-            val threads = prefetchThreads.coerceIn(2, 4)
+            val threads = prefetchThreads.coerceIn(2, 8)
             session.nativeThread = kotlin.concurrent.thread(isDaemon = true, name = "NativeFastTar") {
                 try {
                     val res = NativeLib.packDirectoryToFd(
@@ -779,6 +779,7 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                         followSymlinks = followSymlinks,
                         outFd = targetWriteEnd.fd,
                         prefetchThreads = threads,
+                        archiveCount = archiveCount.coerceIn(1, 4),
                     )
                     if (res.startsWith("OK:")) {
                         synchronized(session.stderr) {
@@ -798,10 +799,9 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
                     session.nativeExitCode = 2
                 } finally {
                     runCatching { targetWriteEnd.close() }
-                    session.nativeOutFd = null
                 }
             }
-            android.util.Log.i("DataBackupStream", "nativeFastTar=true threads=$threads outputPipe=$outputSize packPipe=$packSize")
+            android.util.Log.i("DataBackupStream", "nativeFastTar=true threads=$threads archives=$archiveCount outputPipe=$outputSize packPipe=$packSize")
             check(streamingSessions.putIfAbsent(sessionId, session) == null) { "Duplicate stream session" }
             return readEnd
         } catch (failure: Throwable) {

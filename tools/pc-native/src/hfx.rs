@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
+mod parallel;
 mod transfer;
 pub(crate) use transfer::PausedStream;
 use transfer::{Channels, Staged};
@@ -30,6 +31,7 @@ const SKIP_MARKER: &str = "#HFX-SKIP1";
 // Advertising HFX2 in the capability word + "/#HFX3" in the root UTF string
 // enables full 4-way compatibility between HFX2 and HFX3 peers.
 const HFX2: u32 = 0x4846_5832;
+const ROOT_CAPABILITIES: &str = "/#HFX3#PAR1";
 
 // The accepted sockets do not change during a transfer. Save the handles of
 // the direct connections once at handshake, without a syscall or a mutex for
@@ -82,12 +84,12 @@ impl Routes {
 
 impl Session {
     fn add_channel_bytes(&self, wire: &TcpStream, n: u64) {
-        let routes = &self.0.routes;
+        let routes = if self.1 == 0 { &self.0.routes } else { &self.slot().routes };
         let direct = !self.0.adb.load(Ordering::Relaxed)
             || routes.direct[..routes.active[1].load(Ordering::Relaxed)]
                 .iter()
                 .any(|h| h.load(Ordering::Relaxed) == wire.as_raw_socket() as usize);
-        routes.bytes[usize::from(direct)].fetch_add(n, Ordering::Relaxed);
+        self.0.routes.bytes[usize::from(direct)].fetch_add(n, Ordering::Relaxed);
         self.add_bytes(n);
     }
 }
@@ -566,12 +568,11 @@ fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
     ct.write_all(&[1])?;
     ensure!(ct.flag()?, "手机分配缓冲区失败");
     // Always keep HFX2 in the capability word so old Android peers stay on op 26,
-    // while new Android peers read "/#HFX3" in the discarded UTF tag and opt into op 27.
+    // NewLink peers inspect the root tag for HFX3 and optional PAR1 (op 28).
     let root: &[u8] = if can_skip {
         let mut buf = Vec::with_capacity(12);
         buf.extend_from_slice(&HFX2.to_be_bytes());
-        buf.extend_from_slice(&(6u16).to_be_bytes());
-        buf.extend_from_slice(b"/#HFX3");
+        utf(&mut buf, ROOT_CAPABILITIES)?;
         ct.write_all(&buf)?;
         &[]
     } else {
@@ -692,12 +693,13 @@ fn mutate(root: &Path, op: u16, from: &str, to: &str) -> Result<()> {
 /// One connection. The caller owns retry, cancellation and ADB forwarding.
 pub fn run(mut ct: TcpStream, root: &Path, session: &Session) -> Result<()> {
     let mut channels = handshake(&mut ct, session)?;
+    let mut workers = parallel::Workers::new(session);
     let mut streams: HashMap<String, Staged> = HashMap::new();
     while !session.stopped() {
         let op = ct.short()?;
         if matches!(op, 10 | 20 | 24 | 25) {
             // A new upload supersedes the one resumable archive in this session.
-            let previous = session.0.resume.lock().unwrap().take();
+            let previous = session.slot().resume.lock().unwrap().take();
             drop(previous);
         }
         match op {
@@ -714,8 +716,15 @@ pub fn run(mut ct: TcpStream, root: &Path, session: &Session) -> Result<()> {
             }
             4 => stat(&mut ct, root)?,
             6 => {
+                // A clean detach ends this backup. Transport loss instead
+                // preserves each slot for its matching UUID on reconnect.
+                drop(workers);
+                for slot in &session.0.transfers[1..] {
+                    let previous = slot.resume.lock().unwrap().take();
+                    drop(previous);
+                }
                 ct.write_all(&[1])?;
-                break;
+                return Ok(());
             }
             10 => channels.receive_files(&mut ct, root, session)?,
             11 => channels.send_files(&mut ct, root, session)?,
@@ -776,6 +785,7 @@ pub fn run(mut ct: TcpStream, root: &Path, session: &Session) -> Result<()> {
             25 => channels.continuous(&mut ct, root, session)?,
             26 => channels.windowed(&mut ct, root, session, false)?,
             27 => channels.windowed(&mut ct, root, session, true)?,
+            28 => workers.open(&mut ct, &channels, root)?,
             _ => bail!("未知 HFX 命令 {op}"),
         }
     }

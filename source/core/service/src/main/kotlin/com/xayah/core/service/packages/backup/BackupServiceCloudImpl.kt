@@ -91,6 +91,8 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         return (mClient as? StreamingCloudClient)?.archiveCompressionOverride ?: default
     }
 
+    override fun prepareArchiveWorkers(): Int = (mClient as? StreamingCloudClient)?.prepareArchiveWorkers() ?: 1
+
     override suspend fun onAppDirCreated(archivesRelativeDir: String): Boolean = runCatchingOnService {
         mClient.mkdirRecursively(getRemoteAppDir(archivesRelativeDir))
     }
@@ -105,8 +107,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
             } else {
                 mPackagesBackupUtil.backupDataStreaming(client = streamingClient, bufferPool = pool, p = p, t = t, dataType = type, remoteAppDir = remoteAppDir)
             }
-            t.update(dataType = type, progress = 1f)
-            t.update(processingIndex = t.processingIndex + 1)
+            mPackagesBackupUtil.finishStreamingStage(t, type)
             return
         }
         val result = if (type == DataType.PACKAGE_APK) {

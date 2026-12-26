@@ -142,7 +142,7 @@ fun ProcessingCard(
     expanded: Boolean = false,
     items: List<ProcessingCardItem>,
     processingIndex: Int,
-    streamingContent: String? = null,
+    streamingContent: Map<Int, String> = emptyMap(),
     onActionBarClick: () -> Unit = {},
 ) {
     val successCount by remember(items) { mutableIntStateOf(items.count { it.state == OperationState.DONE || it.state == OperationState.SKIP }) }
@@ -198,7 +198,7 @@ fun ProcessingCard(
                                     }
 
                                     OperationState.PROCESSING -> {
-                                        if (streamingContent != null) {
+                                        if (streamingContent.isNotEmpty()) {
                                             // The live byte counter already shows activity.
                                             OperationState.UPLOADING.StateView(enabled = enabled)
                                         } else {
@@ -232,10 +232,10 @@ fun ProcessingCard(
                                     horizontalArrangement = Arrangement.spacedBy(SizeTokens.Level16),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    item.state.StateView(enabled = enabled, expanded = false, isProcessing = processingIndex == index)
+                                    item.state.StateView(enabled = enabled, expanded = false, isProcessing = processingIndex == index || index in streamingContent)
                                     TitleSmallText(modifier = Modifier.weight(1f), text = item.title, color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value.withState(enabled))
                                     LabelSmallText(
-                                        text = if (index == processingIndex && streamingContent != null) streamingContent else item.content,
+                                        text = streamingContent[index] ?: item.content,
                                         color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value.withState(enabled),
                                     )
                                     Icon(

@@ -63,9 +63,18 @@ class ArchiveCommandTest {
     fun resolvesFastZstdOnlyWhenNewLinkFastModeEnabled() {
         assertEquals("zstd -T0 -q -1", resolveEffectiveCompressor("zstd -T0 -q -1", false))
         assertEquals("zstd -T0 -q --fast=8", resolveEffectiveCompressor("zstd -T0 -q -1", true))
-        assertEquals("zstd -T0 -q -3", resolveEffectiveCompressor("zstd -T0 -q -3", true))
+        assertEquals("zstd -T0 -q -3", resolveEffectiveCompressor("zstd -T0 -q -3", false))
+        assertEquals("zstd -T0 -q --fast=8", resolveEffectiveCompressor("zstd -T0 -q -3", true))
         assertEquals("zstd -T0 -q --format=lz4 -1", resolveEffectiveCompressor("zstd -T0 -q --format=lz4 -1", true))
         assertEquals("", resolveEffectiveCompressor("", true))
+    }
+
+    @Test
+    fun concurrentPackersShareCoresWithoutChangingFormat() {
+        assertEquals("zstd -T4 -q --fast=8", resolveEffectiveCompressor("zstd -T0 -q -3", true, 2, 8))
+        assertEquals("zstd -T2 -q -3", resolveEffectiveCompressor("zstd -T0 -q -3", false, 4, 8))
+        assertEquals("zstd -T1 -q --format=lz4 -1", resolveEffectiveCompressor("zstd -T0 -q --format=lz4 -1", false, 4, 2))
+        assertEquals("", resolveEffectiveCompressor("", false, 4, 8))
     }
 
     @Test

@@ -73,6 +73,7 @@ fn interop() -> Result<()> {
         browsing: true,
     });
     let next = || worker.events.recv_timeout(Duration::from_secs(25));
+    assert!(matches!(next()?, Event::RootReady(p) if p == root));
     assert!(
         matches!(next()?,Event::List(_,list) if list.iter().any(|e| e.name=="手机 📁" && e.directory))
     );

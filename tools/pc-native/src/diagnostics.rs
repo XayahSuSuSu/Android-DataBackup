@@ -26,7 +26,7 @@ struct Writer {
     thread: thread::JoinHandle<()>,
     window: Instant,
     sent: u8,
-    last_sample: Option<Instant>,
+    last_sample: [Option<Instant>; 5],
 }
 
 impl TransferLog {
@@ -51,7 +51,7 @@ impl TransferLog {
             thread,
             window: Instant::now(),
             sent: 0,
-            last_sample: None,
+            last_sample: [None; 5],
         });
     }
 
@@ -72,13 +72,15 @@ impl TransferLog {
             return;
         }
         if msg.split_ascii_whitespace().nth(1) == Some("state=sample") {
-            if writer
-                .last_sample
+            let slot = msg.split_ascii_whitespace().find_map(|field| {
+                field.strip_prefix("slot=")?.parse::<usize>().ok()
+            }).unwrap_or(0);
+            if writer.last_sample[slot]
                 .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
             {
                 return;
             }
-            writer.last_sample = Some(now);
+            writer.last_sample[slot] = Some(now);
         }
         // Timestamp at the producer, before queuing. UTC includes milliseconds
         // so logs can be correlated across devices in different time zones.
@@ -103,6 +105,17 @@ impl TransferLog {
     }
 }
 
+const PARTITIONS: [&str; 6] = ["apk", "user", "user_de", "data", "obb", "media"];
+
+// Never copy a peer-supplied path or an application identifier into the log.
+pub(crate) fn partition(dest: &str) -> &'static str {
+    let name = dest.rsplit(['/', '\\']).next().unwrap_or_default();
+    let Some((base, "tar" | "tar.zst" | "tar.lz4")) = name.split_once('.') else {
+        return "other";
+    };
+    PARTITIONS.into_iter().find(|&p| p == base).unwrap_or("other")
+}
+
 // Reject arbitrary UI messages, paths, serials, peer-supplied channel names,
 // addresses and unrecognized fields rather than trying to redact text.
 fn safe_event(msg: &str) -> bool {
@@ -121,6 +134,8 @@ fn safe_event(msg: &str) -> bool {
             parts.next(),
             Some(
                 "state=start"
+                    | "state=ready"
+                    | "state=disconnected"
                     | "state=sample"
                     | "state=paused"
                     | "state=failed"
@@ -137,6 +152,8 @@ fn safe_event(msg: &str) -> bool {
             return false;
         };
         match name {
+            "partition" => value == "other" || PARTITIONS.contains(&value),
+            "slot" | "width" => matches!(value, "1" | "2" | "3" | "4"),
             "channels" | "written" | "received" | "duplicates" | "resumes" | "lane_drops"
             | "readback_cnt" | "free_mib" => value.parse::<u64>().is_ok(),
             "stage" => matches!(value, "open" | "frame" | "transport" | "validation" | "write" | "tail_write" | "commit" | "readback"),
@@ -181,9 +198,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn partition_log_labels_are_limited_to_known_archive_names() {
+        assert_eq!(partition("/apps/example/user.tar.zst"), "user");
+        assert_eq!(partition(r"apps\example\data.tar"), "data");
+        assert_eq!(partition("user_de.tar.lz4"), "user_de");
+        assert_eq!(partition("user.private.tar"), "other");
+        assert_eq!(partition("/apps/user.tar/example.tar"), "other");
+        assert!(safe_event("stream state=start slot=2 partition=data"));
+        assert!(!safe_event("stream state=start slot=2 partition=example"));
+    }
+
+    #[test]
     fn telemetry_accepts_only_structured_non_identifying_fields() {
         assert!(safe_event("stream state=sample channels=12 written=1234567 received=1234567 rate_mib_s=300.5 max_write_ms=12.3 backlog_mib=30.0 peak_backlog_mib=120.0 duplicates=3 resumes=1"));
         assert!(safe_event("stream state=paused written=12"));
+        assert!(safe_event("stream state=ready slot=2 width=4"));
+        assert!(!safe_event("stream state=sample slot=5"));
         assert!(safe_event("link state=forwarded"));
         for message in [
             "link state=forwarded serial=123456",

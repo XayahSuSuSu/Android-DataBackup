@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <title>DataBackup PC</title>
+  <defs>
+    <linearGradient id="tile" x1="0.15" y1="0" x2="0.8" y2="1">
+      <stop stop-color="#11b5fa"/>
+      <stop offset=".47" stop-color="#1269e5"/>
+      <stop offset="1" stop-color="#1735a8"/>
+    </linearGradient>
+    <linearGradient id="rim" x2="0" y2="1">
+      <stop stop-color="#9ff7ff"/>
+      <stop offset=".55" stop-color="#49a5ff" stop-opacity=".25"/>
+      <stop offset="1" stop-color="#5286f9"/>
+    </linearGradient>
+    <linearGradient id="tray" x1=".5" y1="0" x2=".5" y2="1">
+      <stop stop-color="#bdfff4"/>
+      <stop offset="1" stop-color="#45e8ed"/>
+    </linearGradient>
+    <path id="arrow" d="M65 85a67 67 0 0 1 128 28v27m-25-22 25 25 25-25"/>
+    <path id="receiver" d="M46 171v9q0 21 21 21h122q21 0 21-21v-9"/>
+  </defs>
+  <rect x="6" y="8" width="244" height="244" rx="57" fill="#102d91"/>
+  <rect x="6" y="4" width="244" height="244" rx="57" fill="url(#tile)"/>
+  <rect x="8" y="6" width="240" height="240" rx="55" fill="none" stroke="url(#rim)" stroke-width="3"/>
+  <g fill="none" stroke-linecap="round" stroke-linejoin="round">
+    <g stroke="#072f9b" stroke-opacity=".4" transform="translate(0 5)">
+      <use href="#arrow" stroke-width="24"/>
+      <use href="#receiver" stroke-width="22"/>
+      <circle cx="126" cy="113" r="16" stroke-width="15"/>
+    </g>
+    <use href="#arrow" stroke="#fff" stroke-width="24"/>
+    <circle cx="126" cy="113" r="16" stroke="#fff" stroke-width="15"/>
+    <path d="M36 117h42m-21 27h31" stroke="#9ffbf9" stroke-width="15"/>
+    <use href="#receiver" stroke="url(#tray)" stroke-width="22"/>
+  </g>
+</svg>

@@ -2,6 +2,7 @@
 //! Worker actions are dispatched outside WndProc so modal Windows dialogs can
 //! run their own message loops without borrowing the application recursively.
 mod paint;
+mod preferences;
 mod preview;
 
 use crate::{
@@ -15,7 +16,7 @@ use std::{
     ffi::OsString,
     mem::size_of,
     os::windows::ffi::OsStringExt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     sync::atomic::Ordering,
     time::Instant,
@@ -397,128 +398,64 @@ struct App {
     worker: Option<Worker>,
     last: Instant,
     previous: u64,
-    roots: [String; 2],
-    ports: [String; 2],
+    prefs: preferences::Preferences,
+    warned_save: bool,
     closing: bool,
-}
-fn exe_dir() -> PathBuf {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(PathBuf::from))
-        .or_else(|| std::env::current_dir().ok())
-        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from))
-        .unwrap_or_default()
-}
-
-fn prefs_path() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .map(|p| p.with_file_name("DataBackup-settings.ini"))
-}
-
-fn load_prefs(roots: &mut [String; 2], ports: &mut [String; 2]) -> Option<String> {
-    let path = prefs_path()?;
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if paths::is_link(&meta) || !meta.is_file() || meta.len() > 65536 {
-        return None;
-    }
-    let text = std::fs::read_to_string(&path).ok()?;
-    let mut host = None;
-    for line in text.lines() {
-        let Some((key, raw)) = line.split_once('=') else {
-            continue;
-        };
-        let value = raw.trim();
-        if value.is_empty() {
-            continue;
-        }
-        match key.trim() {
-            "host" => host = Some(value.to_owned()),
-            "backup_root" => roots[0] = value.to_owned(),
-            "browse_root" => roots[1] = value.to_owned(),
-            "backup_port" => {
-                if value.parse::<u16>().is_ok_and(|p| p > 0) {
-                    ports[0] = value.to_owned();
-                }
-            }
-            "browse_port" => {
-                if value.parse::<u16>().is_ok_and(|p| p > 0) {
-                    ports[1] = value.to_owned();
-                }
-            }
-            _ => (),
-        }
-    }
-    host
-}
-
-fn write_prefs(host: &str, roots: &[String; 2], ports: &[String; 2]) {
-    let Some(path) = prefs_path() else { return };
-    if let Ok(meta) = std::fs::symlink_metadata(&path) {
-        if paths::is_link(&meta) {
-            return;
-        }
-    }
-    let clean = |s: &str| s.replace(['\r', '\n', '\0'], "");
-    let body = format!(
-        "host={}\nbackup_root={}\nbrowse_root={}\nbackup_port={}\nbrowse_port={}\n",
-        clean(host.trim()),
-        clean(roots[0].trim()),
-        clean(roots[1].trim()),
-        clean(ports[0].trim()),
-        clean(ports[1].trim()),
-    );
-    let tmp = path.with_extension("ini.tmp");
-    if std::fs::write(&tmp, body).is_ok() {
-        if std::fs::rename(&tmp, &path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            let _ = std::fs::write(&path, format!(
-                "host={}\nbackup_root={}\nbrowse_root={}\nbackup_port={}\nbrowse_port={}\n",
-                clean(host.trim()),
-                clean(roots[0].trim()),
-                clean(roots[1].trim()),
-                clean(ports[0].trim()),
-                clean(ports[1].trim()),
-            ));
-        }
-    }
 }
 
 impl App {
+    unsafe fn persist(&mut self) {
+        match self.prefs.save() {
+            Ok(()) => self.warned_save = false,
+            Err(e) if !self.warned_save => {
+                self.warned_save = true;
+                let message = format!("无法保存设置，下次启动可能需要重新选择目录。{e:#}");
+                status(self.hwnd, &message);
+                alert(self.hwnd, &message);
+            }
+            Err(_) => (),
+        }
+    }
+
     unsafe fn save_prefs(&mut self) {
         let h = self.hwnd;
-        let idx = read(|v| v.browsing) as usize;
-        let root = text(get(h, ROOT)).trim().trim_matches('"').to_owned();
-        if !root.is_empty() {
-            self.roots[idx] = root;
-        }
-        let port = text(get(h, PORT)).trim().to_owned();
-        if port.parse::<u16>().is_ok_and(|p| p > 0) {
-            self.ports[idx] = port;
-        }
-        let host = text(get(h, HOST));
-        write_prefs(&host, &self.roots, &self.ports);
+        self.prefs.update(
+            read(|v| v.browsing) as usize,
+            &text(get(h, HOST)),
+            &text(get(h, PORT)),
+            &text(get(h, ROOT)),
+        );
+        self.persist();
     }
 
     unsafe fn new(hwnd: HWND) -> Self {
-        let base = exe_dir();
-        let mut roots = ["BackupData", "DataBackup Share"]
-            .map(|name| base.join(name).to_string_lossy().into_owned());
-        let mut ports = ["5740".into(), "5741".into()];
-        if let Some(saved_host) = load_prefs(&mut roots, &mut ports) {
-            set(hwnd, HOST, &saved_host);
+        let base = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(PathBuf::from))
+            .or_else(|| std::env::current_dir().ok())
+            .unwrap_or_default();
+        let mut prefs = preferences::Preferences::new(&base);
+        let warning = prefs.load().err();
+        let app = Self::with_prefs(hwnd, prefs);
+        if let Some(e) = warning {
+            status(hwnd, format!("读取设置时遇到问题，请核对目录。{e:#}"));
         }
-        set(hwnd, PORT, &ports[0]);
-        set(hwnd, ROOT, &roots[0]);
+        app
+    }
+
+    unsafe fn with_prefs(hwnd: HWND, prefs: preferences::Preferences) -> Self {
+        set(hwnd, HOST, &prefs.host);
+        set(hwnd, PORT, &prefs.ports[0]);
+        set(hwnd, ROOT, &prefs.roots[0]);
         controls(hwnd);
-        status(hwnd, "就绪，默认备份目录已设为程序同级 BackupData（修改后自动记住）");
+        status(hwnd, format!("就绪，当前备份目录为 {}", prefs.roots[0]));
         Self {
             hwnd,
             worker: None,
             last: Instant::now(),
             previous: 0,
-            roots,
-            ports,
+            prefs,
+            warned_save: false,
             closing: false,
         }
     }
@@ -530,8 +467,8 @@ impl App {
             return;
         }
         self.save_prefs();
-        set(h, ROOT, &self.roots[browsing as usize]);
-        set(h, PORT, &self.ports[browsing as usize]);
+        set(h, ROOT, &self.prefs.roots[browsing as usize]);
+        set(h, PORT, &self.prefs.ports[browsing as usize]);
         change(|v| {
             v.browsing = browsing;
             v.total = 0;
@@ -559,15 +496,11 @@ impl App {
             status(h, "正在停止…");
             return Ok(());
         }
-        let port = text(get(h, PORT)).parse::<u16>().unwrap_or(0);
+        let port = text(get(h, PORT)).trim().parse::<u16>().unwrap_or(0);
         ensure!(port > 0, "请输入 1 至 65535 之间的端口号");
         let address = text(get(h, HOST)).trim().to_string();
         ensure!(!address.is_empty(), "请输入手机 IP 或 adb");
-        let root = PathBuf::from(text(get(h, ROOT)).trim().trim_matches('"'));
-        ensure!(
-            root.is_absolute() && root.parent().is_some(),
-            "请选择具体的文件夹，不能使用整盘根目录"
-        );
+        let root = preferences::parse_root(&text(get(h, ROOT)))?;
         self.save_prefs();
         self.worker = Some(Worker::start(Settings {
             address,
@@ -645,14 +578,32 @@ impl App {
         let h = self.hwnd;
         match id {
             BACKUP | BROWSE => self.select_mode(id == BROWSE),
+            ROOT if !self.closing && self.worker.is_none() => {
+                self.save_prefs();
+                let mode = read(|v| v.browsing) as usize;
+                match preferences::parse_root(&text(get(h, ROOT))) {
+                    Err(e) => status(h, format!("目录未保存。{e}")),
+                    Ok(path) if path != Path::new(&self.prefs.roots[mode]) => {
+                        status(h, "尚未确认该目录，连接时创建成功后将自动记住");
+                    }
+                    _ => (),
+                }
+            }
             FOLDER => {
                 if let Some(dir) = choose_folder(h) {
+                    if let Err(e) = preferences::parse_root(&dir) {
+                        alert(h, &e.to_string());
+                        return;
+                    }
                     set(h, ROOT, &dir);
                     self.save_prefs();
                 }
             }
             OPEN => {
-                let dir = PathBuf::from(text(get(h, ROOT)).trim().trim_matches('"'));
+                let dir = match preferences::parse_root(&text(get(h, ROOT))) {
+                    Ok(path) => path,
+                    Err(e) => return status(h, e.to_string()),
+                };
                 if !dir.is_dir() {
                     status(h, "目录尚未创建，开始连接时会自动创建");
                     return;
@@ -728,8 +679,15 @@ impl App {
         let Ok(event) = w.events.try_recv() else {
             return;
         };
-        change(|v| v.busy = false);
+        if !matches!(event, Event::RootReady(_)) {
+            change(|v| v.busy = false);
+        }
         match event {
+            Event::RootReady(path) => {
+                self.prefs.roots[read(|v| v.browsing) as usize] =
+                    path.to_string_lossy().into_owned();
+                self.persist();
+            }
             Event::List(path, rows) => {
                 let count = rows.len();
                 change(|v| {
@@ -857,7 +815,9 @@ unsafe extern "system" fn window(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             return GetStockObject(WHITE_BRUSH) as isize;
         }
         WM_COMMAND => {
-            if wp >> 16 == BN_CLICKED as usize {
+            if wp >> 16 == BN_CLICKED as usize
+                || (wp & 0xffff == ROOT && wp >> 16 == EN_KILLFOCUS as usize)
+            {
                 PostMessageW(hwnd, ACTION, wp & 0xffff, 0);
             }
         }
@@ -916,7 +876,7 @@ fn switching_hidden_native_controls_keeps_shares_and_ports_separate() {
         );
         assert!(!hwnd.is_null());
         setup(hwnd);
-        let mut app = App::new(hwnd);
+        let mut app = App::with_prefs(hwnd, preferences::Preferences::new(&std::env::temp_dir()));
         let backup = text(get(hwnd, ROOT));
         assert_eq!(text(get(hwnd, HOST)), "adb");
         assert_eq!(text(get(hwnd, PORT)), "5740");
@@ -963,16 +923,17 @@ pub(super) fn run() {
         let dpi = GetDpiForSystem().max(96) as i32;
         change(|v| v.dpi = dpi);
         let instance = GetModuleHandleW(null());
-        let icon = paint::icon(instance);
-        let wc = WNDCLASSW {
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window),
             hInstance: instance,
             lpszClassName: w!("DataBackup.Native"),
-            hIcon: icon,
+            hIcon: paint::icon(instance, GetSystemMetricsForDpi(SM_CXICON, dpi as u32)),
+            hIconSm: paint::icon(instance, GetSystemMetricsForDpi(SM_CXSMICON, dpi as u32)),
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
             ..Default::default()
         };
-        RegisterClassW(&wc);
+        RegisterClassExW(&wc);
         let mut area = RECT::default();
         SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
         let width = px(1030).min(area.right - area.left);
@@ -1030,7 +991,6 @@ pub(super) fn run() {
         for f in read(|v| v.fonts) {
             DeleteObject(f);
         }
-        DestroyIcon(icon);
         if com >= 0 {
             CoUninitialize();
         }

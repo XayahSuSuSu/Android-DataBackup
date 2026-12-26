@@ -41,6 +41,23 @@ class StreamingProgressTest {
     }
 
     @Test
+    fun parallelSpeedsAndRowsAreIsolatedByTaskAndDetail() = runBlocking {
+        StreamingProgress(101, 7, 3).use { first ->
+            first.publish(mib, mib, 0, 0)
+            StreamingProgress(101, 7, 1).use { second ->
+                second.publish(2 * mib, 2 * mib, 0, 0)
+                StreamingProgress(102, 7, 3).use { other ->
+                    other.publish(8 * mib, 8 * mib, 0, 0)
+                    assertEquals(setOf(1, 3), StreamingProgress.observeDetail(101, 7).first().keys)
+                    assertTrue(StreamingProgress.observeParallel(101).first()!!.contains(formatCompactSize(3 * mib)))
+                }
+            }
+            assertNull(StreamingProgress.observeParallel(101).first())
+            assertEquals(setOf(3), StreamingProgress.observeDetail(101, 7).first().keys)
+        }
+    }
+
+    @Test
     fun isolatesDetailAndStageAndClearsOnFailure() = runBlocking {
         StreamingProgress(3, 4, 0).use { other ->
             other.publish(2 * mib, mib, mib, 3 * mib)

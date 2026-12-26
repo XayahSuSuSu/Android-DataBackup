@@ -202,14 +202,14 @@ class RemoteRootService(private val context: Context) {
     suspend fun renameTo(src: String, dst: String): Boolean = runCatching { getService().renameTo(src, dst) }.onFailure(onFailure).getOrElse { false }
 
     suspend fun writeText(text: String, dst: String): Boolean = runCatching {
-        var isSuccess = true
-        val tmpFilePath = "${context.cacheDir.path}/tmp"
-        val tmpFile = File(tmpFilePath)
-        tmpFile.writeText(text)
-        if (getService().mkdirs(PathUtil.getParentPath(dst)).not()) isSuccess = false
-        if (getService().copyTo(tmpFilePath, dst, true).not()) isSuccess = false
-        tmpFile.deleteRecursively()
-        isSuccess
+        // Different applications may finish and publish configs simultaneously.
+        val tmpFile = File.createTempFile("config-", ".tmp", context.cacheDir)
+        try {
+            tmpFile.writeText(text)
+            getService().mkdirs(PathUtil.getParentPath(dst)) && getService().copyTo(tmpFile.path, dst, true)
+        } finally {
+            tmpFile.delete()
+        }
     }.onFailure(onFailure).getOrElse { false }
 
     suspend fun writeBytes(bytes: ByteArray, dst: String): Boolean = runCatching {
@@ -429,8 +429,9 @@ class RemoteRootService(private val context: Context) {
         followSymlinks: Boolean,
         compressor: String,
         prefetchThreads: Int,
+        archiveCount: Int = 1,
     ): ParcelFileDescriptor =
-        getService().startNativeTarCommand(sessionId, binDir, srcDir, srcName, exclusions, followSymlinks, compressor, prefetchThreads)
+        getService().startNativeTarCommand(sessionId, binDir, srcDir, srcName, exclusions, followSymlinks, compressor, prefetchThreads, archiveCount)
 
     suspend fun waitStreamingCommand(sessionId: String): Int =
         getService().waitStreamingCommand(sessionId)

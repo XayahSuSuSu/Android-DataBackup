@@ -29,8 +29,8 @@ namespace FastTar {
 constexpr size_t BLOCK_SIZE = 512;
 constexpr size_t WRITE_BUF_SIZE = 1024 * 1024;
 constexpr size_t SMALL_FILE_PREFETCH_MAX = 2 * 1024 * 1024;
-constexpr size_t MAX_QUEUE_ENTRIES = 64;
-constexpr size_t MAX_PREFETCH_MEM = 24 * 1024 * 1024;
+constexpr size_t QUEUE_ENTRIES_PER_READER = 16;
+constexpr size_t PREFETCH_BYTES_PER_READER = 6 * 1024 * 1024;
 constexpr size_t STREAM_CHUNK = 1024 * 1024;
 
 struct DevIno {
@@ -338,14 +338,26 @@ public:
         bool followSymlinks,
         int outFd,
         int prefetchThreads,
-        std::atomic<bool> &cancelled
+        int archiveCount
     ) : srcDir_(std::move(srcDir)),
         srcName_(std::move(srcName)),
         rules_(std::move(rules)),
         followSymlinks_(followSymlinks),
-        writer_(outFd, cancelled),
-        prefetchThreads_(std::max(2, std::min(4, prefetchThreads))),
-        cancelled_(cancelled) {}
+        writer_(outFd, cancelled_),
+        prefetchThreads_(std::max(2, std::min(8, prefetchThreads))),
+        // Split the single-archive maximum (48 MiB, 128 queued entries)
+        // between negotiated streams, independently of the reader count.
+        budgetUnits_(std::min(std::max(4, prefetchThreads_), 8 / std::max(1, std::min(4, archiveCount)))) {}
+
+    void cancel() {
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            cancelled_.store(true, std::memory_order_release);
+        }
+        cvSpace_.notify_all();
+        cvReady_.notify_all();
+        cvWork_.notify_all();
+    }
 
     bool run(uint64_t &totalBytesOut, std::string &errorOut) {
         std::vector<std::thread> readers;
@@ -356,12 +368,7 @@ public:
         std::thread walker([this] { walkLoop(); });
 
         bool ok = writerLoop(errorOut);
-        if (!ok) {
-            cancelled_.store(true, std::memory_order_release);
-        }
-        cvSpace_.notify_all();
-        cvReady_.notify_all();
-        cvWork_.notify_all();
+        if (!ok) cancel();
 
         walker.join();
         for (auto &t : readers) t.join();
@@ -389,16 +396,14 @@ private:
             std::lock_guard<std::mutex> lk(errMu_);
             fatalErrorMsg_ = msg;
         }
-        cancelled_.store(true, std::memory_order_release);
-        cvSpace_.notify_all();
-        cvWork_.notify_all();
-        cvReady_.notify_all();
+        cancel();
     }
 
     void pushEntry(std::shared_ptr<Entry> e) {
         std::unique_lock<std::mutex> lk(mu_);
         cvSpace_.wait(lk, [&] {
-            return cancelled_.load(std::memory_order_relaxed) || queue_.size() < MAX_QUEUE_ENTRIES;
+            return cancelled_.load(std::memory_order_relaxed) ||
+                   queue_.size() < budgetUnits_ * QUEUE_ENTRIES_PER_READER;
         });
         if (cancelled_.load(std::memory_order_relaxed)) return;
         if (!e->isRegular || e->isHardlink || e->st.st_size == 0) {
@@ -513,12 +518,12 @@ private:
         size_t got = 0;
         while (!cancelled_.load(std::memory_order_relaxed)) {
             if (got == out.size()) {
-                if (out.size() >= SMALL_FILE_PREFETCH_MAX) {
-                    // File grew past prefetch limit while being read; let caller know
-                    errOut = EFBIG;
-                    return false;
-                }
-                out.resize(std::min<size_t>(SMALL_FILE_PREFETCH_MAX, out.size() + 65536));
+                // Probe EOF without growing every buffer beyond its reservation.
+                uint8_t extra;
+                const ssize_t more = ::read(fd, &extra, 1);
+                if (more < 0 && errno == EINTR) continue;
+                errOut = more < 0 ? errno : (more > 0 ? EFBIG : 0);
+                return more == 0;
             }
             ssize_t r = ::read(fd, out.data() + got, out.size() - got);
             if (r < 0) {
@@ -550,7 +555,8 @@ private:
                                           static_cast<uint64_t>(e->st.st_size) <= SMALL_FILE_PREFETCH_MAX)
                                              ? static_cast<size_t>(e->st.st_size)
                                              : 0;
-                            if (est > 0 && prefetchMem_ + est > MAX_PREFETCH_MEM && prefetchMem_ > 0) {
+                            const size_t limit = budgetUnits_ * PREFETCH_BYTES_PER_READER;
+                            if (est > 0 && prefetchMem_ + est > limit && prefetchMem_ > 0) {
                                 needMemWait = true;
                                 break;
                             }
@@ -605,7 +611,7 @@ private:
                         // Writer emits exact e.data.size() as declaredSize (never zero-pads).
                         target->prefetched = true;
                     } else if (readErr == EFBIG) {
-                        // File grew past 2 MiB while prefetching; fall back to streaming FD.
+                        // The file outgrew the reserved buffer. Reopen it for streaming.
                         int fdLargeErr = 0;
                         int fdLarge = openWithRetry(target->fullPath.c_str(), fdLargeErr);
                         if (fdLarge < 0) {
@@ -619,7 +625,7 @@ private:
                             if (::fstat(fdLarge, &stNow) == 0) {
                                 target->st = stNow;
                             }
-                            target->data.clear();
+                            std::vector<uint8_t>().swap(target->data);
                             target->fd = fdLarge;
                         }
                     } else if (!cancelled_.load(std::memory_order_relaxed)) {
@@ -769,9 +775,10 @@ private:
     std::string srcName_;
     std::vector<ExclusionRule> rules_;
     bool followSymlinks_;
+    std::atomic<bool> cancelled_{false};
     BoundedWriter writer_;
-    int prefetchThreads_;
-    std::atomic<bool> &cancelled_;
+    const int prefetchThreads_;
+    const size_t budgetUnits_;
 
     std::atomic<bool> fatalError_{false};
     std::mutex errMu_;
@@ -791,7 +798,9 @@ private:
 } // namespace FastTar
 
 static std::mutex gCancelMu;
-static std::unordered_map<std::string, std::shared_ptr<std::atomic<bool>>> gCancelFlags;
+// A pipeline is registered only while running. Cancellation holds the same
+// mutex as removal so no callback can outlive its stack-owned pipeline.
+static std::unordered_map<std::string, FastTar::Pipeline *> gPipelines;
 
 extern "C" JNIEXPORT void JNICALL
 Java_com_xayah_libnative_NativeLib_cancelPackSession(JNIEnv *env, jobject, jstring sessionId) {
@@ -801,9 +810,9 @@ Java_com_xayah_libnative_NativeLib_cancelPackSession(JNIEnv *env, jobject, jstri
     std::string id(raw);
     env->ReleaseStringUTFChars(sessionId, raw);
     std::lock_guard<std::mutex> lk(gCancelMu);
-    auto it = gCancelFlags.find(id);
-    if (it != gCancelFlags.end()) {
-        it->second->store(true, std::memory_order_release);
+    auto it = gPipelines.find(id);
+    if (it != gPipelines.end()) {
+        it->second->cancel();
     }
 }
 
@@ -817,7 +826,8 @@ Java_com_xayah_libnative_NativeLib_packDirectoryToFd(
     jobjectArray exclusions,
     jboolean followSymlinks,
     jint outFd,
-    jint prefetchThreads
+    jint prefetchThreads,
+    jint archiveCount
 ) {
     auto getStr = [&](jstring js) -> std::string {
         if (js == nullptr) return "";
@@ -845,31 +855,24 @@ Java_com_xayah_libnative_NativeLib_packDirectoryToFd(
         }
     }
 
-    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    FastTar::Pipeline pipeline(
+        std::move(dir), std::move(name), std::move(rules),
+        followSymlinks == JNI_TRUE, outFd, prefetchThreads, archiveCount
+    );
     {
         std::lock_guard<std::mutex> lk(gCancelMu);
-        gCancelFlags[id] = cancelFlag;
+        if (!gPipelines.emplace(id, &pipeline).second) {
+            return env->NewStringUTF("ERR:duplicate native pack session");
+        }
     }
 
     uint64_t totalBytes = 0;
     std::string error;
-    bool ok = false;
-    {
-        FastTar::Pipeline pipeline(
-            std::move(dir),
-            std::move(name),
-            std::move(rules),
-            followSymlinks == JNI_TRUE,
-            outFd,
-            prefetchThreads,
-            *cancelFlag
-        );
-        ok = pipeline.run(totalBytes, error);
-    }
+    const bool ok = pipeline.run(totalBytes, error);
 
     {
         std::lock_guard<std::mutex> lk(gCancelMu);
-        gCancelFlags.erase(id);
+        gPipelines.erase(id);
     }
 
     std::string result = ok

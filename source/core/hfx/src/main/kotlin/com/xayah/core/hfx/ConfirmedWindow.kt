@@ -11,7 +11,8 @@ import kotlin.math.abs
 
 internal class StreamProtocolError(message: String) : IOException(message)
 
-data class UsbDropSample(val seq: Long, val totalDrops: Long)
+/** One snapshot of cumulative kernel counters, timestamped with System.nanoTime(). */
+data class UsbDropSample(val sampledAtNs: Long, val counters: Map<String, Long>)
 
 /**
  * One 1 MiB allocation per original block. A cumulative ACK is independent of
@@ -46,6 +47,8 @@ internal class ConfirmedWindow(
         var minKeep = 1
         var aliveCount = 0
         var limit = 0
+        val minLimit: Int
+            get() = if (usb && aliveCount >= 4) maxOf(3, aliveCount / 2) else minOf(2, aliveCount)
         var busy = 0
         var bytes = 0L
         var sampleBytes = 0L
@@ -58,11 +61,14 @@ internal class ConfirmedWindow(
         var writeEwmaMs = if (priority) 15L else 60L
         var dropStreak = 0
         var dropHoldUntil = 0L
+        var dropSampleNs = 0L
+        var dropCounter = -1L
+        var dropSource = "none"
+        var observedDrops = 0L
         var ackBytes = 0L
         var recentAckRate = 0L
         var paceRate = 0L
         var nextDispatchNs = 0L
-        var paceUntil = 0L
         var lastPressure = 0L
         var stallCount = 0L
         val recentStallLanes = LinkedHashMap<Int, Long>()
@@ -97,8 +103,6 @@ internal class ConfirmedWindow(
     private var lastTick = 0L
     private var eofSince: Long? = null
     private var fastRescueUntil = 0L
-    private var previousDrops: Long? = null
-    private var previousDropSeq = -1L
     private var dropCuts = 0
     private var laneDrops = 0
     private var running = false
@@ -116,6 +120,8 @@ internal class ConfirmedWindow(
     private var waitPoolNs = 0L
     private var waitReadNs = 0L
     private var waitWindowNs = 0L
+    // All lanes share one send window. Overlapping waits count once.
+    private var windowBlockedSince: Long? = null
     @Volatile var produced = 0L
         private set
     @Volatile var confirmed = 0L
@@ -180,6 +186,7 @@ internal class ConfirmedWindow(
             it.minKeep = if (!it.priority && groups.any { g -> g.priority }) 0
                 else minOf(original, maxOf(2, (original + 1) / 2))
             it.limit = minOf(it.count, if (it.priority) 6 else 3)
+            it.dropSampleNs = now
             it.quietUntil = now + 750 * MS
         }
         unsent.clear()
@@ -197,8 +204,6 @@ internal class ConfirmedWindow(
         lastProducedSample = produced
         eofSince = null
         fastRescueUntil = 0L
-        previousDrops = null
-        previousDropSeq = -1L
         limitChanged = now
         running = true
         changed.signalAll()
@@ -251,6 +256,7 @@ internal class ConfirmedWindow(
                 window = minOf(ceiling, window + 8)
                 limitChanged = now
             }
+            if (dispatched - confirmed < window * BLOCK) finishWindowWait(now)
             changed.signalAll()
         }
     }
@@ -277,12 +283,11 @@ internal class ConfirmedWindow(
             if (now - iter.next().value > 1_000 * MS) iter.remove()
         }
         if (group.recentStallLanes.size >= 2 && (now - group.lastCut >= 600 * MS || group.lastCut == 0L)) {
-            val minLimit = if (group.aliveCount >= 2) 2 else 1
-            if (group.limit > minLimit) {
-                group.limit = maxOf(minLimit, group.limit - 1)
-                group.lastCut = now
+            group.lastCut = now
+            if (group.limit > group.minLimit) {
+                group.limit--
                 group.lastCutReason = reason
-                group.quietUntil = now + 1_200 * MS
+                group.quietUntil = maxOf(group.quietUntil, now + 1_200 * MS)
             }
             if (group.priority && window > floor && now - limitChanged >= 500 * MS) {
                 window = maxOf(floor, window - 8)
@@ -428,11 +433,10 @@ internal class ConfirmedWindow(
                     return assign(lane, index, frame, now)
                 }
             }
-            val waitStart = now
-            changed.await()
-            if (windowFull && unsent.isNotEmpty() && group.priority) {
-                waitWindowNs += (clock() - waitStart).coerceAtLeast(0L)
+            if (windowFull && unsent.isNotEmpty() && windowBlockedSince == null) {
+                windowBlockedSince = now
             }
+            changed.await()
         }
         null
     }
@@ -491,54 +495,60 @@ internal class ConfirmedWindow(
         } else {
             (base * 9 / 10).coerceAtLeast(140L)
         }
-        if (group.paceRate == 0L) group.nextDispatchNs = now
-        group.paceRate = target
-        group.paceUntil = maxOf(group.paceUntil, now + (if (severe) 10_000 else 6_000) * MS)
+        if (group.paceRate == 0L) {
+            group.nextDispatchNs = now
+            group.paceRate = target
+        } else {
+            group.paceRate = minOf(group.paceRate, target)
+        }
         group.lastPressure = now
     }
 
+    private fun observeDrops(group: Group, direct: UsbDropSample, fallback: UsbDropSample?, now: Long) {
+        // The same cached root sample can be returned for several seconds. Never mix
+        // interfaces, move the counter backwards in time, or replay a previous archive.
+        val local = direct.counters[group.name]
+        val sample = if (local != null) direct else fallback ?: return
+        if (sample.sampledAtNs <= group.dropSampleNs) return
+        val count = local ?: sample.counters[group.name] ?: return
+        if (count < 0) return
+        val source = if (local != null) "sysfs" else "root"
+        val baseline = group.dropCounter
+        val reset = group.dropSource != source || count < baseline
+        group.dropSampleNs = sample.sampledAtNs
+        group.dropCounter = count
+        group.dropSource = source
+        if (reset) return
+
+        val delta = count - baseline
+        group.observedDrops += delta
+        if (delta < 32) {
+            if (now >= group.dropHoldUntil && group.dropStreak > 0) group.dropStreak--
+            return
+        }
+        val severe = delta >= 128
+        group.dropStreak = minOf(group.dropStreak + 1, 5)
+        val holdMs = 8_000L + if (severe) group.dropStreak * 1_000L else 0L
+        group.dropHoldUntil = maxOf(group.dropHoldUntil, now + holdMs * MS)
+        applyPressure(group, now, severe)
+        if (severe) {
+            if (group.limit > group.minLimit) {
+                group.limit = maxOf(group.minLimit, group.limit - maxOf(1, group.limit / 4))
+            }
+            group.lastCut = now
+            group.lastCutReason = "usb_drop+$delta"
+            group.quietUntil = maxOf(group.quietUntil, now + 2_000 * MS)
+            dropCuts++
+        }
+    }
+
     /** No timeout for a quiet producer. Only time data already handed to a socket. */
-    fun tick(usbDropSample: UsbDropSample? = null): TickResult = lock.withLock {
+    fun tick(direct: UsbDropSample? = null, fallback: UsbDropSample? = null): TickResult = lock.withLock {
         if (!running) return TickResult()
         val now = clock()
-        if (usbDropSample != null && usbDropSample.seq != previousDropSeq) {
-            previousDropSeq = usbDropSample.seq
-            val baseline = previousDrops
-            val currentDrops = usbDropSample.totalDrops
-            previousDrops = currentDrops
-            if (baseline != null) {
-                val delta = currentDrops - baseline
-                when {
-                    delta >= 128 -> {
-                        for (group in groups) if (group.usb) {
-                            val minLimit = when {
-                                group.aliveCount >= 4 -> maxOf(3, group.aliveCount / 2)
-                                group.aliveCount >= 2 -> 2
-                                else -> 1
-                            }
-                            group.limit = maxOf(minLimit, group.limit - maxOf(1, group.limit / 4))
-                            group.dropStreak = minOf(group.dropStreak + 1, 5)
-                            group.dropHoldUntil = now + (8_000L + group.dropStreak * 1_000L) * MS
-                            applyPressure(group, now, severe = true)
-                            group.lastCut = now
-                            group.lastCutReason = "usb_drop+$delta"
-                            group.quietUntil = now + 2_000 * MS
-                            dropCuts++
-                        }
-                    }
-                    delta in 32..127 -> {
-                        for (group in groups) if (group.usb) {
-                            group.dropStreak = minOf(group.dropStreak + 1, 5)
-                            group.dropHoldUntil = maxOf(group.dropHoldUntil, now + 8_000 * MS)
-                            applyPressure(group, now, severe = false)
-                        }
-                    }
-                    delta >= 0 -> {
-                        for (group in groups) if (group.usb && now >= group.dropHoldUntil) {
-                            if (group.dropStreak > 0) group.dropStreak--
-                        }
-                    }
-                }
+        if (direct != null) {
+            for (group in groups) if (group.usb && group.aliveCount > 0) {
+                observeDrops(group, direct, fallback, now)
             }
         }
         eofSince?.let { if (now - it >= 30_000 * MS) return TickResult(fatalReason = "eof_timeout") }
@@ -614,6 +624,12 @@ internal class ConfirmedWindow(
         TickResult(retiredLanes = newlyRetired)
     }
 
+    private fun finishWindowWait(now: Long) {
+        val since = windowBlockedSince ?: return
+        waitWindowNs += (now - since).coerceAtLeast(0L)
+        windowBlockedSince = null
+    }
+
     fun summary(): String = lock.withLock {
         val now = clock()
         val prodDt = (now - lastProducedSampleNs).coerceAtLeast(1L)
@@ -622,6 +638,10 @@ internal class ConfirmedWindow(
         lastProducedSampleNs = now
         val wpMs = waitPoolNs / MS
         val wrMs = waitReadNs / MS
+        if (windowBlockedSince != null) {
+            finishWindowWait(now)
+            windowBlockedSince = now
+        }
         val wwMs = waitWindowNs / MS
         waitPoolNs = 0L
         waitReadNs = 0L
@@ -640,7 +660,8 @@ internal class ConfirmedWindow(
 
         val groupsText = groups.joinToString(" ") {
             val paceUs = if (it.paceRate > 0) 1_000_000L / it.paceRate else 0L
-            "${it.name}(act=${it.busy}/${it.limit}/${it.aliveCount}/${it.count},minKeep=${it.minKeep},wireMiBs=${it.rate / BLOCK},rtt=${it.ackEwmaMs}ms,paceUs=$paceUs,paceMiBs=${it.paceRate},ackRefMiBs=${it.recentAckRate},stalls=${it.stallCount},cut=${it.lastCutReason})"
+            val drops = if (it.usb) ",dropSrc=${it.dropSource},txDrops=${it.observedDrops}" else ""
+            "${it.name}(act=${it.busy}/${it.limit}/${it.aliveCount}/${it.count},minKeep=${it.minKeep},wireMiBs=${it.rate / BLOCK},rtt=${it.ackEwmaMs}ms,paceUs=$paceUs,paceMiBs=${it.paceRate},ackRefMiBs=${it.recentAckRate}$drops,stalls=${it.stallCount},cut=${it.lastCutReason})"
         }
         String.format(
             Locale.US,
@@ -669,6 +690,7 @@ internal class ConfirmedWindow(
     }
 
     fun stop() = lock.withLock {
+        finishWindowWait(clock())
         running = false
         changed.signalAll()
     }

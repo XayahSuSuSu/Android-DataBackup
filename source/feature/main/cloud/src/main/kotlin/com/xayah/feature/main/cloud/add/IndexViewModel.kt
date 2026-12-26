@@ -13,6 +13,7 @@ import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.FTPExtra
 import com.xayah.core.model.database.HybridXferExtra
 import com.xayah.core.model.database.HybridXferNewLinkExtra
+import com.xayah.core.model.database.NewLinkPackingMode
 import com.xayah.core.model.database.SFTPExtra
 import com.xayah.core.model.database.SMBExtra
 import com.xayah.core.model.database.WebDAVExtra
@@ -213,8 +214,9 @@ class IndexViewModel @Inject constructor(
         preferRndisOverNcm: Boolean = false,
         disableFastZstd: Boolean = false,
         archiveMode: String = HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD,
-        enableNativeFastTar: Boolean = false,
+        packingMode: NewLinkPackingMode = NewLinkPackingMode.B,
         nativeTarPrefetchThreads: Int = 3,
+        parallelArchives: Int = 2,
         aggressiveVmGuard: Boolean = false,
     ) {
         val parsedPort = port.toIntOrNull() ?: 5740
@@ -244,8 +246,10 @@ class IndexViewModel @Inject constructor(
             preferRndisOverNcm = preferRndisOverNcm,
             disableFastZstd = disableFastZstd,
             archiveMode = archiveMode,
-            enableNativeFastTar = enableNativeFastTar,
-            nativeTarPrefetchThreads = nativeTarPrefetchThreads.coerceIn(2, 4),
+            packingMode = packingMode,
+            enableNativeFastTar = packingMode.prefetch,
+            nativeTarPrefetchThreads = nativeTarPrefetchThreads.coerceIn(2, 8),
+            parallelArchives = parallelArchives.coerceIn(1, 4),
             aggressiveVmGuard = aggressiveVmGuard,
         )
         val summaryParts = buildList {
@@ -257,7 +261,11 @@ class IndexViewModel @Inject constructor(
                 HybridXferNewLinkExtra.ARCHIVE_MODE_FAST_ZSTD -> add("ZSTD极速")
                 else -> add("全局压缩")
             }
-            if (enableNativeFastTar) add("原生TAR×${nativeTarPrefetchThreads.coerceIn(2, 4)}")
+            add(when (packingMode) {
+                NewLinkPackingMode.A -> "A 预读×${extraObj.nativeTarPrefetchThreads}"
+                NewLinkPackingMode.B -> "B 分区×${extraObj.archiveConcurrency()}"
+                NewLinkPackingMode.AB -> "A+B 分区×${extraObj.archiveConcurrency()} · 每档预读×${extraObj.nativeTarPrefetchThreads}"
+            })
             if (fallbackToAdb) add("ADB回退")
             add("RAM ${parsedLocalBuf}MB")
         }
