@@ -500,4 +500,6 @@
     <string name="github_api_rate_limited">GitHub-API-Ratenlimit erreicht. Bitte nach %1$s erneut versuchen.</string>
     <string name="save_backup_failed">Das Speichern der Sicherung ist fehlgeschlagen.</string>
     <string name="repository">Repository</string>
+    <string name="current">Momentan</string>
+    <string name="retry_after">Nach %1$s erneut versuchen.</string>
 </resources>
