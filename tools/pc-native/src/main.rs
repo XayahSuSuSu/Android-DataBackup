@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 
 mod browser;
+#[cfg(feature = "bundled-adb")]
+mod bundled_adb;
 mod diagnostics;
 mod hfx;
 mod net_guard;
@@ -376,7 +378,10 @@ enum AdbMode {
     Burst,
 }
 
-fn adb_command(mode: AdbMode) -> Command {
+fn adb_command(mode: AdbMode) -> Result<Command> {
+    #[cfg(feature = "bundled-adb")]
+    let mut cmd = bundled_adb::command().context("无法准备内置 ADB，请检查当前用户的本地缓存目录")?;
+    #[cfg(not(feature = "bundled-adb"))]
     let mut cmd = Command::new("adb.exe");
     cmd.creation_flags(CREATE_NO_WINDOW);
     // Only a newly launched ADB server can inherit this request. Never
@@ -384,12 +389,12 @@ fn adb_command(mode: AdbMode) -> Command {
     if mode == AdbMode::Burst {
         cmd.env("ADB_BURST_MODE", "1");
     }
-    cmd
+    Ok(cmd)
 }
 
 fn adb(mode: AdbMode, serial: &str, args: &[&str], session: Option<&Session>) -> Result<String> {
     ensure!(!session.is_some_and(Session::stopped), "连接已停止");
-    let mut cmd = adb_command(mode);
+    let mut cmd = adb_command(mode)?;
     if !serial.is_empty() {
         cmd.args(["-s", serial]);
     }
@@ -399,7 +404,7 @@ fn adb(mode: AdbMode, serial: &str, args: &[&str], session: Option<&Session>) ->
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("USB 模式需要已安装的 adb.exe，请配置 PATH 或换用局域网 IP")?;
+        .context("无法启动 ADB，请检查运行权限或换用局域网 IP")?;
     // A broken server or a disappearing handset must not block the retry
     // loop indefinitely. Removal in Forward::drop is best effort and short.
     let timeout = if session.is_some() {
@@ -428,8 +433,7 @@ fn adb(mode: AdbMode, serial: &str, args: &[&str], session: Option<&Session>) ->
 // Query only the device that owns this forwarding rule. A stale or unavailable
 // device must never stall the HFX handshake or cause a scan of the LAN.
 fn active_ipv4(serial: &str, session: &Session) -> Result<String> {
-    let mut child = Command::new("adb.exe")
-        .creation_flags(CREATE_NO_WINDOW)
+    let mut child = adb_command(AdbMode::Auto)?
         .args([
             "-s",
             serial,

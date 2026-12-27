@@ -446,7 +446,7 @@ impl App {
     unsafe fn with_prefs(hwnd: HWND, prefs: preferences::Preferences) -> Self {
         set(hwnd, HOST, &prefs.host);
         set(hwnd, PORT, &prefs.ports[0]);
-        set(hwnd, ROOT, &prefs.roots[0]);
+        set(hwnd, ROOT, &prefs.portable_root(0));
         controls(hwnd);
         status(hwnd, format!("就绪，当前备份目录为 {}", prefs.roots[0]));
         Self {
@@ -467,7 +467,7 @@ impl App {
             return;
         }
         self.save_prefs();
-        set(h, ROOT, &self.prefs.roots[browsing as usize]);
+        set(h, ROOT, &self.prefs.portable_root(browsing as usize));
         set(h, PORT, &self.prefs.ports[browsing as usize]);
         change(|v| {
             v.browsing = browsing;
@@ -500,7 +500,7 @@ impl App {
         ensure!(port > 0, "请输入 1 至 65535 之间的端口号");
         let address = text(get(h, HOST)).trim().to_string();
         ensure!(!address.is_empty(), "请输入手机 IP 或 adb");
-        let root = preferences::parse_root(&text(get(h, ROOT)))?;
+        let root = self.prefs.resolve(&text(get(h, ROOT)))?;
         self.save_prefs();
         self.worker = Some(Worker::start(Settings {
             address,
@@ -581,7 +581,7 @@ impl App {
             ROOT if !self.closing && self.worker.is_none() => {
                 self.save_prefs();
                 let mode = read(|v| v.browsing) as usize;
-                match preferences::parse_root(&text(get(h, ROOT))) {
+                match self.prefs.resolve(&text(get(h, ROOT))) {
                     Err(e) => status(h, format!("目录未保存。{e}")),
                     Ok(path) if path != Path::new(&self.prefs.roots[mode]) => {
                         status(h, "尚未确认该目录，连接时创建成功后将自动记住");
@@ -591,7 +591,7 @@ impl App {
             }
             FOLDER => {
                 if let Some(dir) = choose_folder(h) {
-                    if let Err(e) = preferences::parse_root(&dir) {
+                    if let Err(e) = self.prefs.resolve(&dir) {
                         alert(h, &e.to_string());
                         return;
                     }
@@ -600,7 +600,7 @@ impl App {
                 }
             }
             OPEN => {
-                let dir = match preferences::parse_root(&text(get(h, ROOT))) {
+                let dir = match self.prefs.resolve(&text(get(h, ROOT))) {
                     Ok(path) => path,
                     Err(e) => return status(h, e.to_string()),
                 };
@@ -878,6 +878,7 @@ fn switching_hidden_native_controls_keeps_shares_and_ports_separate() {
         setup(hwnd);
         let mut app = App::with_prefs(hwnd, preferences::Preferences::new(&std::env::temp_dir()));
         let backup = text(get(hwnd, ROOT));
+        assert_eq!(backup, r".\BackupData");
         assert_eq!(text(get(hwnd, HOST)), "adb");
         assert_eq!(text(get(hwnd, PORT)), "5740");
         app.select_mode(true);

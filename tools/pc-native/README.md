@@ -1,6 +1,6 @@
 # DataBackup Windows 接收端
 
-电脑端用 Rust 和 Win32 原生控件实现。发布时只需要 `DataBackup.exe`，可直接双击。面向 Windows 10/11 x64，无需 Java、WebView 或额外的运行时 DLL。使用 USB 时，电脑还需要可在 PATH 中找到的 Android 平台工具 `adb.exe`、设备驱动和手机的 USB 调试授权。局域网模式无需 ADB。
+Windows 10/11 x64 便携版只需复制 `DataBackup.exe` 到可写目录。无需安装 Java、WebView 或 ADB，也不用配置 PATH。首次使用 ADB 时，程序会将内置的 `adb.exe`、`AdbWinApi.dll`、`AdbWinUsbApi.dll` 和 `NOTICE.txt` 释放到当前用户的 `%LOCALAPPDATA%\DataBackup\platform-tools-版本标识`，每次启动后首次使用时校验内容。USB 连接仍需 Windows 识别设备并在手机上授权 USB 调试。直接填写局域网 IP 时不会释放 ADB。
 
 配套手机端来自本仓库的 `source` 工程。本次构建为 arm64-v8a FOSS 调试版，包名为 `com.xayah.databackup.foss`。若系统提示与已安装版本签名冲突，请先保留原应用及备份，避免直接卸载造成数据丢失。原有系统及应用数据备份功能仍受手机端权限要求限制。
 
@@ -24,7 +24,7 @@
 
 默认备份目录是 `DataBackup.exe` 所在目录下的 `BackupData`，手机的默认备份会写入 `BackupData\DataBackup`。重复备份时应选用原来的 `BackupData`，避免再嵌套一层 `DataBackup`。
 
-程序将设置写入同级的 `DataBackup-settings.ini`。选择现有文件夹或编辑后离开输入框即可保存，手填的新目录在连接时创建成功后保存。默认目录在设置中留空，随程序位置变化。自定义目录使用绝对路径，搬迁程序时请带上设置文件。若设置写入失败，程序会提示，本次仍可使用选定的目录。
+程序将设置写入同级的 `DataBackup-settings.ini`。备份目录默认为 `.\BackupData`，互览目录默认为 `.\DataBackup Share`。相对路径始终以 EXE 所在位置为准。手填新目录在连接时创建成功后保存。程序目录下的子目录会保存为相对路径，明确选在其他位置的目录保留绝对路径。旧版配置中留空的目录仍使用默认值。向其他电脑分发时只复制 EXE，避免带入旧电脑的绝对路径或设备序列号。已有备份不会自动迁移。
 
 1. 电脑切换到「备份与恢复」，选择专用备份目录，默认端口 `5740`。地址可填 `adb`、`adb:序列号` 或手机 IP。点击「开始接收」后，在手机「双轨快传」中执行备份或恢复。电脑主动连接并在任务间等待下次连接。手机配置中的 `/DataBackup` 对应所选目录下的 `DataBackup` 子目录。
 2. 电脑端使用默认的 `adb` 时，接收端会核对同一台 ADB 设备的活动 IPv4 和手机上报的网卡名、地址。新链路支持 USB NCM/RNDIS 与 Wi-Fi 同时传输。USB 共享直连成功后会跳过冗余 ADB 数据通道。若禁用 ADB 回退且所有直连都失败，接收端会提示没有可用通道。传输概览会分别显示 ADB 和 IP 直连的通道数、当前速度和累计字节。
@@ -97,6 +97,8 @@ Windows 推荐使用稳定版 Rust MSVC 工具链、Visual Studio C++ Build Tool
 图标源文件是 `assets/DataBackup.svg`，构建时将 `assets/DataBackup.ico` 的 10 个尺寸（16–256 像素）和应用清单一起嵌入 EXE。主窗口、任务栏与文件预览窗口共用图标，分发时无需附带 ICO。修改 SVG 后应同步更新 ICO。在 `tools/pc-native` 中运行以下命令。
 
 ```powershell
+# 默认从 ANDROID_HOME、ANDROID_SDK_ROOT 或 %LOCALAPPDATA%\Android\Sdk 查找 Windows Platform-Tools。
+# 也可将 DATABACKUP_ADB_DIR 指向含有 adb.exe、两个配套 DLL 和 NOTICE.txt 的 platform-tools 目录。
 cargo build --release --locked
 cargo test --release --locked
 cargo clippy --all-targets --locked -- -D warnings

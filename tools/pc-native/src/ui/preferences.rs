@@ -1,4 +1,4 @@
-//! Portable receiver settings. An empty root means "use the folder next to this EXE".
+//! Resolve portable paths against the EXE directory, never the working directory.
 use crate::paths;
 use anyhow::{bail, ensure, Context, Result};
 use std::{
@@ -10,16 +10,29 @@ use std::{
 const LIMIT: usize = 65536;
 const NAME: &str = "DataBackup-settings.ini";
 
-pub(super) fn parse_root(raw: &str) -> Result<PathBuf> {
+fn parse_root(base: &Path, raw: &str) -> Result<PathBuf> {
     let raw = raw.trim();
     let value = raw
         .strip_prefix('"')
         .and_then(|inner| inner.strip_suffix('"'))
         .unwrap_or(raw);
-    let path = Path::new(value);
+    let path = if value.starts_with(r".\") || value.starts_with("./") {
+        let mut path = base.to_owned();
+        for part in Path::new(value).components().skip(1) {
+            let Component::Normal(name) = part else {
+                bail!("相对路径不能包含上级目录或盘符");
+            };
+            paths::component(&name.to_string_lossy())?;
+            path.push(name);
+        }
+        ensure!(path != base, "请指定程序目录下的子文件夹");
+        path
+    } else {
+        PathBuf::from(value)
+    };
     ensure!(
         path.is_absolute() && path.parent().is_some(),
-        "请选择具体的文件夹，不能使用相对路径或整盘根目录"
+        r"请选择具体的文件夹，或输入 .\BackupData 形式的相对路径"
     );
     for part in path.components() {
         match part {
@@ -36,7 +49,7 @@ pub(super) fn parse_root(raw: &str) -> Result<PathBuf> {
             _ => bail!("请选择完整路径，不能包含上级目录"),
         }
     }
-    Ok(path.to_owned())
+    Ok(path)
 }
 
 fn valid_port(value: &str) -> bool {
@@ -55,6 +68,20 @@ pub(super) struct Preferences {
 }
 
 impl Preferences {
+    pub(super) fn resolve(&self, raw: &str) -> Result<PathBuf> {
+        parse_root(self.file.parent().unwrap(), raw)
+    }
+
+    pub(super) fn portable_root(&self, mode: usize) -> String {
+        let path = Path::new(&self.roots[mode]);
+        match path.strip_prefix(self.file.parent().unwrap()) {
+            Ok(relative) if !relative.as_os_str().is_empty() => {
+                format!(r".\{}", relative.display())
+            }
+            _ => self.roots[mode].clone(),
+        }
+    }
+
     pub(super) fn new(base: &Path) -> Self {
         let defaults = ["BackupData", "DataBackup Share"]
             .map(|dir| base.join(dir).to_string_lossy().into_owned());
@@ -104,7 +131,7 @@ impl Preferences {
                 }
                 "backup_root" | "browse_root" if !value.is_empty() => {
                     // Accept legacy absolute paths even while their drive is offline.
-                    if let Ok(path) = parse_root(value) {
+                    if let Ok(path) = self.resolve(value) {
                         self.roots[(key == "browse_root") as usize] =
                             path.to_string_lossy().into_owned();
                     } else {
@@ -130,7 +157,7 @@ impl Preferences {
             self.ports[mode] = port.trim().into();
         }
         if root != self.roots[mode] {
-            if let Ok(path) = parse_root(root) {
+            if let Ok(path) = self.resolve(root) {
                 // A partially typed path must not replace a usable directory. New
                 // folders are accepted after the worker has created them.
                 if path == Path::new(&self.defaults[mode]) || path.is_dir() {
@@ -141,18 +168,11 @@ impl Preferences {
     }
 
     fn encode(&self) -> String {
-        let portable = |i: usize| {
-            if Path::new(&self.roots[i]) == Path::new(&self.defaults[i]) {
-                ""
-            } else {
-                self.roots[i].as_str()
-            }
-        };
         format!(
             "host={}\nbackup_root={}\nbrowse_root={}\nbackup_port={}\nbrowse_port={}\n",
             self.host,
-            portable(0),
-            portable(1),
+            self.portable_root(0),
+            self.portable_root(1),
             self.ports[0],
             self.ports[1],
         )
@@ -194,23 +214,57 @@ mod tests {
 
     #[test]
     fn rejects_incomplete_and_device_paths() {
+        let base = Path::new(r"D:\工具");
         for path in [
             r"D:\",
             r"D:folder",
             r"..\backup",
+            r".\..\backup",
+            r".\NUL",
+            r".\C:\backup",
+            r".\",
+            r".\dir\..\outside",
             r"D:\ok\..\other",
             r"D:\NUL",
             r"D:\foo.",
             r"D:\a|b",
             r"\\.\PhysicalDrive0",
         ] {
-            assert!(parse_root(path).is_err(), "{path}");
+            assert!(parse_root(base, path).is_err(), "{path}");
         }
         assert_eq!(
-            parse_root(r#""D:\手机 数据\备份""#).unwrap(),
+            parse_root(base, r#""D:\手机 数据\备份""#).unwrap(),
             Path::new(r"D:\手机 数据\备份")
         );
-        assert!(parse_root(r"\\server\share\folder").is_ok());
+        assert!(parse_root(base, r"\\server\share\folder").is_ok());
+        assert_eq!(
+            parse_root(base, r".\手机 数据\备份").unwrap(),
+            base.join(r"手机 数据\备份")
+        );
+    }
+
+    #[test]
+    fn relocated_default_creates_backups_under_new_exe_directory() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("db-move-{:016x}", getrandom::u64().unwrap()));
+        let moved = dir.join("新电脑 数据");
+        fs::create_dir_all(&moved)?;
+        let mut original = Preferences::new(&dir);
+        original.update(0, "adb", "5888", r".\BackupData");
+        original.save()?;
+        let mut prefs = Preferences::new(&moved);
+        fs::rename(&original.file, &prefs.file)?;
+        prefs.load()?;
+        let root = paths::prepare(&prefs.resolve(&prefs.portable_root(0))?)?;
+        let file = paths::resolve(&root, "/sample.tar")?;
+        fs::write(&file, b"portable")?;
+        assert_eq!(fs::read(moved.join(r"BackupData\sample.tar"))?, b"portable");
+        assert!(!dir.join("BackupData").exists());
+        fs::remove_file(file)?;
+        fs::remove_dir(root)?;
+        fs::remove_file(prefs.file)?;
+        fs::remove_dir(moved)?;
+        fs::remove_dir(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -231,7 +285,8 @@ mod tests {
         )?;
         prefs.load()?;
         prefs.save()?;
-        assert!(fs::read_to_string(&prefs.file)?.contains("backup_root=\nbrowse_root=\n"));
+        assert!(fs::read_to_string(&prefs.file)?
+            .contains("backup_root=.\\BackupData\nbrowse_root=.\\DataBackup Share\n"));
         prefs.update(0, "adb", "5840", custom.to_str().unwrap());
         prefs.save()?;
         prefs.update(0, "adb", "0", dir.join("unfinished").to_str().unwrap());
@@ -240,9 +295,14 @@ mod tests {
         let mut after = Preferences::new(&moved);
         fs::rename(&prefs.file, &after.file)?;
         after.load()?;
-        assert_eq!(Path::new(&after.roots[0]), custom);
+        assert_eq!(Path::new(&after.roots[0]), moved.join("个人=备份"));
         assert_eq!(Path::new(&after.roots[1]), moved.join("DataBackup Share"));
         assert_eq!(after.ports, ["5840", "5741"]);
+        after.update(0, "adb", "5840", custom.to_str().unwrap());
+        after.save()?;
+        let mut again = Preferences::new(&moved);
+        again.load()?;
+        assert_eq!(Path::new(&again.roots[0]), custom);
         fs::remove_file(after.file)?;
         fs::remove_dir(custom)?;
         fs::remove_dir(moved)?;

@@ -8,6 +8,10 @@ license = "GPL-3.0-only"
 name = "DataBackup"
 path = "src/main.rs"
 
+[features]
+default = ["bundled-adb"]
+bundled-adb = []
+
 [dependencies]
 anyhow = "1"
 crc32fast = "1"
