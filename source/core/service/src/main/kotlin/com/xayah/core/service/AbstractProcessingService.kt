@@ -30,6 +30,7 @@ import com.xayah.core.util.LogUtil
 import com.xayah.core.util.NotificationUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.withLog
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -53,11 +54,28 @@ internal abstract class AbstractProcessingService : Service() {
         activeClient.getAndSet(null)?.disconnect()
     }
 
+    internal suspend fun abortProcessing() = mMutex.withLock {
+        try {
+            if (mIsInitialized && mTaskEntity.isProcessing) {
+                log { "Processing aborted. All workers stopped." }
+                mTaskEntity.update(endTimestamp = DateUtil.getTimestamp(), isProcessing = false)
+                if (mStartTimestamp != 0L && mContext.readAutoScreenOff().first()) {
+                    mRootService.setScreenOffTimeout(mContext.readScreenOffTimeout().first())
+                    mContext.saveScreenOffTimeout(DEFAULT_IDLE_TIMEOUT)
+                    mContext.saveScreenOffCountDown(0)
+                    mRootService.setDisplayPowerMode(SurfaceControlHidden.POWER_MODE_NORMAL)
+                }
+            }
+        } finally {
+            disconnectClient()
+        }
+    }
+
     override fun onDestroy() {
         // A stream can be abandoned between phases. Never run blocking HFX
         // detach on the main thread: root service lookup needs that thread.
-        activeClient.getAndSet(null)?.let { client ->
-            CoroutineScope(Dispatchers.IO).launch { runCatching { client.disconnect() }.withLog() }
+        CoroutineScope(Dispatchers.IO).launch {
+            mMutex.withLock { runCatching { disconnectClient() }.withLog() }
         }
         super.onDestroy()
     }
@@ -81,7 +99,22 @@ internal abstract class AbstractProcessingService : Service() {
         msg
     }
 
-    protected suspend fun runCatchingOnService(block: suspend () -> Unit): Boolean = runCatching { block() }.onFailure { mRootService.onFailure(it) }.withLog().isSuccess
+    protected suspend fun runCatchingOnService(block: suspend () -> Unit): Boolean = runCatching { block() }.onFailure {
+        if (it is CancellationException) throw it
+        mRootService.onFailure(it)
+    }.withLog().isSuccess
+
+    // A failed target setup leaves the cloud client or its buffer pool uninitialized.
+    protected suspend fun prepareTarget(entity: ProcessingInfoEntity, setup: suspend () -> Unit) {
+        try {
+            setup()
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            entity.update(progress = 1f, state = OperationState.ERROR, log = failure.message)
+            throw failure
+        }
+        entity.update(progress = 1f, state = OperationState.DONE)
+    }
 
     protected suspend fun ProcessingInfoEntity.update(
         bytes: Long? = null,

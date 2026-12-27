@@ -156,6 +156,10 @@ class IndexViewModel @Inject constructor(
         socketBufferMb: Int,
         localBufferCount: Int,
         inlineCrc32: Boolean,
+        autoAdbParallel: Boolean,
+        packingMode: NewLinkPackingMode,
+        nativeTarPrefetchThreads: Int,
+        parallelArchives: Int,
     ) {
         val parsedPort = port.toIntOrNull() ?: 5740
         val parsedMaxBuffer = (maxBufferMb.toIntOrNull() ?: 1024).coerceIn(64, 16384)
@@ -175,8 +179,16 @@ class IndexViewModel @Inject constructor(
             usbParallelChannels = parsedUsb,
             socketBufferMb = parsedSockBuf,
             inlineCrc32 = inlineCrc32,
+            autoAdbParallel = autoAdbParallel,
+            packingMode = packingMode,
+            nativeTarPrefetchThreads = nativeTarPrefetchThreads.coerceIn(2, 8),
+            parallelArchives = parallelArchives.coerceIn(1, 4),
         )
-        val modeSummary = if (continuousStream) {
+        val modeSummary = if (extraObj.adbAccelerationAvailable()) {
+            val lanes = if (extraObj.useAutoAdbParallel()) "自动 1–4 路" else "$parsedUsb 路"
+            val mode = if (packingMode == NewLinkPackingMode.AB) "A+B" else packingMode.name
+            "ADB $lanes | $mode · 归档×${extraObj.archiveConcurrency()} | RAM ${parsedLocalBuf}MB"
+        } else if (continuousStream) {
             "极速连续流 | USB×$parsedUsb | RAM ${parsedLocalBuf}MB | 磁盘上限 ${parsedMaxBuffer}MB"
         } else {
             "分片缓冲 ≤${parsedMaxBuffer}MB/${parsedChunk}MB | USB×$parsedUsb | RAM ${parsedLocalBuf}MB"

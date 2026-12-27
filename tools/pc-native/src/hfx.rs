@@ -31,7 +31,7 @@ const SKIP_MARKER: &str = "#HFX-SKIP1";
 // Advertising HFX2 in the capability word + "/#HFX3" in the root UTF string
 // enables full 4-way compatibility between HFX2 and HFX3 peers.
 const HFX2: u32 = 0x4846_5832;
-const ROOT_CAPABILITIES: &str = "/#HFX3#PAR1#FLEX1#REPAIR1";
+const ROOT_CAPABILITIES: &str = "/#HFX3#PAR1#FLEX1#REPAIR1#ADB1";
 
 // The accepted sockets do not change during a transfer. Save the handles of
 // the direct connections once at handshake, without a syscall or a mutex for
@@ -84,7 +84,11 @@ impl Routes {
 
 impl Session {
     fn add_channel_bytes(&self, wire: &TcpStream, n: u64) {
-        let routes = if self.1 == 0 { &self.0.routes } else { &self.slot().routes };
+        let routes = if self.1 == 0 {
+            &self.0.routes
+        } else {
+            &self.slot().routes
+        };
         let direct = !self.0.adb.load(Ordering::Relaxed)
             || routes.direct[..routes.active[1].load(Ordering::Relaxed)]
                 .iter()
@@ -236,6 +240,38 @@ fn verified_lan<'a>(
     Some((name.as_str(), endpoint))
 }
 
+// Reread the selected phone's addresses on every handshake. ADB can return
+// before Android publishes the NCM address after a USB configuration change.
+fn discover_lans(
+    session: &Session,
+    offered: &[(String, IpAddr)],
+    port: u16,
+    mut read: impl FnMut() -> Result<String>,
+) -> Result<Vec<(String, SocketAddr)>> {
+    if offered.iter().all(|(_, ip)| ip.is_loopback()) {
+        return Ok(Vec::new());
+    }
+    let expect_usb = offered
+        .iter()
+        .any(|(name, ip)| is_usb_tether(name) && !ip.is_loopback());
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut best = Vec::new();
+    loop {
+        ensure!(!session.stopped(), "连接已取消");
+        let result = read().map(|output| verified_lans(&output, offered, port));
+        if let Ok(found) = &result {
+            if !expect_usb || found.iter().any(|(name, _)| is_usb_tether(name)) {
+                return result;
+            }
+            best.clone_from(found);
+        }
+        if !expect_usb || Instant::now() >= deadline {
+            return if best.is_empty() { result } else { Ok(best) };
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
 fn secondary_endpoints(
     session: &Session,
     offered: &[(String, IpAddr)],
@@ -254,9 +290,10 @@ fn secondary_endpoints(
         session.status("手机仅启用了 ADB。启用 Wi-Fi 或 USB 共享后可自动多路加速");
         return Vec::new();
     }
-    match crate::active_ipv4(serial, session) {
-        Ok(output) => {
-            let found = verified_lans(&output, offered, *port);
+    match discover_lans(session, offered, *port, || {
+        crate::active_ipv4(serial, session)
+    }) {
+        Ok(found) => {
             if found.is_empty() {
                 session.status("未匹配到手机已启用的局域网地址");
                 Vec::new()
@@ -472,7 +509,8 @@ fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
             && session.0.secondary.get().is_none()
             && plan.contains(&Some(peer))
         {
-            session.status("已选择 adb-only，仅使用 ADB 转发");
+            session.diagnostic("link state=adb_locked");
+            session.status("已锁定 ADB。要跟随手机切换 NCM，请将电脑地址改为 adb");
         }
     } else if !adb && names.iter().all(|(_, ip)| *ip != peer.ip()) {
         session.status(format!("未匹配手机网卡，使用手填 IP {} 直连", peer.ip()));
@@ -510,6 +548,13 @@ fn handshake(ct: &mut TcpStream, session: &Session) -> Result<Channels> {
                 match dial {
                     Ok(stream) => {
                         if is_usb_tether(&base_name) {
+                            if !usb_tether_connected {
+                                session.diagnostic(if base_name.starts_with("ncm") {
+                                    "link state=ncm_connected"
+                                } else {
+                                    "link state=tether_connected"
+                                });
+                            }
                             usb_tether_connected = true;
                         }
                         if logged_direct.insert((base_name.clone(), addr)) {

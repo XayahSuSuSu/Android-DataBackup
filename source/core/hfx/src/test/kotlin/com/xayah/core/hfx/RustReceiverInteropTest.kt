@@ -211,15 +211,22 @@ class RustReceiverInteropTest {
     }
 
     @Test(timeout = 45_000)
-    fun twoLostUsbSocketsRebuildWithoutRestartingArchive() {
+    fun twoLostUsbSocketsRebuildWithoutRestartingArchive() = rebuildLanes(false)
+
+    @Test(timeout = 45_000)
+    fun classicAdbRebuildsLostSocketsAndReusesTheWorker() = rebuildLanes(true)
+
+    private fun rebuildLanes(adb: Boolean) {
         val exe = System.getenv("HFX_TEST_EXE").orEmpty()
         assumeTrue(exe.isNotBlank())
         val root = temp.newFolder("repair")
-        val links = List(6) { ServerNetInterface("ncm0_${it + 1}", InetAddress.getByName("127.0.0.1"), null) }
-        withReceiver(exe, root, links) {
+        val links = if (adb) adbLinks() else List(6) { ServerNetInterface("ncm0_${it + 1}", InetAddress.getByName("127.0.0.1"), null) }
+        withReceiver(exe, root, links, adb) {
+            assertEquals(adb, usesConfirmedAdb())
             assertEquals(2, prepareArchiveWorkers(2))
             val worker = openArchiveWorker(0, 2, 40) {}
             try {
+                if (adb) assertTrue(worker.supportsLiveRepair())
                 assumeTrue("Peer lacks REPAIR1", worker.supportsLiveRepair())
                 val events = java.util.concurrent.ConcurrentLinkedQueue<String>()
                 val bytes = Random(827).nextBytes(24 * FileBlock.BLOCK_SIZE + 711)
@@ -254,12 +261,18 @@ class RustReceiverInteropTest {
     }
 
     @Test(timeout = 60_000)
-    fun interruptedWorkerResumesWhileSiblingCommits() {
+    fun interruptedWorkerResumesWhileSiblingCommits() = resumeWorker(false)
+
+    @Test(timeout = 60_000)
+    fun classicAdbResumesWhileSiblingCommits() = resumeWorker(true)
+
+    private fun resumeWorker(adb: Boolean) {
         val exe = System.getenv("HFX_TEST_EXE").orEmpty()
         assumeTrue("HFX_TEST_EXE is not set", exe.isNotBlank())
         val root = temp.newFolder("resume-parallel")
-        val links = List(4) { ServerNetInterface("ncm0_${it + 1}", InetAddress.getByName("127.0.0.1"), null) }
-        withReceiver(exe, root, links) {
+        val links = if (adb) adbLinks() else List(4) { ServerNetInterface("ncm0_${it + 1}", InetAddress.getByName("127.0.0.1"), null) }
+        withReceiver(exe, root, links, adb) {
+            assertEquals(adb, usesConfirmedAdb())
             assertEquals(2, prepareArchiveWorkers(2))
             val first = openArchiveWorker(0, 2, 60) {}
             val sibling = openArchiveWorker(1, 2, 60) {}
@@ -309,14 +322,40 @@ class RustReceiverInteropTest {
         }
     }
 
+    private fun adbLinks() = List(4) {
+        ServerNetInterface("USB_ADB_${it + 1}", InetAddress.getByName("127.0.0.1"), null)
+    }
+
+    @Test(timeout = 30_000)
+    fun classicAdbMixedOfferStaysLegacyAndFailedPackPreservesTarget() {
+        val exe = System.getenv("HFX_TEST_EXE").orEmpty()
+        assumeTrue(exe.isNotBlank())
+        val root = temp.newFolder("mixed")
+        withReceiver(exe, root, adb = true) {
+            assertFalse(usesConfirmedAdb())
+            assertEquals(1, prepareArchiveWorkers(2))
+            val bytes = Random(42).nextBytes(3 * FileBlock.BLOCK_SIZE + 37)
+            val file = File(root, "keep.tar").apply { writeText("original") }
+            assertThrows(IOException::class.java) {
+                streamContinuousFromInputStream(bytes.inputStream(), "/keep.tar", 42, true, { false to "bad pack" })
+            }
+            assertEquals("original", file.readText())
+        }
+    }
+
     private fun withReceiver(
         exe: String,
         root: File,
         newLinks: List<ServerNetInterface>? = null,
+        adb: Boolean = false,
         run: HFXServerEngine.() -> Unit,
     ) {
         val port = ServerSocket(0).use { it.localPort }
-        val engine = if (newLinks == null) HFXServerEngine() else HFXServerEngine(linkProfile = HfxLinkProfile.NEW_LINK_NCM)
+        val engine = when {
+            adb -> HFXServerEngine(linkProfile = HfxLinkProfile.CLASSIC_ADB, adaptiveAdb = true)
+            newLinks == null -> HFXServerEngine()
+            else -> HFXServerEngine(linkProfile = HfxLinkProfile.NEW_LINK_NCM)
+        }
         // Announce a TEST-NET address only as metadata. The test peer has
         // neither an ADB device nor a secondary endpoint configured.
         val loopback = InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
@@ -329,6 +368,7 @@ class RustReceiverInteropTest {
             .apply {
                 environment()["HFX_TEST_PORT"] = port.toString()
                 environment()["HFX_TEST_ROOT"] = root.absolutePath
+                if (adb) environment()["HFX_TEST_ADB"] = "1"
             }
             .inheritIO()
             .start()

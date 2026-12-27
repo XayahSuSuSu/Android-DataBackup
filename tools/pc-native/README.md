@@ -34,12 +34,23 @@
 | --- | --- |
 | `adb` 或 `adb:序列号` | 自动识别连接，存在多台设备时指定序列号 |
 | `adb-only` 或 `adb-only:序列号` | 限定 ADB 转发 |
+| `adb-burst` 或 `adb-burst:序列号` | 限定 ADB 转发，并在启动新 ADB 服务时请求 Burst。已有服务不会被重启，不支持时仍能使用普通 ADB |
 | 手机 IP | 仅通过该地址直连，无需 ADB |
 | `adb+手机IP` 或 `adb:序列号+手机IP` | 备份时手动指定第二条线路，需与手机公布的地址匹配 |
 
+### 旧版双轨快传的纯 ADB 加速
+
+在手机双轨快传设置中点「仅使用 USB ADB」，开启连续流和 CRC32 校验，电脑地址填 `adb`。手机只提供 ADB 时会走纯 ADB，切换到新链路后接收端会重新识别 NCM/RNDIS，直连成功时跳过备用 ADB 数据通道。旧配置为 `adb-only` 或 `adb-burst` 时，请先停止接收，改为 `adb` 再启动。使用已有备份时在电脑端选择原来的 `BackupData` 文件夹。使用纯 ADB 无需开启网络共享，归档格式沿用全局设置。
+
+手机和接收端协商 `#HFX3#PAR1#FLEX1#REPAIR1#ADB1` 后，应用备份默认按分区并发两个归档。每个归档有独立的确认位置和重发缓冲区。单路故障先补建并重发未确认的数据。整条流中断时，在同一次任务和接收端会话内可从已确认的位置继续。打包、校验或长度检查失败会阻止提交。提交回执丢失时需要先核对接收目录，避免自动重传覆盖已完成文件。旧电脑端自动使用串行协议，A 和 A+B 的本地预读仍可使用。
+
+自动模式预建 4 路，通常从 2 路开始，按所有归档合计的确认速度调节。每个活跃归档至少使用 1 路，空闲归档让出通道。前 4 秒不增加通道，之后在持续有数据待发时试探加路。连续 3 个采样周期均比基线至少快 5% 才保留新增通道，持续变慢会退回双路。手动模式可设 1–24 路。旧配置中已选择的非默认路数会保留。Burst 只在选择 `adb-burst` 时请求，作用于新启动的 ADB 服务生命周期，不修改系统环境变量。
+
+手机日志 `HFXAdbStats` 中 `adbLanes` 表示当前共享路数与上限，`adbAckMiBs` 为确认吞吐。用 `waitReadMs`、`waitPoolMs`、`waitWinMs` 区分等待归档输入、空闲缓冲和确认窗口。`crcWorkerMs` 与 `sendWorkerMs` 是各线程累计用时，可能大于采样时长。电脑日志的 `write_ms`、`ack_ms` 和 `commit_ms` 分别记录写入、发送确认和最终提交耗时。
+
 ### 应用备份多线程模式
 
-在手机「云端 → HybridXfer 新链路 (NCM) → 应用备份多线程模式」中选择。预读线程数与并发归档数分别保存，切换模式后沿用。归档格式仍由「新链路归档模式」控制。
+在手机「云端」中打开双轨快传的纯 ADB 设置或 HybridXfer 新链路 (NCM)，选择「应用备份多线程模式」。预读线程数与并发归档数分别保存，切换模式后沿用。NCM 的归档格式由「新链路归档模式」控制。
 
 | 选项 | 适用场景 | 数量 |
 | --- | --- | --- |
@@ -103,3 +114,5 @@ Android 使用 JDK 17 和工程指定的 Android SDK、NDK。进入 `source` 后
 要做跨语言回环测试，在电脑工程执行 `cargo test --release --no-run`，将输出的 **测试 EXE** 绝对路径放入 `HFX_TEST_EXE` 环境变量，再运行上述 Gradle 测试。另设 `HFX_LEGACY_CP` 为旧 Java 接收程序的类路径或 JAR 路径可启用对照基准。默认不启动外部进程测试。对照组分别预热两次，交替传输 8 次 64 MiB 数据，启用双通道和 CRC32，计入强制刷盘，校验落盘内容。该测试不包含手机压缩和物理链路。
 
 同一测试套件中的 `newLinkContinuousAcrossTwelveSockets` 使用 8+4 条本机回环连接，逐字节比对带非整块尾部的文件。设置 `HFX_BENCH_ROUNDS` 大于 1 可测多轮 128 MiB 传输，首轮编号 0 供预热。真机测试入口为 `DeviceStreamBenchmark` 与 Rust 的 `hfx::tests::device_peer`，仅使用合成数据和独立临时目录。该入口只测传输和提交，不启动应用的 Root 服务或归档压缩。
+
+纯 ADB 的真机测速入口在 `source/core/hfx/src/deviceTest/java`。将 `AdbDeviceBenchmark.java` 与 Android SDK、`hfx.jar` 和 Kotlin 标准库一起编译，使用 D8 打包后以 shell 身份运行 `app_process`。参数依次为手机监听端口、总 MiB、预建通道数、归档数（1 或 2）和自动调节开关。电脑用 `adb forward tcp:0 tcp:手机监听端口`，把返回的本地端口设为 `HFX_TEST_PORT`，将 `HFX_TEST_ADB` 设为 1，`HFX_TEST_ROOT` 必须指向全新的空测试目录。运行 Rust 测试 EXE 的 `--ignored --exact hfx::tests::jvm_peer`。结束后撤销本次转发并清理临时归档。两端进程输出应同步读取。计时从创建数据生产管道至所有归档确认提交，包含 CRC32 和电脑刷盘，不含初始连接、真实应用文件读取、压缩或恢复。

@@ -77,12 +77,15 @@ data class RemoteStat(
 
 enum class HfxLinkProfile {
     CLASSIC,
+    /** Opt-in for pure USB ADB. Old receivers still get the original op 25. */
+    CLASSIC_ADB,
     NEW_LINK_NCM,
 }
 
-class HFXServerEngine(
+class HFXServerEngine @JvmOverloads constructor(
     private val bufferAllocator: BufferAllocator = JvmDirectBufferAllocator,
     private val linkProfile: HfxLinkProfile = HfxLinkProfile.CLASSIC,
+    private val adaptiveAdb: Boolean = false,
 ) : HFXService() {
 
     private val controlLock = ReentrantLock()
@@ -109,6 +112,7 @@ class HFXServerEngine(
     private var connected: Boolean = false
 
     fun isConnected(): Boolean = connected && ctChannel?.isOpen == true
+    fun usesConfirmedAdb(): Boolean = isConnected() && linkProfile == HfxLinkProfile.CLASSIC_ADB && supportsLaneIsolation
     internal fun supportsLiveRepair(): Boolean = replaceLane != null
 
     fun negotiatedChannels(): List<String> = controlLock.withLock {
@@ -260,16 +264,20 @@ class HFXServerEngine(
                 // 读取对端能力字与根路径标签（旧电脑返回 "/"，新电脑在 HFX2 基础上返回 "/#HFX3"）
                 val capWord = ct.readInt()
                 val rootTag = ct.readUTF()
-                supportsConfirmedStream = (capWord == 0x48465832 || capWord == 0x48465833)
-                supportsLaneIsolation = supportsConfirmedStream &&
-                    linkProfile == HfxLinkProfile.NEW_LINK_NCM &&
-                    (capWord == 0x48465833 || rootTag.contains("#HFX3"))
-                negotiatedWindowCap = if (supportsLaneIsolation) 192 else 128
-                parallelPort = port.takeIf { supportsLaneIsolation && rootTag.contains("#PAR1") }
                 negotiatedCounts = conns.groupingBy { channelLinkGroup(it.iName) }.eachCount()
-                flexibleUsb = parallelPort != null && rootTag.contains("#FLEX1") &&
-                    negotiatedCounts.keys.singleOrNull()?.let(NewLinkChannelResolver::isUsbTetherInterface) == true
-                supportsRepair = flexibleUsb && rootTag.contains("#REPAIR1")
+                val caps = rootTag.split('#').drop(1).toSet()
+                val confirmed = capWord == 0x48465832 || capWord == 0x48465833
+                val adbPeer = linkProfile == HfxLinkProfile.CLASSIC_ADB && "ADB1" in caps &&
+                    offeredGroups.keys.singleOrNull() == NetInterfaceDiscoverer.USB_ADB_NAME &&
+                    negotiatedCounts.keys.singleOrNull() == NetInterfaceDiscoverer.USB_ADB_NAME
+                supportsLaneIsolation = confirmed && (linkProfile == HfxLinkProfile.NEW_LINK_NCM || adbPeer) &&
+                    (capWord == 0x48465833 || "HFX3" in caps)
+                supportsConfirmedStream = supportsLaneIsolation || (linkProfile == HfxLinkProfile.NEW_LINK_NCM && confirmed)
+                negotiatedWindowCap = if (supportsLaneIsolation) 192 else 128
+                parallelPort = port.takeIf { supportsLaneIsolation && "PAR1" in caps }
+                flexibleUsb = parallelPort != null && "FLEX1" in caps &&
+                    (adbPeer || negotiatedCounts.keys.singleOrNull()?.let(NewLinkChannelResolver::isUsbTetherInterface) == true)
+                supportsRepair = flexibleUsb && "REPAIR1" in caps
                 waitingControl.set(null)
                 checkActive?.invoke()
                 if (!timeout.cancel()) throw IOException("电脑接收端握手超时")
@@ -386,7 +394,7 @@ class HFXServerEngine(
         // Mixed links and PAR1-only receivers retain their exact original mapping.
         val lanes = if (flexibleUsb) (0 until minOf(maxOf(8, (dataSockets.size + count - 1) / count), dataSockets.size)).toList()
             else (index until dataSockets.size step count).toList()
-        val worker = HFXServerEngine(bufferAllocator, linkProfile)
+        val worker = HFXServerEngine(bufferAllocator, linkProfile, adaptiveAdb)
         worker.usbLinks = usbLinks
         if (flexibleUsb) worker.usbLaneBudget = dataSockets.size
         if (supportsRepair) worker.replaceLane = { lane, active -> repairUsbLane(index, lane, active) }
@@ -758,14 +766,14 @@ class HFXServerEngine(
         usbDrops: (() -> UsbDropSample?)? = null,
     ): Long = controlLock.withLock {
         ensureConnected()
-        if (linkProfile == HfxLinkProfile.NEW_LINK_NCM && supportsConfirmedStream &&
+        if (supportsConfirmedStream &&
             verifyInlineCrc32 && allAllocatedBuffers.size >= 8) {
             return@withLock transferConfirmed(
                 inputStream, targetVirtualPath, lastModified, validatePackResult,
                 onProgress, onDiagnostics, reconnect, checkActive, usbDrops,
             )
         }
-        if (linkProfile == HfxLinkProfile.NEW_LINK_NCM) {
+        if (linkProfile != HfxLinkProfile.CLASSIC) {
             onDiagnostics?.invoke("mode=legacy ackPeer=$supportsConfirmedStream crc=$verifyInlineCrc32")
         }
         val ct = ctChannel!!
@@ -782,7 +790,7 @@ class HFXServerEngine(
         val poolSize = allAllocatedBuffers.size.coerceAtLeast(buffers.size).coerceAtLeast(8)
         val channelNames = conns.map { it.iName }
         val scheduler: StreamScheduler = when (linkProfile) {
-            HfxLinkProfile.CLASSIC -> AdaptiveStreamScheduler(
+            HfxLinkProfile.CLASSIC, HfxLinkProfile.CLASSIC_ADB -> AdaptiveStreamScheduler(
                 channelNames = channelNames,
                 totalBufferCount = poolSize,
             )
@@ -819,7 +827,7 @@ class HFXServerEngine(
                 lastSampleBytes = sent
                 lastSpeed.set(sum)
                 onProgress(sent, sum)
-                if (linkProfile == HfxLinkProfile.NEW_LINK_NCM && onDiagnostics != null) {
+                if (linkProfile != HfxLinkProfile.CLASSIC && onDiagnostics != null) {
                     if (now - lastDiagNs >= 5_000_000_000L) {
                         lastDiagNs = now
                         val summary = scheduler.formatStatsSummary()
@@ -895,7 +903,10 @@ class HFXServerEngine(
                     val frame = arrayOf(headerBuf, headerBuf)
                     var firstFrame = true
                     while (true) {
-                        blk = scheduler.take(connIndex)
+                        // Old PCs need an EOF on every negotiated socket, including
+                        // the two standby lanes reserved for automatic ADB probing.
+                        blk = if (linkProfile == HfxLinkProfile.CLASSIC_ADB && adaptiveAdb && connIndex >= 2)
+                            ContinuousStreamBlock.END_POINT else scheduler.take(connIndex)
                         recycled = false
                         if (blk.offset < 0L) {
                             when {
@@ -1077,6 +1088,7 @@ class HFXServerEngine(
                 negotiatedCounts = negotiatedCounts,
                 configuredSocketBufferBytes = configuredSocketBufferBytes,
                 supportsLaneIsolation = supportsLaneIsolation,
+                adaptiveAdb = adaptiveAdb && usesConfirmedAdb(),
                 maxWindowBlocks = negotiatedWindowCap,
                 usbLaneBudget = usbLaneBudget,
             )
@@ -1180,6 +1192,8 @@ class HFXServerEngine(
     }
 
     private fun forceCloseLocked() {
+        supportsConfirmedStream = false
+        supportsLaneIsolation = false
         parallelPort = null
         flexibleUsb = false
         supportsRepair = false

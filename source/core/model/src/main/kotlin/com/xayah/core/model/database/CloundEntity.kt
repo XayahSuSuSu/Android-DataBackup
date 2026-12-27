@@ -41,7 +41,27 @@ data class HybridXferExtra(
     val usbParallelChannels: Int = 2,
     val socketBufferMb: Int = 4,
     val inlineCrc32: Boolean = true,
-)
+    val autoAdbParallel: Boolean? = null,
+    val packingMode: NewLinkPackingMode? = null,
+    val nativeTarPrefetchThreads: Int = 3,
+    val parallelArchives: Int = 2,
+) {
+    fun isPureAdb(): Boolean = enabledInterfaces.isNotEmpty() && enabledInterfaces.all { it == "USB_ADB" }
+
+    fun adbAccelerationAvailable(): Boolean = isPureAdb() && continuousStream && inlineCrc32
+
+    // Older profiles have no auto flag. Preserve any non-default channel count.
+    fun adbAutoPreference(): Boolean = autoAdbParallel ?: (usbParallelChannels == 2)
+
+    fun useAutoAdbParallel(): Boolean = adbAccelerationAvailable() && adbAutoPreference()
+
+    fun effectivePackingMode(): NewLinkPackingMode = packingMode ?: NewLinkPackingMode.B
+
+    fun archiveConcurrency(): Int = when {
+        !adbAccelerationAvailable() || !effectivePackingMode().parallel -> 1
+        else -> parallelArchives.coerceIn(1, 4)
+    }
+}
 
 enum class NewLinkPackingMode(val prefetch: Boolean, val parallel: Boolean) {
     A(true, false),

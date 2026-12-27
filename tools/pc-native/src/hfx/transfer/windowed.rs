@@ -785,7 +785,9 @@ impl Channels {
             if let Some(new) = new { *wire = new; }
         }
         if repairable {
-            session.slot().routes.register(&self.sockets, None)?;
+            let via_adb = session.0.adb.load(Ordering::Relaxed);
+            let adb_peer = if via_adb { Some(ct.peer_addr()?) } else { None };
+            session.slot().routes.register(&self.sockets, adb_peer)?;
         }
         // Permanently prune any lanes isolated during this archive so later
         // config uploads and archives never reuse a closed socket.

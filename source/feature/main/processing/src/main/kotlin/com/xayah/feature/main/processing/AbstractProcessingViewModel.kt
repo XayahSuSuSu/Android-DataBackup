@@ -19,7 +19,9 @@ import com.xayah.core.ui.viewmodel.BaseViewModel
 import com.xayah.core.ui.viewmodel.IndexUiEffect
 import com.xayah.core.ui.viewmodel.UiIntent
 import com.xayah.core.ui.viewmodel.UiState
+import com.xayah.core.util.withLog
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -69,35 +71,33 @@ abstract class AbstractProcessingViewModel(
 
     override suspend fun onEvent(state: IndexUiState, intent: ProcessingUiIntent) {
         when (intent) {
-            is ProcessingUiIntent.Initialize -> {
-                _taskId.value = if (uiState.value.storageType == StorageMode.Cloud) mCloudService.initialize() else mLocalService.initialize()
-            }
-
-            is ProcessingUiIntent.Process -> {
-                emitState(state.copy(state = OperationState.PROCESSING))
-                if (state.storageType == StorageMode.Cloud) {
-                    // Cloud
-                    mCloudService.preprocessing()
-                    mCloudService.processing()
-                    mCloudService.postProcessing()
-                    mCloudService.destroyService()
-                } else {
-                    // Local
-                    mLocalService.preprocessing()
-                    mLocalService.processing()
-                    mLocalService.postProcessing()
-                    mLocalService.destroyService()
+            ProcessingUiIntent.Initialize, ProcessingUiIntent.Process -> {
+                val service = if (state.storageType == StorageMode.Cloud) mCloudService else mLocalService
+                try {
+                    if (intent == ProcessingUiIntent.Initialize) {
+                        _taskId.value = service.initialize()
+                    } else {
+                        emitState(state.copy(state = OperationState.PROCESSING))
+                        service.process()
+                        emitState(state.copy(state = OperationState.DONE))
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    Result.failure<Unit>(failure).withLog()
+                    service.destroyService()
+                    emitState(state.copy(state = OperationState.ERROR))
+                    emitEffect(IndexUiEffect.ShowSnackbar(message = failure.message ?: failure.javaClass.simpleName))
                 }
-                emitState(state.copy(state = OperationState.DONE))
             }
 
             is ProcessingUiIntent.DestroyService -> {
                 if (state.storageType == StorageMode.Cloud) {
                     // Cloud
-                    mCloudService.destroyService(true)
+                    mCloudService.destroyService()
                 } else {
                     // Local
-                    mLocalService.destroyService(true)
+                    mLocalService.destroyService()
                 }
             }
 

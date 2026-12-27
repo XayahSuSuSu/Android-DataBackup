@@ -5,6 +5,8 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
@@ -32,7 +34,10 @@ internal class ArchiveScheduler(private val width: Int) {
     // apps can fill idle slots without waiting for this app's longest stream.
     suspend fun archives(backup: suspend (DataType) -> Unit) {
         if (width == 1) {
-            for (type in packageStages) backup(type)
+            for (type in packageStages) {
+                currentCoroutineContext().ensureActive()
+                backup(type)
+            }
             return
         }
         coroutineScope {
@@ -54,7 +59,10 @@ internal class ArchiveScheduler(private val width: Int) {
     // Bound the number of prepared apps (and outstanding partition jobs).
     suspend fun <T> forEachPackage(items: List<T>, action: suspend (T) -> Unit) {
         if (width == 1) {
-            for (item in items) action(item)
+            for (item in items) {
+                currentCoroutineContext().ensureActive()
+                action(item)
+            }
             return
         }
         coroutineScope {
@@ -64,6 +72,7 @@ internal class ArchiveScheduler(private val width: Int) {
             List(minOf(width, items.size)) {
                 async {
                     while (true) {
+                        currentCoroutineContext().ensureActive()
                         val index = next.getAndIncrement()
                         if (index >= items.size) break
                         action(items[index])

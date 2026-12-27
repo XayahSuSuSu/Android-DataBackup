@@ -46,6 +46,7 @@ import androidx.compose.ui.res.vectorResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xayah.core.datastore.saveScreenOffCountDown
 import com.xayah.core.model.OperationState
+import com.xayah.core.model.StorageMode
 import com.xayah.core.service.util.StreamingProgress
 import com.xayah.core.ui.component.AnimatedTextContainer
 import com.xayah.core.ui.component.BodyLargeText
@@ -181,7 +182,8 @@ fun PageProcessing(
             if (uiState.state == OperationState.PROCESSING) {
                 viewModel.launchOnIO {
                     if (dialogState.confirm(title = context.getString(R.string.prompt), text = context.getString(R.string.processing_exit_confirmation))) {
-                        BaseUtil.kill(context, "tar", "root")
+                        // Streaming backups cancel only the packers owned by this run.
+                        if (uiState.storageType == StorageMode.Local) BaseUtil.kill(context, "tar", "root")
                         viewModel.emitIntent(ProcessingUiIntent.DestroyService)
                         withMainContext {
                             navController.popBackStack()
@@ -230,11 +232,11 @@ fun PageProcessing(
                     }
                 }
 
-                Button(modifier = Modifier.fillMaxWidth(), enabled = uiState.state == OperationState.IDLE || uiState.state == OperationState.DONE, onClick = {
+                Button(modifier = Modifier.fillMaxWidth(), enabled = uiState.state in listOf(OperationState.IDLE, OperationState.DONE, OperationState.ERROR), onClick = {
                     if (uiState.state == OperationState.IDLE) viewModel.emitIntentOnIO(ProcessingUiIntent.Process)
                     else navController.popBackStack()
                 }) {
-                    AnimatedTextContainer(targetState = if (uiState.state == OperationState.DONE) stringResource(id = R.string.finish) else stringResource(id = R.string._continue)) { text ->
+                    AnimatedTextContainer(targetState = if (uiState.state == OperationState.IDLE) stringResource(id = R.string._continue) else stringResource(id = R.string.finish)) { text ->
                         Text(text = text)
                     }
                 }

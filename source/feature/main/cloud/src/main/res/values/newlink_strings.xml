@@ -44,5 +44,11 @@
     <string name="newlink_native_tar_threads">Prefetch threads per archive</string>
     <string name="newlink_aggressive_vm_guard">Enhanced VM watermark guard (opt-in)</string>
     <string name="newlink_aggressive_vm_guard_desc">If NCM drops packets and contiguous memory runs low, backup can raise its own watermark for about 42 seconds when enough RAM is available. This optional switch only reapplies a watermark lowered by the system, up to 10 times at least 30 seconds apart. Off by default.</string>
+    <string name="hybridxfer_adb_only">Use USB ADB only</string>
+    <string name="hybridxfer_adb_only_hint">Select USB_ADB alone for automatic tuning and parallel archives. Enter adb on the PC to allow switching to NCM later. adb-only locks the receiver to ADB.</string>
+    <string name="hybridxfer_adb_auto">Automatic ADB channels</string>
+    <string name="hybridxfer_adb_auto_desc">Start with two channels and adjust from 1 to 4 by confirmed throughput. Each active archive needs at least one channel. Older receivers use two channels.</string>
+    <string name="hybridxfer_adb_requirements">Enable continuous streaming and CRC32 and use an updated PC receiver.</string>
+    <string name="hybridxfer_adb_manual_desc">Choose 1–24 channels shared by archives. Start with two.</string>
 </resources>
 

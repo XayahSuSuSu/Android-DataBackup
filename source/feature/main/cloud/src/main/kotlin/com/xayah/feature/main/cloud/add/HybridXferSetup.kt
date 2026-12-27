@@ -41,6 +41,7 @@ import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xayah.core.hfx.NetInterfaceDiscoverer
 import com.xayah.core.model.database.HybridXferExtra
+import com.xayah.core.model.database.NewLinkPackingMode
 import com.xayah.core.network.util.getExtraEntity
 import com.xayah.core.ui.component.Clickable
 import com.xayah.core.ui.component.LocalSlotScope
@@ -100,6 +101,18 @@ fun PageHybridXferSetup() {
     var usbParallelChannels by rememberSaveable(uiState.cloudEntity) {
         mutableIntStateOf((savedExtra?.usbParallelChannels ?: 2).coerceIn(1, 24))
     }
+    var autoAdbParallel by rememberSaveable(uiState.cloudEntity) {
+        mutableStateOf(savedExtra?.adbAutoPreference() ?: true)
+    }
+    var packingMode by rememberSaveable(uiState.cloudEntity) {
+        mutableStateOf(savedExtra?.effectivePackingMode() ?: NewLinkPackingMode.B)
+    }
+    var nativeTarPrefetchThreads by rememberSaveable(uiState.cloudEntity) {
+        mutableIntStateOf((savedExtra?.nativeTarPrefetchThreads ?: 3).coerceIn(2, 8))
+    }
+    var parallelArchives by rememberSaveable(uiState.cloudEntity) {
+        mutableIntStateOf((savedExtra?.parallelArchives ?: 2).coerceIn(1, 4))
+    }
     val sockBufOptions = listOf(1, 2, 4, 8)
     var sockBufIndex by rememberSaveable(uiState.cloudEntity) {
         val saved = savedExtra?.socketBufferMb ?: 4
@@ -121,6 +134,8 @@ fun PageHybridXferSetup() {
         )
     }
 
+    val pureAdb = selectedInterfaces.singleOrNull() == NetInterfaceDiscoverer.USB_ADB_NAME
+    val adbAccelerationAvailable = pureAdb && continuousStream && inlineCrc32
     val allFilled = name.isNotEmpty() &&
         (port.toIntOrNull() ?: 0) in 1..65535 &&
         (maxBufferMb.toIntOrNull() ?: 0) >= 64 &&
@@ -139,6 +154,10 @@ fun PageHybridXferSetup() {
             socketBufferMb = sockBufOptions[sockBufIndex],
             localBufferCount = ramBufferMb,
             inlineCrc32 = inlineCrc32,
+            autoAdbParallel = autoAdbParallel,
+            packingMode = packingMode,
+            nativeTarPrefetchThreads = nativeTarPrefetchThreads,
+            parallelArchives = parallelArchives,
         )
     }
 
@@ -251,6 +270,20 @@ fun PageHybridXferSetup() {
                 ) {
                     Text(text = stringResource(id = R.string.hybridxfer_refresh_channels))
                 }
+                if (!pureAdb) {
+                    Text(
+                        modifier = Modifier.paddingHorizontal(SizeTokens.Level24),
+                        text = stringResource(R.string.hybridxfer_adb_only_hint),
+                        style = MaterialTheme.typography.bodySmall,
+                    )
+                    TextButton(
+                        modifier = Modifier.paddingHorizontal(SizeTokens.Level24),
+                        enabled = !uiState.isProcessing,
+                        onClick = { selectedInterfaces = setOf(NetInterfaceDiscoverer.USB_ADB_NAME) },
+                    ) {
+                        Text(stringResource(R.string.hybridxfer_adb_only))
+                    }
+                }
             }
 
             // 极速性能调优面板（用户自定义开关与滑块）
@@ -281,24 +314,48 @@ fun PageHybridXferSetup() {
                     )
                 }
 
-                // 滑块：USB ADB 并行通道数 (1~24) + USB/Wi-Fi 倍率计算提示
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .paddingHorizontal(SizeTokens.Level24)
-                ) {
-                    Text(text = "${stringResource(id = R.string.hybridxfer_usb_parallel)}: $usbParallelChannels")
+                if (adbAccelerationAvailable) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().paddingHorizontal(SizeTokens.Level24),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(stringResource(R.string.hybridxfer_adb_auto))
+                            Text(
+                                text = stringResource(R.string.hybridxfer_adb_auto_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                            )
+                        }
+                        Switch(
+                            enabled = !uiState.isProcessing,
+                            checked = autoAdbParallel,
+                            onCheckedChange = { autoAdbParallel = it },
+                        )
+                    }
+                } else if (pureAdb) {
                     Text(
-                        text = stringResource(id = R.string.hybridxfer_usb_parallel_desc),
+                        modifier = Modifier.paddingHorizontal(SizeTokens.Level24),
+                        text = stringResource(R.string.hybridxfer_adb_requirements),
                         style = MaterialTheme.typography.bodySmall,
                     )
-                    Slider(
-                        enabled = uiState.isProcessing.not(),
-                        value = usbParallelChannels.toFloat(),
-                        onValueChange = { usbParallelChannels = it.roundToInt().coerceIn(1, 24) },
-                        valueRange = 1f..24f,
-                        steps = 22,
-                    )
+                }
+                if (!adbAccelerationAvailable || !autoAdbParallel) {
+                    Column(modifier = Modifier.fillMaxWidth().paddingHorizontal(SizeTokens.Level24)) {
+                        Text(text = "${stringResource(id = R.string.hybridxfer_usb_parallel)}: $usbParallelChannels")
+                        Text(
+                            text = stringResource(
+                                if (pureAdb) R.string.hybridxfer_adb_manual_desc else R.string.hybridxfer_usb_parallel_desc
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        Slider(
+                            enabled = !uiState.isProcessing,
+                            value = usbParallelChannels.toFloat(),
+                            onValueChange = { usbParallelChannels = it.roundToInt().coerceIn(1, 24) },
+                            valueRange = 1f..24f,
+                            steps = 22,
+                        )
+                    }
                 }
 
                 // 分段：Socket 缓冲区大小 (1/2/4/8 MB)
@@ -376,6 +433,18 @@ fun PageHybridXferSetup() {
                         enabled = uiState.isProcessing.not(),
                         checked = inlineCrc32,
                         onCheckedChange = { inlineCrc32 = it },
+                    )
+                }
+                if (adbAccelerationAvailable) {
+                    HybridXferPackingOptions(
+                        enabled = !uiState.isProcessing,
+                        parallelAvailable = true,
+                        packingMode = packingMode,
+                        onModeChange = { packingMode = it },
+                        parallelArchives = parallelArchives,
+                        onArchiveCountChange = { parallelArchives = it },
+                        nativeTarPrefetchThreads = nativeTarPrefetchThreads,
+                        onPrefetchChange = { nativeTarPrefetchThreads = it },
                     )
                 }
             }

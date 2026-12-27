@@ -4,6 +4,7 @@ import java.util.concurrent.ConcurrentHashMap
 
 /** One controller per physical interface, shared by the archives of a connection. */
 internal class UsbLinks {
+    val adb = AdbLinkControl()
     private val links = ConcurrentHashMap<String, UsbLinkControl>()
     fun get(name: String): UsbLinkControl = links.getOrPut(name) { UsbLinkControl() }
 }

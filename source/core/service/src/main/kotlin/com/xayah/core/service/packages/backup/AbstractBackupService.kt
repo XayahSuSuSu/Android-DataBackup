@@ -131,8 +131,7 @@ internal abstract class AbstractBackupService : AbstractPackagesService() {
                 log { "Trying to create: $mConfigsDir." }
                 mRootService.mkdirs(mAppsDir)
                 mRootService.mkdirs(mConfigsDir)
-                val isSuccess = runCatchingOnService { onTargetDirsCreated() }
-                entity.update(progress = 1f, state = if (isSuccess) OperationState.DONE else OperationState.ERROR)
+                prepareTarget(entity) { onTargetDirsCreated() }
             }
 
             else -> {}

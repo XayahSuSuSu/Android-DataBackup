@@ -74,7 +74,8 @@ internal class ConfirmedWindow(
         var control: UsbLinkControl? = null
         var laneBudget = 0
         var share = UsbLinkControl.Share(Int.MAX_VALUE, 0L, Int.MAX_VALUE, false)
-        val activeLimit: Int get() = minOf(limit, share.lanes)
+        var adbShare: AdbLinkControl.Share? = null
+        val activeLimit: Int get() = minOf(limit, adbShare?.lanes ?: share.lanes)
         var stallCount = 0L
         val recentStallLanes = LinkedHashMap<Int, Long>()
     }
@@ -131,6 +132,8 @@ internal class ConfirmedWindow(
     private var waitPoolNs = 0L
     private var waitReadNs = 0L
     private var waitWindowNs = 0L
+    val crcNs = java.util.concurrent.atomic.AtomicLong()
+    val sendNs = java.util.concurrent.atomic.AtomicLong()
     // All lanes share one send window. Overlapping waits count once.
     private var windowBlockedSince: Long? = null
     @Volatile var produced = 0L
@@ -152,7 +155,10 @@ internal class ConfirmedWindow(
         // StreamBlockReader only returns a short block at EOF. Publish both
         // facts under the same lock, before a fast peer can acknowledge it.
         if (size < FileBlock.BLOCK_SIZE) finished = true
-        if (running) changed.signalAll()
+        if (running) {
+            groups.singleOrNull()?.adbShare?.let { if (it.lanes == 0) usbLinks.adb.activate(it, clock()) }
+            changed.signalAll()
+        }
     }
 
     fun finish() = lock.withLock {
@@ -169,6 +175,7 @@ internal class ConfirmedWindow(
         negotiatedCounts: Map<String, Int> = emptyMap(),
         usbLaneBudget: Int = 0,
         repairable: Boolean = false,
+        adaptiveAdb: Boolean = false,
     ) = lock.withLock {
         if (prefix < confirmed || prefix > highWater || prefix % BLOCK != 0L) {
             throw StreamProtocolError("电脑续传位置无效，已停止写入")
@@ -185,7 +192,7 @@ internal class ConfirmedWindow(
         if (window < minOf(64, ceiling)) {
             window = minOf(64, ceiling)
         }
-        groups.forEach { it.control?.leave(it, clock()) }
+        leaveLinks()
         val byName = linkedMapOf<String, Group>()
         lanes = names.mapIndexed { idx, name ->
             val base = channelLinkGroup(name)
@@ -203,6 +210,12 @@ internal class ConfirmedWindow(
             it.minKeep = if (!it.priority && groups.any { g -> g.priority }) 0
                 else minOf(original, maxOf(2, (original + 1) / 2))
             it.limit = minOf(it.count, if (it.priority) 6 else 3)
+            if (groups.size == 1 && it.name == NetInterfaceDiscoverer.USB_ADB_NAME &&
+                (adaptiveAdb || usbLaneBudget > 0)) {
+                it.laneBudget = usbLaneBudget.takeIf { budget -> budget > 0 } ?: original
+                it.limit = it.count
+                it.adbShare = usbLinks.adb.join(now, adaptiveAdb, it.laneBudget, it.count)
+            }
             if (it.usb) {
                 val link = usbLinks.get(it.name)
                 it.control = link
@@ -241,6 +254,7 @@ internal class ConfirmedWindow(
             check(frame.offset + frame.size <= prefix)
             if (now != null && frame.lane >= 0) {
                 val group = lanes[frame.lane].group
+                if (group.adbShare != null) usbLinks.adb.acknowledge(frame.size, now)
                 // A cumulative ACK credits this frame exactly once. After a
                 // replay we still know the interface on a USB-only link, but
                 // neither the winning socket nor a reliable RTT.
@@ -613,6 +627,11 @@ internal class ConfirmedWindow(
             }
         }
         for (group in groups) {
+            group.adbShare?.let { share ->
+                usbLinks.adb.update(share, now, produced > confirmed,
+                    unsent.isNotEmpty() || dispatched - confirmed >= 2 * BLOCK,
+                    dispatched > confirmed && now - lastAck >= 1_000 * MS)
+            }
             val link = group.control ?: continue
             // A slow packer or a quiet connection is not a transport stall.
             val stalled = now - lastAck >= 800 * MS && dispatched > confirmed && lanes.any {
@@ -736,6 +755,9 @@ internal class ConfirmedWindow(
             val drops = if (it.usb) ",dropSrc=${it.dropSource},txDrops=${it.observedDrops}" else ""
             "${it.name}(act=${it.busy}/${it.activeLimit}/${it.aliveCount}/${it.count},minKeep=${it.minKeep},wireMiBs=${it.rate / BLOCK},rtt=${it.ackEwmaMs}ms,paceUs=$paceUs,paceMiBs=${it.paceRate},ackRefMiBs=${it.recentAckRate}$drops,stalls=${it.stallCount},drain=${it.share.draining},cut=${it.lastCutReason})"
         }
+        val adbStats = if (groups.any { it.adbShare != null }) {
+            " ${usbLinks.adb.summary()} crcWorkerMs=${crcNs.getAndSet(0L) / MS} sendWorkerMs=${sendNs.getAndSet(0L) / MS}"
+        } else ""
         String.format(
             Locale.US,
             "prodMiBs=%.1f waitPoolMs=%d waitReadMs=%d waitWinMs=%d ackMiB=%d pending=%d windowMiB=%d/%d gapOff=%d gapLane=%s gapMs=%d oldest=%s writeMs=%d intMaxWriteMs=%d retry=%d(+%d) recovered=%d laneDrops=%d dropCuts=%d %s",
@@ -758,13 +780,20 @@ internal class ConfirmedWindow(
             rescued,
             laneDrops,
             dropCuts,
-            groupsText,
+            groupsText + adbStats,
         )
+    }
+
+    private fun leaveLinks() {
+        groups.forEach { group ->
+            group.control?.leave(group, clock())
+            group.adbShare?.let { usbLinks.adb.leave(it, clock()) }
+        }
     }
 
     fun stop() = lock.withLock {
         finishWindowWait(clock())
-        groups.forEach { it.control?.leave(it, clock()) }
+        leaveLinks()
         running = false
         changed.signalAll()
     }

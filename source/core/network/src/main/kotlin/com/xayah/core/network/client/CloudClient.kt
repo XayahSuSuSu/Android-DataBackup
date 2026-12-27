@@ -56,7 +56,8 @@ fun CloudEntity.getCloud() = when (this.type) {
 
     CloudType.HYBRID_XFER -> {
         val extra = getExtraEntity<HybridXferExtra>() ?: HybridXferExtra()
-        HybridXferClientImpl(this, extra)
+        if (extra.adbAccelerationAvailable()) HybridXferNewLinkClientImpl(this, extra)
+        else HybridXferClientImpl(this, extra)
     }
 
     CloudType.HYBRID_XFER_NCM -> {

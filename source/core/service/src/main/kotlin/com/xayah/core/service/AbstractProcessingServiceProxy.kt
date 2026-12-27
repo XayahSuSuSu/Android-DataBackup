@@ -16,6 +16,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 abstract class AbstractProcessingServiceProxy {
+    private val run = ProcessingRun()
     private var mBinder: IBinder? = null
     @Volatile private var mService: AbstractProcessingService? = null
     private var mConnection: ServiceConnection? = null
@@ -72,8 +73,7 @@ abstract class AbstractProcessingServiceProxy {
     /**
      * Destroy the service.
      */
-    fun destroyService(clearNotification: Boolean = false) {
-        if (clearNotification) NotificationUtil.cancel(context)
+    private fun unbind() {
         if (mConnection != null)
             context.unbindService(mConnection!!)
         mService?.stopSelf()
@@ -86,7 +86,7 @@ abstract class AbstractProcessingServiceProxy {
         if (mService == null) {
             bindService()
         } else if (mBinder!!.isBinderAlive.not()) {
-            destroyService()
+            unbind()
             bindService()
         } else {
             mService!!
@@ -99,17 +99,31 @@ abstract class AbstractProcessingServiceProxy {
             return getService().also { service = it }.block()
         } catch (failure: Throwable) {
             withContext(NonCancellable + Dispatchers.IO) {
-                runCatching { service?.disconnectClient() }.onFailure { failure.addSuppressed(it) }
+                runCatching { service?.abortProcessing() }.onFailure { failure.addSuppressed(it) }
             }
             throw failure
         }
     }
 
-    suspend fun initialize() = runPhase { initialize() }
+    suspend fun initialize() = run.execute(initialize = true) { runPhase { initialize() } }
 
-    suspend fun preprocessing() = runPhase { preprocessing() }
+    suspend fun process() = run.execute {
+        try {
+            runPhase {
+                initialize()
+                preprocessing()
+                processing()
+                postProcessing()
+            }
+        } finally {
+            withContext(NonCancellable + Dispatchers.Main) { unbind() }
+        }
+    }
 
-    suspend fun processing() = runPhase { processing() }
-
-    suspend fun postProcessing() = runPhase { postProcessing() }
+    suspend fun destroyService() = run.stop {
+        withMainContext {
+            unbind()
+            NotificationUtil.cancel(context)
+        }
+    }
 }

@@ -225,7 +225,7 @@ fn work(
     // Keep the selected spelling, not the canonical Windows extended path.
     let _ = tx.send(Event::RootReady(settings.root));
     if let Some(usb) = &target.usb {
-        if usb.auto && s.0.secondary.get().is_none() {
+        if usb.mode == AdbMode::Auto && s.0.secondary.get().is_none() {
             let _ = s.0.auto_device.set((usb.serial.clone(), settings.port));
             if !settings.browsing {
                 spawn_usb_route_guard(usb.serial.clone(), s.clone());
@@ -362,17 +362,34 @@ fn spawn_usb_route_guard(serial: String, session: Session) {
 struct Forward {
     serial: String,
     port: u16,
-    auto: bool,
+    mode: AdbMode,
 }
 struct Target {
     addr: SocketAddr,
     usb: Option<Forward>,
 }
 
-fn adb(serial: &str, args: &[&str], session: Option<&Session>) -> Result<String> {
-    ensure!(!session.is_some_and(Session::stopped), "连接已停止");
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AdbMode {
+    Auto,
+    Only,
+    Burst,
+}
+
+fn adb_command(mode: AdbMode) -> Command {
     let mut cmd = Command::new("adb.exe");
     cmd.creation_flags(CREATE_NO_WINDOW);
+    // Only a newly launched ADB server can inherit this request. Never
+    // restart an existing server or change the environment of other tools.
+    if mode == AdbMode::Burst {
+        cmd.env("ADB_BURST_MODE", "1");
+    }
+    cmd
+}
+
+fn adb(mode: AdbMode, serial: &str, args: &[&str], session: Option<&Session>) -> Result<String> {
+    ensure!(!session.is_some_and(Session::stopped), "连接已停止");
+    let mut cmd = adb_command(mode);
     if !serial.is_empty() {
         cmd.args(["-s", serial]);
     }
@@ -438,22 +455,43 @@ fn active_ipv4(serial: &str, session: &Session) -> Result<String> {
     Ok(String::from_utf8(output.stdout)?)
 }
 
-fn adb_mode(input: &str) -> Result<(bool, Option<&str>)> {
+fn adb_mode(input: &str) -> Result<(AdbMode, Option<&str>)> {
     let (mode, serial) = input
         .split_once(':')
         .map_or((input, None), |(mode, s)| (mode, Some(s)));
-    let auto = if mode.eq_ignore_ascii_case("adb") {
-        true
+    let mode = if mode.eq_ignore_ascii_case("adb") {
+        AdbMode::Auto
     } else if mode.eq_ignore_ascii_case("adb-only") {
-        false
+        AdbMode::Only
+    } else if mode.eq_ignore_ascii_case("adb-burst") {
+        AdbMode::Burst
     } else {
-        bail!("请输入手机 IP、adb、adb-only 或 adb:设备序列号");
+        bail!("请输入手机 IP、adb、adb-only 或 adb-burst，可在 ADB 模式后加 :设备序列号");
     };
     ensure!(
         !serial.is_some_and(|s| s.trim().is_empty()),
         "请填写 ADB 设备序列号"
     );
-    Ok((auto, serial))
+    Ok((mode, serial))
+}
+
+// 'features' is filtered by the client. The already running server may
+// have started without Burst, so check its own capabilities separately.
+fn burst_status(mut query: impl FnMut(&str) -> Result<String>) -> &'static str {
+    let supports = |raw: &str| {
+        raw.split([',', ' ', '\t', '\r', '\n']).any(|s| s == "delayed_ack")
+    };
+    let Ok(host) = query("host-features") else {
+        return "无法查询 ADB 服务的 Burst 状态，保留当前连接";
+    };
+    if !supports(&host) {
+        return "当前 ADB 服务未启用或不支持 Burst，继续使用普通 ADB";
+    }
+    match query("features") {
+        Ok(features) if supports(&features) => "ADB 服务和所选设备已支持 Burst（delayed_ack）",
+        Ok(_) => "所选设备与 ADB 客户端未共同支持 Burst，继续使用普通 ADB",
+        Err(_) => "无法确认所选设备的 Burst 状态，保留当前连接",
+    }
 }
 
 impl Target {
@@ -466,16 +504,16 @@ impl Target {
                 usb: None,
             });
         }
-        let (auto, serial) = adb_mode(input)?;
+        let (mode, serial) = adb_mode(input)?;
         let serial = match serial {
-            None => adb("", &["get-serialno"], Some(session))?,
+            None => adb(mode, "", &["get-serialno"], Some(session))?,
             Some(serial) => serial.to_string(),
         };
         ensure!(
             !serial.is_empty() && serial != "unknown",
             "没有已授权的 ADB 设备"
         );
-        match Self::forward(&serial, port, auto, session) {
+        match Self::forward(&serial, port, mode, session) {
             Ok(target) => Ok(target),
             // The handset may switch USB profiles between get-serialno and
             // the first forward. If we already know its identity, keep it.
@@ -489,7 +527,7 @@ impl Target {
             {
                 Err(err)
             }
-            Err(_) => Self::wait_for_forward(serial, port, auto, session),
+            Err(_) => Self::wait_for_forward(serial, port, mode, session),
         }
     }
 
@@ -498,17 +536,17 @@ impl Target {
         // Never re-resolve bare "adb" to a different connected handset.
         let usb = self.usb.context("此连接不使用 ADB")?;
         let serial = usb.serial.clone();
-        let auto = usb.auto;
+        let mode = usb.mode;
         drop(usb);
-        Self::wait_for_forward(serial, port, auto, session)
+        Self::wait_for_forward(serial, port, mode, session)
     }
 
-    fn wait_for_forward(serial: String, port: u16, auto: bool, session: &Session) -> Result<Self> {
+    fn wait_for_forward(serial: String, port: u16, mode: AdbMode, session: &Session) -> Result<Self> {
         session.status("USB 正在重连，等待原设备的 ADB 恢复…");
         session.diagnostic("link state=reconnecting");
         loop {
             ensure!(!session.stopped(), "连接已停止");
-            if let Ok(target) = Self::forward(&serial, port, auto, session) {
+            if let Ok(target) = Self::forward(&serial, port, mode, session) {
                 if session.0.auto_device.get().is_some() {
                     spawn_usb_route_guard(serial, session.clone());
                 }
@@ -520,8 +558,9 @@ impl Target {
         }
     }
 
-    fn forward(serial: &str, port: u16, auto: bool, session: &Session) -> Result<Self> {
+    fn forward(serial: &str, port: u16, mode: AdbMode, session: &Session) -> Result<Self> {
         let local: u16 = adb(
+            mode,
             serial,
             &["forward", "tcp:0", &format!("tcp:{port}")],
             Some(session),
@@ -529,12 +568,15 @@ impl Target {
         .parse()
         .context("无法取得 ADB 转发端口")?;
         ensure!(local != 0, "ADB 返回了无效的转发端口");
+        if mode == AdbMode::Burst {
+            session.status(burst_status(|name| adb(mode, serial, &[name], Some(session))));
+        }
         Ok(Self {
             addr: ([127, 0, 0, 1], local).into(),
             usb: Some(Forward {
                 serial: serial.to_owned(),
                 port: local,
-                auto,
+                mode,
             }),
         })
     }
@@ -543,6 +585,7 @@ impl Target {
 impl Drop for Forward {
     fn drop(&mut self) {
         let _ = adb(
+            self.mode,
             &self.serial,
             &["forward", "--remove", &format!("tcp:{}", self.port)],
             None,

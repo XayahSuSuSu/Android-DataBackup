@@ -65,6 +65,27 @@ internal class UsbTetherTuning(
             return true
         }
 
+        fun isOwned(): Boolean = original != null
+
+        // Start a bounded recovery pulse from our own guard value or after an
+        // OEM daemon lowered it below target. Never claim a pre-existing system
+        // baseline (original == null) or override a higher external setting.
+        fun pulseTo(peak: Int): Boolean {
+            if (original == null) return false
+            val current = read() ?: return false
+            if (current > target) {
+                externalModified = true
+                return false
+            }
+            if (current != owned) {
+                original = current
+            }
+            if (runCatching { file.writeText(peak.toString()) }.isFailure) return false
+            owned = peak
+            externalModified = false
+            return true
+        }
+
         fun restore(): Boolean {
             val value = original ?: return true
             val current = read() ?: return false
@@ -119,20 +140,33 @@ internal class UsbTetherTuning(
         lastProbeMs = now
         val blocks = UsbTetherDiagnostics.normal32k(File(root, "proc/pagetypeinfo"))
         normal32k = blocks
-        if (blocks == null || blocks >= 128 || recoveryTimer != null || recoveryCount >= 10 ||
-            lastRecoveryMs?.let { now - it < 90_000 } == true ||
-            !UsbTetherDiagnostics.enoughHeadroom(File(root, "proc/meminfo"))) return blocks
-        val timer = Timer("HFX_NcmRecovery", true)
-        if (!watermark.moveOwned(200, 450)) {
-            timer.cancel()
+        if (blocks == null || blocks >= 128 || recoveryTimer != null) return blocks
+        val canPulse = recoveryCount < 10 &&
+            lastRecoveryMs?.let { now - it < 90_000 } != true &&
+            UsbTetherDiagnostics.enoughHeadroom(File(root, "proc/meminfo"))
+        if (canPulse) {
+            val timer = Timer("HFX_NcmRecovery", true)
+            if (!watermark.pulseTo(450)) {
+                timer.cancel()
+                return blocks
+            }
+            recoveryTimer = timer
+            lastRecoveryMs = now
+            compactPending = true
+            recoveryCount++
+            timer.schedule(5_000L) { onRecoveryTimer(timer, 5_000L) }
+            timer.schedule(42_000L) { onRecoveryTimer(timer, 42_000L) }
             return blocks
         }
-        recoveryTimer = timer
-        lastRecoveryMs = now
-        compactPending = true
-        recoveryCount++
-        timer.schedule(5_000L) { onRecoveryTimer(timer, 5_000L) }
-        timer.schedule(42_000L) { onRecoveryTimer(timer, 42_000L) }
+        if (watermark.isOwned()) {
+            val curWm = watermark.checkExternal()
+            if (curWm != null && curWm < 200 && reapplyCount < 10 && now - lastReapplyMs >= 15_000L) {
+                if (watermark.raise()) {
+                    reapplyCount++
+                    lastReapplyMs = now
+                }
+            }
+        }
         return blocks
     }
 

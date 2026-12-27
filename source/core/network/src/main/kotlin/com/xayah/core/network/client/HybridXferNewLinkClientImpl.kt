@@ -11,6 +11,7 @@ import com.xayah.core.hfx.NewLinkChannelResolver
 import com.xayah.core.hfx.UsbDropSample
 import com.xayah.core.model.CompressionType
 import com.xayah.core.model.database.CloudEntity
+import com.xayah.core.model.database.HybridXferExtra
 import com.xayah.core.model.database.HybridXferNewLinkExtra
 import com.xayah.core.network.R
 import com.xayah.core.network.util.getExtraEntity
@@ -54,10 +55,30 @@ private class NewLinkBufferAllocator : BufferAllocator {
     }
 }
 
-class HybridXferNewLinkClientImpl(
+/** Shared confirmed-stream lifecycle. ADB never enters tether discovery or changes USB mode. */
+class HybridXferNewLinkClientImpl private constructor(
     private val entity: CloudEntity,
     private val extra: HybridXferNewLinkExtra,
+    private val adb: HybridXferExtra?,
 ) : StreamingCloudClient {
+    constructor(entity: CloudEntity, extra: HybridXferNewLinkExtra) : this(entity, extra, null)
+
+    internal constructor(entity: CloudEntity, adb: HybridXferExtra) : this(
+        entity,
+        HybridXferNewLinkExtra(
+            port = adb.port, maxBufferMb = adb.maxBufferMb, chunkSizeMb = adb.chunkSizeMb,
+            localBufferCount = adb.localBufferCount, remoteBufferCount = adb.remoteBufferCount,
+            connectTimeoutSec = adb.connectTimeoutSec, socketBufferMb = adb.socketBufferMb,
+            continuousStream = adb.continuousStream, inlineCrc32 = adb.inlineCrc32,
+            archiveMode = HybridXferNewLinkExtra.ARCHIVE_MODE_FOLLOW_GLOBAL,
+            packingMode = adb.effectivePackingMode(), parallelArchives = adb.parallelArchives,
+            nativeTarPrefetchThreads = adb.nativeTarPrefetchThreads,
+            disableAutoUsbTether = true, includeWifiAggregation = false,
+        ),
+        adb,
+    ) {
+        require(adb.adbAccelerationAvailable())
+    }
 
     private val lifecycle = Any()
     @Volatile private var engine: HFXServerEngine? = null
@@ -120,13 +141,14 @@ class HybridXferNewLinkClientImpl(
         runCatching {
             Dispatchers.IO.asExecutor().execute {
                 try {
-                    val line = if (sample) {
+                    val line = if (sample && adb == null) {
                         val snapshot = runCatching { RemoteRootService.current()?.usbTetherDiagnostics() }.getOrNull()
                         "$message ${snapshot ?: "kernelStats=na"}"
                     } else message
                     runCatching {
-                        android.util.Log.i("HFXNewLink", line)
-                        LogUtil.log { "HFXNewLinkStats" to line }
+                        val tag = if (adb != null) "HFXAdb" else "HFXNewLink"
+                        android.util.Log.i(tag, line)
+                        LogUtil.log { "${tag}Stats" to line }
                     }
                 } finally {
                     if (sample) diagnosticsBusy.set(false)
@@ -137,7 +159,7 @@ class HybridXferNewLinkClientImpl(
 
     private fun log(msg: () -> String): String = run {
         val message = msg()
-        LogUtil.log { "HybridXferNewLinkClientImpl" to message }
+        LogUtil.log { (if (adb != null) "HFXAdb" else "HybridXferNewLinkClientImpl") to message }
         message
     }
 
@@ -187,7 +209,7 @@ class HybridXferNewLinkClientImpl(
         check(!streamRunning && !disconnectRequested)
         val current = requireEngine()
         val singleRepair = extra.continuousStream && extra.inlineCrc32 && current.canRepairUsbWorker()
-        val count = current.prepareArchiveWorkers(extra.archiveConcurrency(), singleRepair)
+        val count = current.prepareArchiveWorkers(adb?.archiveConcurrency() ?: extra.archiveConcurrency(), singleRepair)
         if (count > 1 || singleRepair) archivePool = ArchivePool(count)
         log { "Packing mode=${extra.effectivePackingMode()} requested=${extra.parallelArchives} concurrent=$count prefetchPerArchive=${if (enableNativeFastTar) nativeTarPrefetchThreads else 0}" }
         count
@@ -279,6 +301,7 @@ class HybridXferNewLinkClientImpl(
         metadataOnly: Boolean = false,
     ): HFXServerEngine {
         checkActive?.invoke()
+        if (adb != null) return openAdbConnection(adb, deferBuffers, checkActive, metadataOnly)
         var discovered = NetInterfaceDiscoverer.discoverAll()
         var tether = NewLinkChannelResolver.detectUsbTether(discovered)
         if (!tether.active && !extra.disableAutoUsbTether) {
@@ -389,6 +412,41 @@ class HybridXferNewLinkClientImpl(
             // Only the unhanded candidate belongs to this call. During a
             // reconnect the old engine still owns its native replay buffers.
             runCatching { newEngine.forceClose() }
+            throw e
+        }
+    }
+
+    private fun openAdbConnection(
+        settings: HybridXferExtra,
+        deferBuffers: Boolean,
+        checkActive: (() -> Unit)?,
+        metadataOnly: Boolean,
+    ): HFXServerEngine {
+        val auto = settings.useAutoAdbParallel()
+        val lanes = if (auto) 4 else settings.usbParallelChannels.coerceIn(1, 24)
+        val links = NetInterfaceDiscoverer.resolveEnabled(settings.enabledInterfaces, lanes)
+        val candidate = HFXServerEngine(NewLinkBufferAllocator(), HfxLinkProfile.CLASSIC_ADB, auto)
+        try {
+            candidate.startAndWaitClient(
+                port = settings.port, interfaces = links,
+                localBufferCount = if (metadataOnly) HFXServerEngine.METADATA_BLOCKS else settings.localBufferCount.coerceIn(32, 1024),
+                remoteBufferCount = settings.remoteBufferCount.coerceIn(128, 1024),
+                timeoutMs = settings.connectTimeoutSec.coerceAtLeast(5) * 1000L,
+                socketBufferMb = settings.socketBufferMb.coerceIn(1, 16),
+                deferBuffers = deferBuffers, checkActive = checkActive,
+            )
+            if ((deferBuffers || metadataOnly) && !candidate.usesConfirmedAdb()) {
+                throw IOException("重连的电脑端不支持 ADB 确认流，已阻止不安全的续传")
+            }
+            checkActive?.invoke()
+            log { "ADB port=${settings.port} auto=$auto hfx3=${candidate.usesConfirmedAdb()} channels=${candidate.negotiatedChannels()}" }
+            synchronized(lifecycle) {
+                if (disconnectRequested) throw CancellationException("ADB disconnected")
+                engine = candidate
+            }
+            return candidate
+        } catch (e: Throwable) {
+            candidate.forceClose()
             throw e
         }
     }
@@ -566,7 +624,8 @@ class HybridXferNewLinkClientImpl(
     }
 
     override suspend fun setRemote(context: Context, onSet: suspend (remote: String, extra: String) -> Unit) {
-        val currentExtra = entity.getExtraEntity<HybridXferNewLinkExtra>() ?: extra
+        // Never serialize the internal session options into a Classic account.
+        val currentExtra = adb ?: entity.getExtraEntity<HybridXferNewLinkExtra>() ?: extra
         connect()
         try {
             val prefix = "${context.getString(R.string.cloud)}:"
@@ -664,7 +723,7 @@ class HybridXferNewLinkClientImpl(
                     onDiagnostics = { diagnostics("$it slot=${slot + 1}") },
                     reconnect = { pool.open(slot, resume = true, active) },
                     checkActive = active,
-                    usbDrops = ::usbSample,
+                    usbDrops = if (adb == null) ::usbSample else null,
                 )
             } finally {
                 if (slot != null) {
@@ -701,7 +760,7 @@ class HybridXferNewLinkClientImpl(
                     openConnection(deferBuffers = true, checkActive = active)
                 },
                 checkActive = active,
-                usbDrops = ::usbSample,
+                usbDrops = if (adb == null) ::usbSample else null,
             )
         } finally {
             // All engine-owned stream work has finished or failed. The next

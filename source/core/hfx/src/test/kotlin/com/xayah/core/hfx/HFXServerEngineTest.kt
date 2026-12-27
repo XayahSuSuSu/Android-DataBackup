@@ -72,9 +72,20 @@ class HFXServerEngineTest {
     }
 
     @Test(timeout = 8000)
-    fun oldHfx3PeerDoesNotReceiveWorkerCommands() {
+    fun oldHfx3PeerDoesNotReceiveWorkerCommands() =
+        checkLegacyPeer(HfxLinkProfile.NEW_LINK_NCM, "/#HFX3")
+
+    @Test(timeout = 8000)
+    fun classicNeedsExactAdbCapabilityBeforeOpeningWorkers() =
+        checkLegacyPeer(HfxLinkProfile.CLASSIC_ADB, "/#HFX3#PAR1#FLEX1#REPAIR1#ADB10")
+
+    @Test(timeout = 8000)
+    fun classicNeedsHfx3BeforeSwitchingToConfirmedAdb() =
+        checkLegacyPeer(HfxLinkProfile.CLASSIC_ADB, "/#PAR1#FLEX1#REPAIR1#ADB1")
+
+    private fun checkLegacyPeer(profile: HfxLinkProfile, capabilities: String) {
         val port = ServerSocket(0).use { it.localPort }
-        val engine = HFXServerEngine(linkProfile = HfxLinkProfile.NEW_LINK_NCM)
+        val engine = HFXServerEngine(linkProfile = profile)
         val peer = FutureTask {
             val control = (1..100).firstNotNullOf {
                 runCatching { Socket("127.0.0.1", port) }.getOrElse { Thread.sleep(10); null }
@@ -104,7 +115,7 @@ class HFXServerEngineTest {
                     output.writeBoolean(true)
                     assertTrue(input.readBoolean())
                     output.writeInt(0x48465832)
-                    output.writeUTF("/#HFX3")
+                    output.writeUTF(capabilities)
                     assertEquals(ControllerIdentifiers.DETACH, input.readShort())
                     output.writeBoolean(true)
                 } finally {
@@ -116,6 +127,7 @@ class HFXServerEngineTest {
         try {
             val links = NetInterfaceDiscoverer.resolveEnabled(listOf(NetInterfaceDiscoverer.USB_ADB_NAME), 2)
             engine.startAndWaitClient(port, links, localBufferCount = 32, timeoutMs = 3000)
+            assertFalse(engine.usesConfirmedAdb())
             assertEquals(1, engine.prepareArchiveWorkers(2))
             engine.detach()
             peer.get(3, TimeUnit.SECONDS)

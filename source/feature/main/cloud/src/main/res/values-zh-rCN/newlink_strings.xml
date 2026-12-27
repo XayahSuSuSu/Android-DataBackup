@@ -44,5 +44,11 @@
     <string name="newlink_native_tar_threads">每个归档的预读线程数</string>
     <string name="newlink_aggressive_vm_guard">增强水位保护（可选）</string>
     <string name="newlink_aggressive_vm_guard_desc">NCM 丢包且连续内存不足时，备份会在可用内存充足时临时提高自身设置的水位，约 42 秒后回落。此开关仅控制系统调低水位后是否重新设置，默认关闭。开启后最多补写 10 次，间隔至少 30 秒。</string>
+    <string name="hybridxfer_adb_only">仅使用 USB ADB</string>
+    <string name="hybridxfer_adb_only_hint">只勾选 USB_ADB 可启用自动并发和并行归档。电脑地址填 adb，之后可跟随手机切换到 NCM。adb-only 会锁定 ADB。</string>
+    <string name="hybridxfer_adb_auto">自动调整 ADB 并发</string>
+    <string name="hybridxfer_adb_auto_desc">从 2 路开始，按电脑实际确认的速度调节 1～4 路。并行归档共享通道，每个活动归档至少使用 1 路。旧接收端回退到普通双路。</string>
+    <string name="hybridxfer_adb_requirements">请开启连续流和 CRC32 校验，并使用新版电脑接收端。</string>
+    <string name="hybridxfer_adb_manual_desc">手动设置 1～24 路。建议先试 2 路，多个归档共享通道。</string>
 </resources>
 

@@ -3,12 +3,17 @@ use std::{env, net::TcpListener, thread, time::Instant};
 
 #[test]
 fn adb_defaults_to_discovery_and_only_mode_preserves_the_selected_serial() -> Result<()> {
-    assert_eq!(crate::adb_mode("adb")?, (true, None));
-    assert_eq!(crate::adb_mode("adb:ABC123")?, (true, Some("ABC123")));
-    assert_eq!(crate::adb_mode("adb-only")?, (false, None));
+    use crate::AdbMode::{Auto, Burst, Only};
+    assert_eq!(crate::adb_mode("adb")?, (Auto, None));
+    assert_eq!(crate::adb_mode("adb:ABC123")?, (Auto, Some("ABC123")));
+    assert_eq!(crate::adb_mode("adb-only")?, (Only, None));
+    assert_eq!(crate::adb_mode("adb-burst:phone")?, (Burst, Some("phone")));
+    assert!(crate::adb_mode("adb-burst:").is_err());
+    assert!(crate::burst_status(|_| Ok("shell_v2,delayed_ack\n".into())).contains("已支持"));
+    assert!(crate::burst_status(|_| Ok("no_delayed_ack".into())).contains("普通 ADB"));
     assert_eq!(
         crate::adb_mode("adb-only:192.0.2.8:5555")?,
-        (false, Some("192.0.2.8:5555"))
+        (Only, Some("192.0.2.8:5555"))
     );
     assert!(crate::adb_mode("adb:").is_err());
     assert!(crate::adb_mode("adb-only+192.0.2.8").is_err());
@@ -23,6 +28,34 @@ fn connected_phone_wifi_address() -> Result<()> {
     ensure!(!serial.trim().is_empty(), "ADB device serial is required");
     let session = Session::default();
     assert_eq!(device_wifi(&serial, &session), Some(expected));
+    Ok(())
+}
+
+#[test]
+fn adb_then_ncm_rediscovers_delayed_address_on_the_same_session() -> Result<()> {
+    let session = Session::default();
+    let peer: SocketAddr = "127.0.0.1:34567".parse()?;
+    let direct: SocketAddr = "192.0.2.8:5740".parse()?;
+    let adb = vec![("USB_ADB_1".to_string(), peer.ip())];
+    let only_adb = || -> Result<String> { panic!("pure ADB should not wait for discovery") };
+    assert!(discover_lans(&session, &adb, 5740, only_adb)?.is_empty());
+    let mut offers = vec![("ncm0".into(), direct.ip()), ("ncm0_2".into(), direct.ip())];
+    offers.extend(adb.clone());
+    let mut attempts = 0;
+    let found = discover_lans(&session, &offers, 5740, || {
+        attempts += 1;
+        match attempts {
+            1 => bail!("USB re-enumerating"),
+            2 => Ok("3: ncm0 inet 192.0.2.9/24 scope global ncm0".into()),
+            _ => Ok("3: ncm0 inet 192.0.2.8/24 scope global ncm0".into()),
+        }
+    })?;
+    assert_eq!(attempts, 3);
+    assert_eq!(found, vec![("ncm0".to_string(), direct)]);
+    let approved = vec![(Some(found[0].0.clone()), found[0].1)];
+    let plan = plan_endpoints(&offers, peer, true, &approved, true);
+    assert_eq!(&plan[..2], &[Some(direct), Some(direct)]);
+    assert!(discover_lans(&session, &adb, 5740, only_adb)?.is_empty());
     Ok(())
 }
 
@@ -246,7 +279,16 @@ fn jvm_peer() -> Result<()> {
             Err(err) => return Err(err.into()),
         }
     };
-    run(ct, &root, &Session::default())
+    let session = Session::default();
+    let adb_only = env::var_os("HFX_TEST_ADB").is_some();
+    session.0.adb.store(adb_only, Ordering::Relaxed);
+    run(ct, &root, &session)?;
+    if adb_only {
+        let [adb, direct] = session.0.routes.samples();
+        assert!(adb.bytes > 0, "test did not transfer ADB data");
+        assert_eq!(direct.bytes, 0, "ADB worker changed route after repair");
+    }
+    Ok(())
 }
 
 /// Opt-in peer for a synthetic phone stream. Never reuse a user backup root,
@@ -453,7 +495,12 @@ fn exercise_repair(fault: RepairFault) -> Result<()> {
     assert_eq!(replacement.field::<16>()?, [73; 16]);
     let payload = vec![73; BLOCK];
     block(&mut replacement, 0, &payload, crc32fast::hash(&payload))?;
-    assert_eq!(control.field::<1>().context("old reader did not yield to repair")?, [2]);
+    assert_eq!(
+        control
+            .field::<1>()
+            .context("old reader did not yield to repair")?,
+        [2]
+    );
     assert_eq!(control.long()?, BLOCK as u64);
 
     // A failed sibling or lost control must release the worker even with
@@ -469,7 +516,10 @@ fn exercise_repair(fault: RepairFault) -> Result<()> {
     }
     let deadline = Instant::now() + Duration::from_secs(2);
     while !session.0.transfers[1].sockets.lock().unwrap().is_empty() {
-        ensure!(Instant::now() < deadline, "blocked replacement prevented worker exit");
+        ensure!(
+            Instant::now() < deadline,
+            "blocked replacement prevented worker exit"
+        );
         thread::sleep(Duration::from_millis(10));
     }
     meta.set_read_timeout(Some(Duration::from_secs(2)))?;
@@ -493,7 +543,9 @@ fn exercise_repair(fault: RepairFault) -> Result<()> {
         assert!(!root.0.join("payload.bin").exists());
     }
     meta.write_all(&6u16.to_be_bytes())?;
-    assert!(meta.flag().context("replacement read blocked archive shutdown")?);
+    assert!(meta
+        .flag()
+        .context("replacement read blocked archive shutdown")?);
     worker.join().unwrap()?;
     assert!(!session.has_resume());
     Ok(())

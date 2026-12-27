@@ -76,6 +76,60 @@ class UsbTetherTuningTest {
     }
 
     @Test
+    fun ncmRecoveryReclaimsAfterOemLowersWatermarkAndRestoresOemBaseline() {
+        var now = 0L
+        val wm = ncmFiles()
+        val compact = File(dir.root, "proc/sys/vm/compact_memory")
+        val tuning = UsbTetherTuning(dir.root, { now }) { false }
+        assertTrue(tuning.acquire())
+        assertEquals("200", wm.readText())
+        compact.writeText("0")
+
+        // Simulate HyperOS/MIUI overwriting our 200 guard down to 10 -> 45.
+        wm.writeText("10")
+        wm.writeText("45")
+        assertTrue(tuning.status().contains("extMod=true"))
+
+        tuning.observeNcm("ncm0", 12)
+        assertEquals(0L, tuning.observeNcm("ncm0", 5000))
+        assertEquals("450", wm.readText())
+        val boostingStatus = tuning.status()
+        assertTrue(boostingStatus.contains("extMod=false"))
+        assertTrue(boostingStatus.contains("recoveries=1"))
+        assertTrue(boostingStatus.contains("boosting=true"))
+
+        now = 5_000
+        tuning.observeNcm("ncm0", 5000)
+        assertEquals("1", compact.readText())
+
+        now = 42_000
+        tuning.observeNcm("ncm0", 5500)
+        assertEquals("200", wm.readText())
+
+        // OEM lowers watermark again during the 90s pulse cooldown: re-apply 200 (not 450).
+        wm.writeText("45")
+        now = 60_000
+        tuning.observeNcm("ncm0", 6000)
+        assertEquals("200", wm.readText())
+        val cooldownStatus = tuning.status()
+        assertTrue(cooldownStatus.contains("reapply=1"))
+        assertTrue(cooldownStatus.contains("recoveries=1"))
+
+        assertTrue(tuning.release())
+        assertEquals("45", wm.readText())
+
+        // Never override an external setting raised above our 200 guard.
+        assertTrue(tuning.acquire())
+        wm.writeText("250")
+        tuning.observeNcm("ncm0", 7000)
+        now = 160_000
+        tuning.observeNcm("ncm0", 8000)
+        assertEquals("250", wm.readText())
+        tuning.close()
+        assertEquals("250", wm.readText())
+    }
+
+    @Test
     fun ncmRecoveryHonorsHeadroomPageSupplyResetAndExternalChanges() {
         var now = 0L
         val wm = ncmFiles()

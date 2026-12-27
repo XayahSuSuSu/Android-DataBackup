@@ -681,64 +681,16 @@ fun PageHybridXferNewLinkSetup() {
                     )
                 }
 
-                Column(
-                    modifier = Modifier.fillMaxWidth().paddingHorizontal(SizeTokens.Level24),
-                    verticalArrangement = Arrangement.spacedBy(SizeTokens.Level8),
-                ) {
-                    Text(stringResource(R.string.newlink_packing_mode))
-                    SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-                        NewLinkPackingMode.entries.forEachIndexed { i, mode ->
-                            val label = when (mode) {
-                                NewLinkPackingMode.A -> R.string.newlink_native_fast_tar
-                                NewLinkPackingMode.B -> R.string.newlink_parallel_archives
-                                NewLinkPackingMode.AB -> R.string.newlink_hybrid_archives
-                            }
-                            SegmentedButton(
-                                enabled = !uiState.isProcessing,
-                                shape = SegmentedButtonDefaults.itemShape(i, NewLinkPackingMode.entries.size),
-                                icon = {},
-                                onClick = { packingMode = mode },
-                                selected = packingMode == mode,
-                            ) { Text(stringResource(label)) }
-                        }
-                    }
-                    val available = continuousStream && inlineCrc32
-                    val description = when (packingMode) {
-                        NewLinkPackingMode.A -> R.string.newlink_native_fast_tar_desc
-                        NewLinkPackingMode.B -> R.string.newlink_parallel_archives_desc
-                        NewLinkPackingMode.AB -> R.string.newlink_hybrid_archives_desc
-                    }
-                    Text(stringResource(description), style = MaterialTheme.typography.bodySmall)
-                    if (packingMode.parallel) {
-                        if (!available) {
-                            Text(stringResource(R.string.newlink_parallel_requires_crc), style = MaterialTheme.typography.bodySmall)
-                        }
-                        Text("${stringResource(R.string.newlink_archive_count)}: $parallelArchives")
-                        Slider(
-                            enabled = !uiState.isProcessing && available,
-                            value = parallelArchives.toFloat(),
-                            onValueChange = { parallelArchives = it.roundToInt().coerceIn(1, 4) },
-                            valueRange = 1f..4f,
-                            steps = 2,
-                        )
-                    }
-                    if (packingMode.prefetch) {
-                        Text("${stringResource(R.string.newlink_native_tar_threads)}: $nativeTarPrefetchThreads")
-                        Slider(
-                            enabled = !uiState.isProcessing,
-                            value = nativeTarPrefetchThreads.toFloat(),
-                            onValueChange = { nativeTarPrefetchThreads = it.roundToInt().coerceIn(2, 8) },
-                            valueRange = 2f..8f,
-                            steps = 5,
-                        )
-                    }
-                    if (packingMode == NewLinkPackingMode.AB && available) {
-                        Text(
-                            stringResource(R.string.newlink_hybrid_readers, parallelArchives * nativeTarPrefetchThreads),
-                            style = MaterialTheme.typography.bodySmall,
-                        )
-                    }
-                }
+                HybridXferPackingOptions(
+                    enabled = !uiState.isProcessing,
+                    parallelAvailable = continuousStream && inlineCrc32,
+                    packingMode = packingMode,
+                    onModeChange = { packingMode = it },
+                    parallelArchives = parallelArchives,
+                    onArchiveCountChange = { parallelArchives = it },
+                    nativeTarPrefetchThreads = nativeTarPrefetchThreads,
+                    onPrefetchChange = { nativeTarPrefetchThreads = it },
+                )
 
                 Row(
                     modifier = Modifier

@@ -72,9 +72,10 @@ impl TransferLog {
             return;
         }
         if msg.split_ascii_whitespace().nth(1) == Some("state=sample") {
-            let slot = msg.split_ascii_whitespace().find_map(|field| {
-                field.strip_prefix("slot=")?.parse::<usize>().ok()
-            }).unwrap_or(0);
+            let slot = msg
+                .split_ascii_whitespace()
+                .find_map(|field| field.strip_prefix("slot=")?.parse::<usize>().ok())
+                .unwrap_or(0);
             if writer.last_sample[slot]
                 .is_some_and(|t| now.duration_since(t) < Duration::from_secs(1))
             {
@@ -113,7 +114,10 @@ pub(crate) fn partition(dest: &str) -> &'static str {
     let Some((base, "tar" | "tar.zst" | "tar.lz4")) = name.split_once('.') else {
         return "other";
     };
-    PARTITIONS.into_iter().find(|&p| p == base).unwrap_or("other")
+    PARTITIONS
+        .into_iter()
+        .find(|&p| p == base)
+        .unwrap_or("other")
 }
 
 // Reject arbitrary UI messages, paths, serials, peer-supplied channel names,
@@ -124,7 +128,12 @@ fn safe_event(msg: &str) -> bool {
     }
     if matches!(
         msg,
-        "link state=interrupted" | "link state=reconnecting" | "link state=forwarded"
+        "link state=interrupted"
+            | "link state=reconnecting"
+            | "link state=forwarded"
+            | "link state=adb_locked"
+            | "link state=ncm_connected"
+            | "link state=tether_connected"
     ) {
         return true;
     }
@@ -158,14 +167,22 @@ fn safe_event(msg: &str) -> bool {
             "slot" | "width" => matches!(value, "1" | "2" | "3" | "4"),
             "channels" | "written" | "received" | "duplicates" | "resumes" | "lane_drops"
             | "readback_cnt" | "free_mib" => value.parse::<u64>().is_ok(),
-            "stage" => matches!(value, "open" | "frame" | "transport" | "validation" | "write" | "tail_write" | "commit" | "readback"),
+            "stage" => matches!(
+                value,
+                "open"
+                    | "frame"
+                    | "transport"
+                    | "validation"
+                    | "write"
+                    | "tail_write"
+                    | "commit"
+                    | "readback"
+            ),
             "os_error" => value.parse::<i32>().is_ok(),
-            "rate_mib_s" | "max_write_ms" | "peak_write_ms" | "write_ms" | "wait_ms"
-            | "ack_ms" | "readback_ms" | "commit_ms" | "backlog_mib" | "peak_backlog_mib" => {
-                value
-                    .parse::<f64>()
-                    .is_ok_and(|n| n.is_finite() && n >= 0.0)
-            }
+            "rate_mib_s" | "max_write_ms" | "peak_write_ms" | "write_ms" | "wait_ms" | "ack_ms"
+            | "readback_ms" | "commit_ms" | "backlog_mib" | "peak_backlog_mib" => value
+                .parse::<f64>()
+                .is_ok_and(|n| n.is_finite() && n >= 0.0),
             _ => false,
         }
     })
@@ -217,6 +234,8 @@ mod tests {
         assert!(safe_event("stream state=ready slot=2 width=4"));
         assert!(!safe_event("stream state=sample slot=5"));
         assert!(safe_event("link state=forwarded"));
+        assert!(safe_event("link state=ncm_connected"));
+        assert!(safe_event("link state=adb_locked"));
         for message in [
             "link state=forwarded serial=123456",
             "stream state=start file=C:\\example",

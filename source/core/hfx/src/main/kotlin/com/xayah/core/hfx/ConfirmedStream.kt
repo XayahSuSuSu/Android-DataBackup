@@ -31,6 +31,7 @@ internal class StreamPeer(
     val onRepair: (Int, TransferConnection, SocketChannel) -> Unit = { _, _, _ -> },
     val negotiatedCounts: Map<String, Int> = emptyMap(),
     val onSendBufferChanged: (Int, Int) -> Unit = { _, _ -> },
+    val adaptiveAdb: Boolean = false,
 ) {
     private val live = java.util.concurrent.atomic.AtomicReferenceArray(lanes.toTypedArray())
     private val closed = AtomicBoolean()
@@ -337,6 +338,7 @@ internal class ConfirmedStream(
                 negotiatedCounts = peer.negotiatedCounts,
                 usbLaneBudget = peer.usbLaneBudget,
                 repairable = peer.repair != null,
+                adaptiveAdb = peer.adaptiveAdb,
             )
             deadline.set(Long.MAX_VALUE)
             log(
@@ -411,6 +413,8 @@ internal class ConfirmedStream(
         val crc = CRC32()
         val header = ByteBuffer.allocateDirect(18)
         val parts = arrayOf(header, header)
+        val measure = peer.adaptiveAdb || (peer.usbLaneBudget > 0 &&
+            channelLinkGroup(conn.iName) == NetInterfaceDiscoverer.USB_ADB_NAME)
         var currentSndBuf = if (conn !== peer.lanes[index]) 1024 * 1024
             else peer.initialSendBufs.getOrElse(index) { peer.configuredSocketBufferBytes }
         var lastBufCheckNs = System.nanoTime()
@@ -424,8 +428,10 @@ internal class ConfirmedStream(
                 if (frame.hasCrc32) {
                     frameCrc = frame.crc32
                 } else {
+                    val crcStart = if (measure) System.nanoTime() else 0L
                     crc.reset()
                     crc.update(bytes)
+                    if (measure) window.crcNs.addAndGet(System.nanoTime() - crcStart)
                     bytes.rewind()
                     frameCrc = crc.value.toInt()
                     frame.crc32 = frameCrc
@@ -438,7 +444,9 @@ internal class ConfirmedStream(
                 header.putInt(frameCrc)
                 header.flip()
                 parts[1] = bytes
+                val writeStart = if (measure) System.nanoTime() else 0L
                 conn.channel.writeFrame(parts)
+                if (measure) window.sendNs.addAndGet(System.nanoTime() - writeStart)
                 success = true
             } finally {
                 window.release(index, frame, success)

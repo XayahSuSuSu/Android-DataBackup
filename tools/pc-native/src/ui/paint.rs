@@ -236,9 +236,9 @@ pub(super) unsafe fn main_window(hwnd: HWND) {
         ]
     } else {
         [
-            "adb 自动识别 USB 和 Wi-Fi",
-            "仅 USB 填 adb-only，直连填手机 IP",
-            "多台手机可填 adb:设备序列号",
+            "填 adb 跟随手机切换 ADB / NCM",
+            "adb-only 和 adb-burst 锁定 ADB",
+            "直连填手机 IP，多机用 adb:序列号",
         ]
     };
     for (i, tip) in tips.iter().enumerate() {

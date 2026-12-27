@@ -2,6 +2,7 @@ package com.xayah.core.service.util
 
 import com.google.gson.Gson
 import com.xayah.core.model.DataType
+import com.xayah.core.model.database.HybridXferExtra
 import com.xayah.core.model.database.HybridXferNewLinkExtra
 import com.xayah.core.model.database.NewLinkPackingMode
 import kotlinx.coroutines.CancellationException
@@ -16,6 +17,25 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class ArchiveSchedulerTest {
+    @Test
+    fun classicAdbPreservesSavedChoicesAndGatesParallelStreaming() {
+        val gson = Gson()
+        val old = gson.fromJson("""{"enabledInterfaces":["USB_ADB"]}""", HybridXferExtra::class.java)
+        assertTrue(old.useAutoAdbParallel())
+        assertEquals(NewLinkPackingMode.B, old.effectivePackingMode())
+        assertEquals(2, old.archiveConcurrency())
+        assertFalse(old.copy(usbParallelChannels = 8).useAutoAdbParallel())
+        assertFalse(old.copy(autoAdbParallel = false).useAutoAdbParallel())
+        assertEquals(1, old.copy(packingMode = NewLinkPackingMode.A).archiveConcurrency())
+        for (disabled in listOf(HybridXferExtra(), old.copy(inlineCrc32 = false), old.copy(continuousStream = false))) {
+            assertFalse(disabled.useAutoAdbParallel())
+            assertEquals(1, disabled.archiveConcurrency())
+        }
+        val saved = old.copy(packingMode = NewLinkPackingMode.AB, parallelArchives = 3, nativeTarPrefetchThreads = 6)
+        assertEquals(saved, gson.fromJson(gson.toJson(saved), HybridXferExtra::class.java))
+        assertEquals(3, saved.archiveConcurrency())
+    }
+
     @Test
     fun legacyAndNewProfilesKeepTheirMode() {
         val gson = Gson()

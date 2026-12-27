@@ -97,8 +97,7 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
             ProcessingInfoType.NECESSARY_PREPARATIONS -> {
                 log { "Trying to create: $mFilesDir." }
                 mRootService.mkdirs(mFilesDir)
-                val isSuccess = runCatchingOnService { onTargetDirsCreated() }
-                entity.update(progress = 1f, state = if (isSuccess) OperationState.DONE else OperationState.ERROR)
+                prepareTarget(entity) { onTargetDirsCreated() }
             }
 
             else -> {}
