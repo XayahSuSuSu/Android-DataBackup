@@ -127,18 +127,29 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
         FileUtil.listFilePaths(path = path, listFiles = listFiles, listDirs = listDirs)
     }
 
+    // A large album tree can exceed Binder's transaction limit even at one level.
+    override fun listChildDirectories(path: String): ParcelFileDescriptor {
+        val parent = File(path)
+        require(parent.isAbsolute && parent.isDirectory) { "Not a directory: $path" }
+        val entries = parent.listFiles() ?: throw IllegalStateException("Cannot list $path")
+        val children = entries.filter { it.isDirectory }.map { it.absolutePath }
+        return writeToParcel { it.writeStringList(children) }
+    }
+
     private fun writeToParcel(block: (Parcel) -> Unit): ParcelFileDescriptor {
         val parcel = Parcel.obtain()
-        parcel.setDataPosition(0)
-        block(parcel)
-        val tmpFile = File.createTempFile("databackup-parcel-", ".tmp", context.cacheDir)
-        tmpFile.delete()
-        tmpFile.createNewFile()
-        tmpFile.writeBytes(parcel.marshall())
-        val pfd = ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_WRITE)
-        tmpFile.delete()
-        parcel.recycle()
-        return pfd
+        try {
+            block(parcel)
+            val tmpFile = File.createTempFile("databackup-parcel-", ".tmp", context.cacheDir)
+            try {
+                tmpFile.writeBytes(parcel.marshall())
+                return ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY)
+            } finally {
+                tmpFile.delete()
+            }
+        } finally {
+            parcel.recycle()
+        }
     }
 
     override fun readText(path: String): ParcelFileDescriptor = synchronized(lock) {
@@ -516,4 +527,488 @@ internal class RemoteRootServiceImpl(private val context: Context) : IRemoteRoot
     }
 
     override fun calculateMD5(src: String): String = synchronized(lock) { HashUtil.calculateMD5(src) }
+
+    private class StreamingSession {
+        val processes = mutableListOf<Process>()
+        val stderrReaders = mutableListOf<Thread>()
+        val stderr = StringBuilder()
+        var pump: Thread? = null
+        var pumpOutput: ParcelFileDescriptor? = null
+        var nativeThread: Thread? = null
+        var nativeSessionId: String? = null
+        @Volatile var nativeExitCode: Int = 0
+        @Volatile var pumpFailed = false
+
+        fun add(process: Process) {
+            processes.add(process)
+            // No archive command takes interactive input.
+            runCatching { process.outputStream.close() }
+            stderrReaders += kotlin.concurrent.thread(isDaemon = true, name = "RootStreamErr") {
+                runCatching {
+                    process.errorStream.bufferedReader().use { reader ->
+                        val buf = CharArray(4096)
+                        while (true) {
+                            val n = reader.read(buf)
+                            if (n < 0) break
+                            synchronized(stderr) {
+                                // tar --totals and the final failure reason are at the end.
+                                // Preserve the first diagnostic and a bounded tail for Binder.
+                                val overflow = stderr.length + n - 60000
+                                if (overflow > 0) stderr.delete(4096, 4096 + overflow)
+                                stderr.append(buf, 0, n)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        fun stop() {
+            nativeSessionId?.let { runCatching { NativeLib.cancelPackSession(it) } }
+            // Only the native writer closes its fd. Closing it here could let
+            // another simultaneous archive reuse it before the final write.
+            for (child in processes.asReversed()) {
+                runCatching {
+                    if (Build.VERSION.SDK_INT >= 26) child.destroyForcibly() else child.destroy()
+                }
+            }
+            runCatching { pumpOutput?.close() }
+        }
+
+        // Retain compatibility for Android 7 and devices denying /proc/self/fd.
+        fun relay(process: Process, output: ParcelFileDescriptor) {
+            pumpOutput = output
+            pump = kotlin.concurrent.thread(isDaemon = true, name = "RootStreamOut") {
+                try {
+                    ParcelFileDescriptor.AutoCloseOutputStream(output).use { out ->
+                        process.inputStream.use { input -> input.copyTo(out, 256 * 1024) }
+                    }
+                } catch (e: Exception) {
+                    pumpFailed = true
+                    synchronized(stderr) { stderr.append("\nStream relay failed: ${e.message}") }
+                    stop()
+                }
+            }
+        }
+
+        // Called after the archive output has reached EOF, never while the
+        // stream is being transferred. Bound a child that closed stdout but
+        // failed to exit without imposing a time limit on large backups.
+        private fun waitAfterEof(process: Process, deadline: Long): Int {
+            while (true) {
+                try {
+                    return process.exitValue()
+                } catch (_: IllegalThreadStateException) {
+                    if (android.os.SystemClock.elapsedRealtime() >= deadline) {
+                        stop()
+                        synchronized(stderr) { stderr.append("\nArchive command timed out after EOF") }
+                        return -1
+                    }
+                    Thread.sleep(25L)
+                }
+            }
+        }
+
+        fun waitForExit(): Int = try {
+            val deadline = android.os.SystemClock.elapsedRealtime() + 60_000L
+            var code = 0
+            nativeThread?.let {
+                it.join(60_000L)
+                if (it.isAlive) {
+                    stop()
+                    code = -1
+                } else if (nativeExitCode != 0 && code == 0) {
+                    code = nativeExitCode
+                }
+            }
+            for (process in processes) {
+                val status = waitAfterEof(process, deadline)
+                if (status != 0 && code == 0) code = status
+            }
+            pump?.let {
+                it.join(5000)
+                if (it.isAlive) {
+                    stop()
+                    code = -1
+                }
+            }
+            stderrReaders.forEach { it.join(5000) }
+            if (pumpFailed) -1 else code
+        } catch (_: InterruptedException) {
+            stop()
+            Thread.currentThread().interrupt()
+            -1
+        }
+    }
+
+    private val streamingSessions = java.util.concurrent.ConcurrentHashMap<String, StreamingSession>()
+
+    private fun growPipe(end: ParcelFileDescriptor): Int = runCatching {
+        if (NativeLib.ensureLoaded()) NativeLib.growBackupPipe(end.fd) else -1
+    }.getOrDefault(-1)
+
+    override fun startStreamingCommand(
+        sessionId: String,
+        binDir: String,
+        shellScript: String,
+        compressor: String,
+    ): ParcelFileDescriptor {
+        fun command(script: String) = ProcessBuilder(
+            "nsenter", "--mount=/proc/1/ns/mnt", "--", "$binDir/busybox", "sh", "-c",
+            "set -o pipefail; $script",
+        ).apply {
+            val env = environment()
+            env["PATH"] = "$binDir:${env["PATH"] ?: "/system/bin"}"
+        }
+
+        val session = StreamingSession()
+        val (readEnd, writeEnd) = ParcelFileDescriptor.createPipe()
+        val outputSize = growPipe(writeEnd)
+        var packSize = -1
+        try {
+            if (Build.VERSION.SDK_INT >= 26) {
+                // ProcessBuilder opens the /proc/self/fd aliases in this process
+                // before exec. The child receives ordinary stdin/stdout FDs.
+                val middle = if (compressor.isEmpty()) null else ParcelFileDescriptor.createPipe()
+                try {
+                    if (middle != null) packSize = growPipe(middle[1])
+                    // Test both redirections before the packer emits any archive data.
+                    if (middle != null) {
+                        session.add(
+                            command("exec $compressor")
+                                .redirectInput(File("/proc/self/fd/${middle[0].fd}"))
+                                .redirectOutput(File("/proc/self/fd/${writeEnd.fd}"))
+                                .start()
+                        )
+                    }
+                    val packOut = middle?.get(1) ?: writeEnd
+                    session.add(command(shellScript).redirectOutput(File("/proc/self/fd/${packOut.fd}")).start())
+                    // Parent copies must close immediately or the app never sees EOF.
+                    writeEnd.close()
+                } catch (e: Exception) {
+                    // Never start a second packer after a child has started.
+                    if (session.processes.isNotEmpty() || (e !is IOException && e !is SecurityException)) throw e
+                } finally {
+                    middle?.forEach { runCatching { it.close() } }
+                }
+            }
+            if (session.processes.isEmpty()) {
+                val script = if (compressor.isEmpty()) shellScript else "($shellScript) | $compressor"
+                val process = command(script).start()
+                session.add(process)
+                session.relay(process, writeEnd)
+                packSize = -1
+            }
+            val route = if (session.pump == null) "direct" else "relay"
+            android.util.Log.i("DataBackupStream", "stdout=$route outputPipe=$outputSize packPipe=$packSize")
+            check(streamingSessions.putIfAbsent(sessionId, session) == null) { "Duplicate stream session" }
+            return readEnd
+        } catch (failure: Throwable) {
+            session.stop()
+            runCatching { writeEnd.close() }
+            runCatching { readEnd.close() }
+            throw failure
+        }
+    }
+
+    override fun startNativeTarCommand(
+        sessionId: String,
+        binDir: String,
+        srcDir: String,
+        srcName: String,
+        exclusions: List<String>,
+        followSymlinks: Boolean,
+        compressor: String,
+        prefetchThreads: Int,
+        archiveCount: Int,
+    ): ParcelFileDescriptor {
+        if (!NativeLib.ensureLoaded()) {
+            val excl = exclusions.filter { it.isNotBlank() }.joinToString(" ") { "--exclude=$it" }
+            val h = if (followSymlinks) "-h" else ""
+            val escapedDir = "'" + srcDir.replace("'", "'\\''") + "'"
+            val escapedName = "'" + srcName.replace("'", "'\\''") + "'"
+            val tarCmd = listOf(
+                "tar", "--totals", "--blocking-factor=512",
+                "--warning=no-file-changed", "--warning=no-file-removed",
+                excl, h, "-cpf", "-", "-C", escapedDir, "--", escapedName
+            ).filter { it.isNotBlank() }.joinToString(" ")
+            return startStreamingCommand(sessionId, binDir, "($tarCmd; rc=\$?; [ \$rc -eq 0 ] || [ \$rc -eq 1 ])", compressor)
+        }
+
+        val session = StreamingSession()
+        val (readEnd, writeEnd) = ParcelFileDescriptor.createPipe()
+        val outputSize = growPipe(writeEnd)
+        var packSize = -1
+        var middle: Array<ParcelFileDescriptor>? = null
+        try {
+            val targetWriteEnd: ParcelFileDescriptor
+            if (compressor.isNotEmpty() && Build.VERSION.SDK_INT >= 26) {
+                middle = ParcelFileDescriptor.createPipe()
+                packSize = growPipe(middle[1])
+                val compProc = ProcessBuilder(
+                    "nsenter", "--mount=/proc/1/ns/mnt", "--", "$binDir/busybox", "sh", "-c",
+                    "set -o pipefail; exec $compressor",
+                ).apply {
+                    val env = environment()
+                    env["PATH"] = "$binDir:${env["PATH"] ?: "/system/bin"}"
+                }
+                    .redirectInput(File("/proc/self/fd/${middle[0].fd}"))
+                    .redirectOutput(File("/proc/self/fd/${writeEnd.fd}"))
+                    .start()
+                session.add(compProc)
+                // Parent no longer needs zstd's stdin or final writeEnd once forked
+                runCatching { middle[0].close() }
+                runCatching { writeEnd.close() }
+                targetWriteEnd = middle[1]
+            } else if (compressor.isNotEmpty()) {
+                throw IOException("Native fast tar with compressor requires API 26+")
+            } else {
+                targetWriteEnd = writeEnd
+            }
+
+            session.nativeSessionId = sessionId
+            val exclArray = exclusions.toTypedArray()
+            val threads = prefetchThreads.coerceIn(2, 8)
+            session.nativeThread = kotlin.concurrent.thread(isDaemon = true, name = "NativeFastTar") {
+                try {
+                    val res = NativeLib.packDirectoryToFd(
+                        sessionId = sessionId,
+                        srcDir = srcDir,
+                        srcName = srcName,
+                        exclusions = exclArray,
+                        followSymlinks = followSymlinks,
+                        outFd = targetWriteEnd.fd,
+                        prefetchThreads = threads,
+                        archiveCount = archiveCount.coerceIn(1, 4),
+                    )
+                    if (res.startsWith("OK:")) {
+                        synchronized(session.stderr) {
+                            session.stderr.append(res.removePrefix("OK:")).append('\n')
+                        }
+                        session.nativeExitCode = 0
+                    } else {
+                        synchronized(session.stderr) {
+                            session.stderr.append("NativeFastTar ").append(res).append('\n')
+                        }
+                        session.nativeExitCode = 2
+                    }
+                } catch (e: Throwable) {
+                    synchronized(session.stderr) {
+                        session.stderr.append("NativeFastTar exception: ").append(e.message ?: e).append('\n')
+                    }
+                    session.nativeExitCode = 2
+                } finally {
+                    runCatching { targetWriteEnd.close() }
+                }
+            }
+            android.util.Log.i("DataBackupStream", "nativeFastTar=true threads=$threads archives=$archiveCount outputPipe=$outputSize packPipe=$packSize")
+            check(streamingSessions.putIfAbsent(sessionId, session) == null) { "Duplicate stream session" }
+            return readEnd
+        } catch (failure: Throwable) {
+            session.stop()
+            middle?.forEach { runCatching { it.close() } }
+            runCatching { writeEnd.close() }
+            runCatching { readEnd.close() }
+            throw failure
+        }
+    }
+
+    override fun waitStreamingCommand(sessionId: String): Int = streamingSessions[sessionId]?.waitForExit() ?: -1
+
+    override fun getStreamingCommandStderr(sessionId: String): String {
+        val session = streamingSessions.remove(sessionId) ?: return ""
+        return synchronized(session.stderr) { session.stderr.toString() }
+    }
+
+    override fun killStreamingCommand(sessionId: String): String {
+        val session = streamingSessions.remove(sessionId) ?: return ""
+        session.stop()
+        return synchronized(session.stderr) { session.stderr.toString() }
+    }
+
+    private val tetherTuning = UsbTetherTuning { cmd ->
+        runCatching {
+            val proc = ProcessBuilder("sh", "-c", cmd)
+                .redirectErrorStream(true)
+                .start()
+            proc.inputStream.use { it.readBytes() }
+            proc.waitFor() == 0
+        }.getOrDefault(false)
+    }
+
+    @Synchronized
+    fun close() {
+        streamingSessions.keys.forEach { killStreamingCommand(it) }
+        tetherTuning.close()
+    }
+
+    private fun findActiveUsbTether(): Pair<String, String>? {
+        val enumIfaces = runCatching { java.net.NetworkInterface.getNetworkInterfaces() }.getOrNull() ?: return null
+        while (enumIfaces.hasMoreElements()) {
+            val ni = enumIfaces.nextElement() ?: continue
+            val isUp = runCatching { ni.isUp }.getOrDefault(false)
+            if (!isUp) continue
+            val name = ni.name ?: continue
+            val lower = name.lowercase()
+            if (lower == "usb_adb" || lower.startsWith("usb_adb_")) continue
+            if (!lower.startsWith("ncm") && !lower.startsWith("rndis") && !lower.startsWith("usb")) continue
+            val addrs = ni.inetAddresses ?: continue
+            while (addrs.hasMoreElements()) {
+                val addr = addrs.nextElement()
+                if (!addr.isLoopbackAddress && addr is java.net.Inet4Address) {
+                    val host = addr.hostAddress ?: continue
+                    return name to host
+                }
+            }
+        }
+        return null
+    }
+
+    @Synchronized
+    override fun ensureUsbHighSpeedTether(preferNcm: Boolean): String {
+        findActiveUsbTether()?.let { (iface, ip) ->
+            tetherTuning.tuneInterface(iface)
+            return "already:$iface:$ip"
+        }
+        val tetheringManager = runCatching { systemContext.getSystemService("tethering") }.getOrNull()
+            ?: return "err:no_tethering_service"
+        val tmClass = tetheringManager.javaClass
+        val tetherNcm = runCatching { tmClass.getField("TETHERING_NCM").getInt(null) }.getOrDefault(4)
+        val tetherUsb = runCatching { tmClass.getField("TETHERING_USB").getInt(null) }.getOrDefault(1)
+        val scopeLocal = runCatching { tmClass.getField("CONNECTIVITY_SCOPE_LOCAL").getInt(null) }.getOrDefault(2)
+        val scopeGlobal = runCatching { tmClass.getField("CONNECTIVITY_SCOPE_GLOBAL").getInt(null) }.getOrDefault(1)
+        val attempts = if (preferNcm) {
+            listOf(tetherNcm to scopeLocal, tetherUsb to scopeLocal, tetherUsb to scopeGlobal)
+        } else {
+            listOf(tetherUsb to scopeLocal, tetherUsb to scopeGlobal, tetherNcm to scopeLocal)
+        }
+
+        val requestClass = runCatching { Class.forName("android.net.TetheringManager\$TetheringRequest") }.getOrNull()
+            ?: return "err:no_tethering_request_class"
+        val builderClass = runCatching { Class.forName("android.net.TetheringManager\$TetheringRequest\$Builder") }.getOrNull()
+            ?: return "err:no_tethering_builder_class"
+        val callbackClass = runCatching { Class.forName("android.net.TetheringManager\$StartTetheringCallback") }.getOrNull()
+            ?: return "err:no_tethering_callback_class"
+        val startMethod = runCatching {
+            tmClass.getMethod(
+                "startTethering",
+                requestClass,
+                java.util.concurrent.Executor::class.java,
+                callbackClass,
+            )
+        }.getOrNull() ?: return "err:no_start_tethering_method"
+
+        val errors = mutableListOf<String>()
+        for ((type, scope) in attempts) {
+            if (type == tetherNcm) tetherTuning.prepareNcm() else tetherTuning.restoreNcm()
+            val failedCode = java.util.concurrent.atomic.AtomicInteger(Int.MIN_VALUE)
+            val attemptRes = runCatching {
+                val builder = builderClass.getConstructor(Int::class.javaPrimitiveType).newInstance(type)
+                runCatching { builderClass.getMethod("setConnectivityScope", Int::class.javaPrimitiveType).invoke(builder, scope) }
+                runCatching { builderClass.getMethod("setExemptFromEntitlementCheck", Boolean::class.javaPrimitiveType).invoke(builder, true) }
+                runCatching { builderClass.getMethod("setShouldShowEntitlementUi", Boolean::class.javaPrimitiveType).invoke(builder, false) }
+                val request = builderClass.getMethod("build").invoke(builder)
+                val callbackProxy = java.lang.reflect.Proxy.newProxyInstance(
+                    callbackClass.classLoader,
+                    arrayOf(callbackClass),
+                ) { proxy, method, args ->
+                    when (method.name) {
+                        "onTetheringFailed" -> {
+                            failedCode.set((args?.getOrNull(0) as? Int) ?: -1)
+                        }
+                        "hashCode" -> return@newProxyInstance System.identityHashCode(proxy)
+                        "equals" -> return@newProxyInstance proxy === args?.getOrNull(0)
+                        "toString" -> return@newProxyInstance "DataBackupStartTetheringCallback"
+                    }
+                    null
+                }
+                startMethod.invoke(
+                    tetheringManager,
+                    request,
+                    java.util.concurrent.Executor { it.run() },
+                    callbackProxy,
+                )
+                val startMs = android.os.SystemClock.elapsedRealtime()
+                while (android.os.SystemClock.elapsedRealtime() - startMs < 4_500L) {
+                    findActiveUsbTether()?.let { (iface, ip) ->
+                        tetherTuning.tuneInterface(iface)
+                        android.util.Log.i("DataBackupUsbTether", "started type=$type scope=$scope iface=$iface ip=$ip")
+                        return "started:$iface:$ip"
+                    }
+                    val code = failedCode.get()
+                    if (code != Int.MIN_VALUE && android.os.SystemClock.elapsedRealtime() - startMs >= 600L) {
+                        errors.add("type=$type,scope=$scope,code=$code")
+                        break
+                    }
+                    Thread.sleep(200L)
+                }
+                if (failedCode.get() == Int.MIN_VALUE) {
+                    errors.add("type=$type,scope=$scope,timeout")
+                }
+                android.util.Log.i("DataBackupUsbTether", "attempt type=$type scope=$scope callback=${failedCode.get()}")
+            }
+            attemptRes.onFailure { e ->
+                val msg = e.cause?.message ?: e.message ?: e.javaClass.simpleName
+                errors.add("type=$type,scope=$scope,err=$msg")
+                android.util.Log.w("DataBackupUsbTether", "attempt failed type=$type scope=$scope: $msg")
+            }
+            findActiveUsbTether()?.let { (iface, ip) ->
+                tetherTuning.tuneInterface(iface)
+                return "started:$iface:$ip"
+            }
+        }
+        tetherTuning.restoreNcm()
+        return "failed:${errors.joinToString("; ")}"
+    }
+
+    @Synchronized
+    override fun stopUsbHighSpeedTether(): Boolean {
+        // NCM -> RNDIS switches keep the transfer's memory lease alive.
+        val tetheringManager = runCatching { systemContext.getSystemService("tethering") }.getOrNull() ?: return false
+        val tmClass = tetheringManager.javaClass
+        val tetherNcm = runCatching { tmClass.getField("TETHERING_NCM").getInt(null) }.getOrDefault(4)
+        val tetherUsb = runCatching { tmClass.getField("TETHERING_USB").getInt(null) }.getOrDefault(1)
+        val stopMethod = runCatching { tmClass.getMethod("stopTethering", Int::class.javaPrimitiveType) }.getOrNull() ?: return false
+        tetherTuning.restoreInterfaces()
+        var ok = false
+        for (type in listOf(tetherNcm, tetherUsb)) {
+            if (runCatching { stopMethod.invoke(tetheringManager, type) }.isSuccess) {
+                ok = true
+            }
+        }
+        val startMs = android.os.SystemClock.elapsedRealtime()
+        while (ok && android.os.SystemClock.elapsedRealtime() - startMs < 2_000L) {
+            if (findActiveUsbTether() == null) break
+            Thread.sleep(150L)
+        }
+        val active = findActiveUsbTether()
+        if (active == null) tetherTuning.restoreNcm() else tetherTuning.tuneInterface(active.first)
+        return ok && active == null
+    }
+
+    @Synchronized
+    override fun setUsbTetherMemoryGuard(enable: Boolean): Boolean =
+        setUsbTetherMemoryGuardEx(enable, false)
+
+    @Synchronized
+    override fun setUsbTetherMemoryGuardEx(enable: Boolean, aggressive: Boolean): Boolean {
+        if (enable) findActiveUsbTether()?.let { (iface, _) -> tetherTuning.tuneInterface(iface) }
+        val ok = if (enable) tetherTuning.acquire(aggressive) else tetherTuning.release()
+        android.util.Log.i("DataBackupUsbTether", "vmGuard enable=$enable aggressive=$aggressive ok=$ok ${tetherTuning.status()}")
+        return ok
+    }
+
+    private val fourKiBPages by lazy {
+        runCatching { android.system.Os.sysconf(android.system.OsConstants._SC_PAGESIZE) == 4096L }.getOrDefault(false)
+    }
+
+    override fun getUsbLinkCounters(): String = UsbTetherDiagnostics.linkCounters { iface, dropped ->
+        if (fourKiBPages) tetherTuning.observeNcm(iface, dropped) else null
+    }
+
+    override fun getUsbTetherDiagnostics(): String {
+        val snap = UsbTetherDiagnostics.snapshotEx()
+        tetherTuning.maybeRefreshGuard(snap.order4plus, snap.usbDropDelta)
+        return "${snap.text} vmGuard(${tetherTuning.status()})"
+    }
 }

@@ -2,4 +2,7 @@
     <files-path
         name="sharing_log"
         path="log" />
+    <cache-path
+        name="pc_view"
+        path="pc-view/" />
 </paths>

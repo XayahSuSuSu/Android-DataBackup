@@ -41,8 +41,7 @@ class PathUtil @Inject constructor(
          */
         fun getParentPath(path: String): String {
             if (path.contains('/').not() || path == "/") return ""
-            val child = path.substring(path.lastIndexOf('/'))
-            return path.replace(child, "")
+            return path.substringBeforeLast('/').ifEmpty { "/" }
         }
 
         /**

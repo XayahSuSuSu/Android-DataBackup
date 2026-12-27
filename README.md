@@ -30,6 +30,8 @@ Free and open-source data backup application
 ## Usage
 See [documentation](https://DataBackupOfficial.github.io).
 
+本分支的 Windows 原生接收端和 Android 文件互览见[使用与构建说明](tools/pc-native/README.md)。手机端使用 `source` 工程。
+
 ## Features
 * :deciduous_tree: **Root needed, support [Magisk](https://github.com/topjohnwu/Magisk), [KernelSU](https://github.com/tiann/KernelSU), [APatch](https://github.com/bmax121/APatch)**
 

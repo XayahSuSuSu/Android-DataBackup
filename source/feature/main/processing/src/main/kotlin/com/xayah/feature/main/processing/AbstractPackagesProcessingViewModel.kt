@@ -35,6 +35,7 @@ abstract class AbstractPackagesProcessingViewModel(
                 packages.map {
                     items.add(
                         ProcessingDataCardItem(
+                            detailId = it.id,
                             title = it.packageEntity.packageInfo.label,
                             state = it.state,
                             key = it.packageEntity.packageName,

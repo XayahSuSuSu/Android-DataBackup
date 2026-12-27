@@ -1,5 +1,7 @@
 *.iml
 .gradle
+.kotlin
+/core/hfx/build
 /local.properties
 /.idea
 .DS_Store

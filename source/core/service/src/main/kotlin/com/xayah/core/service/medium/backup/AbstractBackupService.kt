@@ -6,6 +6,7 @@ import com.xayah.core.datastore.readBackupConfigs
 import com.xayah.core.datastore.readBackupItself
 import com.xayah.core.datastore.readResetBackupList
 import com.xayah.core.datastore.saveLastBackupTime
+import com.xayah.core.model.CompressionType
 import com.xayah.core.model.DataType
 import com.xayah.core.model.OpType
 import com.xayah.core.model.OperationState
@@ -83,10 +84,11 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
     protected open suspend fun onTargetDirsCreated() {}
     protected open suspend fun onFileDirCreated(archivesRelativeDir: String): Boolean = true
     abstract suspend fun backup(m: MediaEntity, r: MediaEntity?, t: TaskDetailMediaEntity, dstDir: String)
-    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String) {}
+    protected open suspend fun onConfigSaved(path: String, archivesRelativeDir: String): Boolean = true
     protected open suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun onConfigsSaved(path: String, entity: ProcessingInfoEntity) {}
     protected open suspend fun clear() {}
+    protected open fun resolveBackupCompressionType(default: CompressionType): CompressionType = default
 
     protected abstract val mMediumBackupUtil: MediumBackupUtil
 
@@ -95,8 +97,7 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
             ProcessingInfoType.NECESSARY_PREPARATIONS -> {
                 log { "Trying to create: $mFilesDir." }
                 mRootService.mkdirs(mFilesDir)
-                val isSuccess = runCatchingOnService { onTargetDirsCreated() }
-                entity.update(progress = 1f, state = if (isSuccess) OperationState.DONE else OperationState.ERROR)
+                prepareTarget(entity) { onTargetDirsCreated() }
             }
 
             else -> {}
@@ -122,35 +123,49 @@ internal abstract class AbstractBackupService : AbstractMediumService() {
 
                 media.update(state = OperationState.PROCESSING)
                 val m = media.mediaEntity
+                val effectiveCt = resolveBackupCompressionType(m.indexInfo.compressionType)
                 val dstDir = "${mFilesDir}/${m.archivesRelativeDir}"
-                var restoreEntity = mMediaDao.query(OpType.RESTORE, m.preserveId, m.name, m.indexInfo.compressionType, mTaskEntity.cloud, mTaskEntity.backupDir)
+                var restoreEntity = mMediaDao.query(OpType.RESTORE, m.preserveId, m.name, effectiveCt, mTaskEntity.cloud, mTaskEntity.backupDir)
                 mRootService.mkdirs(dstDir)
                 if (onFileDirCreated(archivesRelativeDir = m.archivesRelativeDir)) {
                     backup(m = m, r = restoreEntity, t = media, dstDir = dstDir)
 
                     if (media.isSuccess) {
-                        // Save config
+                        // Save config with the actual archive format written (never mutate m's backup config).
                         m.extraInfo.lastBackupTime = DateUtil.getTimestamp()
                         val id = restoreEntity?.id ?: 0
                         restoreEntity = m.copy(
                             id = id,
-                            indexInfo = m.indexInfo.copy(opType = OpType.RESTORE, cloud = mTaskEntity.cloud, backupDir = mTaskEntity.backupDir),
+                            indexInfo = m.indexInfo.copy(
+                                opType = OpType.RESTORE,
+                                compressionType = effectiveCt,
+                                cloud = mTaskEntity.cloud,
+                                backupDir = mTaskEntity.backupDir,
+                            ),
                             extraInfo = m.extraInfo.copy(existed = true, activated = false)
                         )
                         val configDst = PathUtil.getMediaRestoreConfigDst(dstDir = dstDir)
                         mRootService.writeJson(data = restoreEntity, dst = configDst)
-                        onConfigSaved(path = configDst, archivesRelativeDir = m.archivesRelativeDir)
-                        mMediaDao.upsert(restoreEntity)
-                        mMediaDao.upsert(m)
-                        media.update(mediaEntity = m)
-                        mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
+                        val configUploaded = onConfigSaved(path = configDst, archivesRelativeDir = m.archivesRelativeDir)
+                        if (configUploaded) {
+                            mMediaDao.upsert(restoreEntity)
+                            mMediaDao.upsert(m)
+                            media.update(mediaEntity = m)
+                            mTaskEntity.update(successCount = mTaskEntity.successCount + 1)
+                            media.update(state = OperationState.DONE)
+                        } else {
+                            log { "Failed to upload restore config for ${m.name}." }
+                            mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                            media.update(state = OperationState.ERROR)
+                        }
                     } else {
                         mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
+                        media.update(state = OperationState.ERROR)
                     }
                 } else {
+                    mTaskEntity.update(failureCount = mTaskEntity.failureCount + 1)
                     media.update(state = OperationState.ERROR)
                 }
-                media.update(state = if (media.isSuccess) OperationState.DONE else OperationState.ERROR)
             }
             mTaskEntity.update(processingIndex = mTaskEntity.processingIndex + 1)
         }

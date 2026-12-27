@@ -55,6 +55,7 @@ object LogUtil {
         log("${USD}HOME:                ${runBlocking { BaseUtil.readVariable("HOME").trim() }}")
     }
 
+    @Synchronized
     private fun appendLine(msg: String) = runCatching {
         val bytes = (msg + LF).toByteArray()
         val pos = logFile.channel.size()

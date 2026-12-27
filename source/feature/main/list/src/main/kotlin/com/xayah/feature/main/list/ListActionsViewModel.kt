@@ -1,10 +1,13 @@
 package com.xayah.feature.main.list
 
 import android.content.Context
+import android.util.Log
 import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.xayah.core.data.repository.AppsRepo
+import com.xayah.core.data.repository.BackupFolderChoices
+import com.xayah.core.data.repository.BackupFolderStatus
 import com.xayah.core.data.repository.FilesRepo
 import com.xayah.core.data.repository.ListData
 import com.xayah.core.data.repository.ListDataRepo
@@ -22,10 +25,16 @@ import com.xayah.feature.main.list.ListActionsUiState.Loading
 import com.xayah.feature.main.list.ListActionsUiState.Success
 import dagger.hilt.android.lifecycle.HiltViewModel
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import javax.inject.Inject
 
 @HiltViewModel
@@ -220,12 +229,80 @@ class ListActionsViewModel @Inject constructor(
         }
     }
 
-    fun addFiles(pathList: List<String>) {
-        viewModelScope.launchOnDefault {
-            filesRepo.addFiles(pathList)
+    private val picker = MutableStateFlow<FolderPickerState?>(null)
+    internal val folderPicker: StateFlow<FolderPickerState?> = picker
+    private var loadFoldersJob: Job? = null
+
+    internal fun showFolders(path: String) {
+        if (picker.value?.saving == true) return
+        loadFoldersJob?.cancel()
+        picker.value = FolderPickerState(path)
+        loadFoldersJob = viewModelScope.launch {
+            try {
+                picker.value = withContext(Dispatchers.IO) {
+                    val choices = filesRepo.folderChoices(path)
+                    val selectable = choices.children.filter { it.canAdd }.mapTo(hashSetOf()) { it.path }
+                    val selected = choices.children.filter { it.status == BackupFolderStatus.NEW && !it.containsLocalOutput }
+                        .mapTo(hashSetOf()) { it.path }
+                    FolderPickerState(choices.parent.path, choices, selectable, selected)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("FolderPicker", "Cannot list child directories", e)
+                picker.value = FolderPickerState(path, failed = true)
+            }
+        }
+    }
+
+    internal fun dismissFolders() {
+        if (picker.value?.saving == true) return
+        loadFoldersJob?.cancel()
+        picker.value = null
+    }
+
+    internal fun toggleFolder(path: String) {
+        val state = picker.value ?: return
+        if (state.saving || path !in state.selectable) return
+        val selected = if (path in state.selected) state.selected - path else state.selected + path
+        picker.value = state.copy(selected = selected)
+    }
+
+    internal fun selectFolders(all: Boolean) {
+        val state = picker.value ?: return
+        if (!state.saving) picker.value = state.copy(selected = if (all) state.selectable else emptySet())
+    }
+
+    internal fun saveFolders(parentOnly: Boolean) {
+        val state = picker.value ?: return
+        val choices = state.choices ?: return
+        if (state.saving || (if (parentOnly) !choices.parent.canAdd else state.selected.isEmpty())) return
+        picker.value = state.copy(saving = true, failed = false)
+        viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val paths = if (parentOnly) listOf(choices.parent.path) else state.selected.toList()
+                    filesRepo.addFiles(paths)
+                }
+                picker.value = null
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.w("FolderPicker", "Cannot save backup directories", e)
+                picker.value = state.copy(failed = true)
+            }
         }
     }
 }
+
+internal data class FolderPickerState(
+    val path: String,
+    val choices: BackupFolderChoices? = null,
+    val selectable: Set<String> = emptySet(),
+    val selected: Set<String> = emptySet(),
+    val saving: Boolean = false,
+    val failed: Boolean = false,
+)
 
 sealed interface ListActionsUiState {
     data object Loading : ListActionsUiState

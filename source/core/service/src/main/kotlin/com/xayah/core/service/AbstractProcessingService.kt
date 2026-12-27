@@ -20,6 +20,8 @@ import com.xayah.core.model.OperationState
 import com.xayah.core.model.database.ProcessingInfoEntity
 import com.xayah.core.model.database.TaskEntity
 import com.xayah.core.model.util.set
+import com.xayah.core.network.client.CloudClient
+import com.xayah.core.network.client.StreamingCloudClient
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.rootservice.util.withIOContext
 import com.xayah.core.service.util.CommonBackupUtil
@@ -28,12 +30,56 @@ import com.xayah.core.util.LogUtil
 import com.xayah.core.util.NotificationUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.withLog
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.concurrent.atomic.AtomicReference
 
 internal abstract class AbstractProcessingService : Service() {
+    // Backup and restore reuse a connection across service calls. Only one
+    // exit path may detach it and release the corresponding root VM lease.
+    private val activeClient = AtomicReference<CloudClient?>(null)
+    protected var mClient: CloudClient
+        get() = checkNotNull(activeClient.get()) { "Cloud client is not connected" }
+        set(client) {
+            activeClient.getAndSet(client)?.takeUnless { it === client }?.disconnect()
+        }
+
+    internal fun disconnectClient() {
+        activeClient.getAndSet(null)?.disconnect()
+    }
+
+    internal suspend fun abortProcessing() = mMutex.withLock {
+        try {
+            if (mIsInitialized && mTaskEntity.isProcessing) {
+                log { "Processing aborted. All workers stopped." }
+                mTaskEntity.update(endTimestamp = DateUtil.getTimestamp(), isProcessing = false)
+                if (mStartTimestamp != 0L && mContext.readAutoScreenOff().first()) {
+                    mRootService.setScreenOffTimeout(mContext.readScreenOffTimeout().first())
+                    mContext.saveScreenOffTimeout(DEFAULT_IDLE_TIMEOUT)
+                    mContext.saveScreenOffCountDown(0)
+                    mRootService.setDisplayPowerMode(SurfaceControlHidden.POWER_MODE_NORMAL)
+                }
+            }
+        } finally {
+            disconnectClient()
+        }
+    }
+
+    override fun onDestroy() {
+        // A stream can be abandoned between phases. Never run blocking HFX
+        // detach on the main thread: root service lookup needs that thread.
+        CoroutineScope(Dispatchers.IO).launch {
+            mMutex.withLock { runCatching { disconnectClient() }.withLog() }
+        }
+        super.onDestroy()
+    }
+
     override fun onBind(intent: Intent): IBinder {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(1, NotificationUtil.getForegroundNotification(applicationContext), FOREGROUND_SERVICE_TYPE_DATA_SYNC)
@@ -53,7 +99,22 @@ internal abstract class AbstractProcessingService : Service() {
         msg
     }
 
-    protected suspend fun runCatchingOnService(block: suspend () -> Unit): Boolean = runCatching { block() }.onFailure { mRootService.onFailure(it) }.withLog().isSuccess
+    protected suspend fun runCatchingOnService(block: suspend () -> Unit): Boolean = runCatching { block() }.onFailure {
+        if (it is CancellationException) throw it
+        mRootService.onFailure(it)
+    }.withLog().isSuccess
+
+    // A failed target setup leaves the cloud client or its buffer pool uninitialized.
+    protected suspend fun prepareTarget(entity: ProcessingInfoEntity, setup: suspend () -> Unit) {
+        try {
+            setup()
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            entity.update(progress = 1f, state = OperationState.ERROR, log = failure.message)
+            throw failure
+        }
+        entity.update(progress = 1f, state = OperationState.DONE)
+    }
 
     protected suspend fun ProcessingInfoEntity.update(
         bytes: Long? = null,
@@ -91,6 +152,9 @@ internal abstract class AbstractProcessingService : Service() {
      * To wait for animation.
      */
     protected suspend fun executeAtLeast(minTime: Int = 1000, block: suspend () -> Unit) {
+        // A one-second animation floor per small app/directory dominates a
+        // fast streaming transfer. Its progress UI is already rate-limited.
+        if (activeClient.get() is StreamingCloudClient) return block()
         val startTimestamp = DateUtil.getTimestamp()
         block()
         val endTimestamp = DateUtil.getTimestamp()

@@ -1,0 +1,15 @@
+<resources>
+    <string name="backup_folder_output">Contains the local backup folder. Select only when backing up to another device.</string>
+    <string name="backup_folder_title">Add backup folders</string>
+    <string name="backup_folder_parent_only">Add this folder only</string>
+    <string name="backup_folder_parent_blocked">This folder is blocked.</string>
+    <string name="backup_folder_hint">Each selected subfolder becomes a separate item. You can uncheck it later in Select files.</string>
+    <string name="backup_folder_overlap">The selected folder %1$s already includes these subfolders. Uncheck it in Select files to back up only individual subfolders.</string>
+    <string name="backup_folder_empty">No subfolders in this folder.</string>
+    <string name="backup_folder_add_all">Add all (%1$d)</string>
+    <string name="backup_folder_add_selected">Add selected (%1$d)</string>
+    <string name="backup_folder_blocked">Blocked</string>
+    <string name="backup_folder_existing">Already in the list</string>
+    <string name="backup_folder_read_failed">Cannot read this folder. Check access and try again.</string>
+    <string name="backup_folder_save_failed">Could not add folders. Your selection is still here. Try again.</string>
+</resources>

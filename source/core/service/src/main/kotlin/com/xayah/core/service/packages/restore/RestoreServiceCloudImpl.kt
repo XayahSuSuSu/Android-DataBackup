@@ -12,7 +12,6 @@ import com.xayah.core.model.database.CloudEntity
 import com.xayah.core.model.database.PackageEntity
 import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
-import com.xayah.core.network.client.CloudClient
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.service.util.CommonBackupUtil
 import com.xayah.core.service.util.PackagesRestoreUtil
@@ -81,6 +80,14 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
         t.update(processingIndex = t.processingIndex + 1)
     }
 
+    override suspend fun clear() {
+        try {
+            mRootService.deleteRecursively(mRootDir)
+        } finally {
+            disconnectClient()
+        }
+    }
+
     @Inject
     override lateinit var mPackageDao: PackageDao
 
@@ -98,7 +105,6 @@ internal class RestoreServiceCloudImpl @Inject constructor() : AbstractRestoreSe
     lateinit var mCloudRepo: CloudRepository
 
     private lateinit var mCloudEntity: CloudEntity
-    private lateinit var mClient: CloudClient
     private lateinit var mRemotePath: String
     private lateinit var mRemoteAppsDir: String
     private lateinit var mRemoteConfigsDir: String

@@ -30,6 +30,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -45,6 +46,8 @@ import androidx.compose.ui.res.vectorResource
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.xayah.core.datastore.saveScreenOffCountDown
 import com.xayah.core.model.OperationState
+import com.xayah.core.model.StorageMode
+import com.xayah.core.service.util.StreamingProgress
 import com.xayah.core.ui.component.AnimatedTextContainer
 import com.xayah.core.ui.component.BodyLargeText
 import com.xayah.core.ui.component.HeadlineMediumText
@@ -60,6 +63,7 @@ import com.xayah.core.ui.component.paddingTop
 import com.xayah.core.ui.component.paddingVertical
 import com.xayah.core.ui.material3.SnackbarDuration
 import com.xayah.core.ui.material3.SnackbarType
+import com.xayah.core.ui.model.ProcessingDataCardItem
 import com.xayah.core.ui.route.MainRoutes
 import com.xayah.core.ui.theme.ThemedColorSchemeKeyTokens
 import com.xayah.core.ui.theme.value
@@ -72,6 +76,31 @@ import com.xayah.core.util.navigateSingle
 import com.xayah.core.util.withMainContext
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.delay
+
+@Composable
+private fun ProcessingDataCardItem.liveContent(taskId: Long?): Map<Int, String> {
+    if (taskId == null || items.none { it.state == OperationState.UPLOADING }) return emptyMap()
+    return key(taskId, detailId) {
+        val updates = remember { StreamingProgress.observeDetail(taskId, detailId) }
+        val content by updates.collectAsStateWithLifecycle(initialValue = emptyMap())
+        content
+    }
+}
+
+@Composable
+private fun ProcessingSubtitle(taskId: Long?, item: ProcessingDataCardItem?, fallback: String) {
+    val parallel = if (taskId != null) key(taskId) {
+        val updates = remember { StreamingProgress.observeParallel(taskId) }
+        val content by updates.collectAsStateWithLifecycle(initialValue = null)
+        content
+    } else null
+    val live = item?.liveContent(taskId)?.entries?.firstOrNull()
+    BodyLargeText(
+        modifier = Modifier.paddingTop(SizeTokens.Level4).paddingBottom(SizeTokens.Level24),
+        text = parallel ?: if (item != null && live != null) "${item.items[live.key].title} (${live.value})" else fallback,
+        color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value,
+    )
+}
 
 @OptIn(ExperimentalAnimationGraphicsApi::class)
 @SuppressLint("StringFormatInvalid")
@@ -96,6 +125,13 @@ fun PageProcessing(
     val postItemsProgress by viewModel.postItemsProgress.collectAsStateWithLifecycle()
     val postItems by viewModel.postItems.collectAsStateWithLifecycle()
     val dataItems by viewModel.dataItems.collectAsStateWithLifecycle()
+    // Completed count and the index of the first active app can now differ.
+    val displayIndex = task?.processingIndex?.let { index ->
+        if (index in 1..dataItems.size) {
+            val active = dataItems.indexOfFirst { it.state == OperationState.PROCESSING }
+            if (active >= 0) active + 1 else index
+        } else index
+    }
     val navController = LocalNavController.current!!
     val dialogState = LocalSlotScope.current!!.dialogSlot
     val progress: Float by remember(task?.processingIndex, dataItems.size) {
@@ -146,7 +182,8 @@ fun PageProcessing(
             if (uiState.state == OperationState.PROCESSING) {
                 viewModel.launchOnIO {
                     if (dialogState.confirm(title = context.getString(R.string.prompt), text = context.getString(R.string.processing_exit_confirmation))) {
-                        BaseUtil.kill(context, "tar", "root")
+                        // Streaming backups cancel only the packers owned by this run.
+                        if (uiState.storageType == StorageMode.Local) BaseUtil.kill(context, "tar", "root")
                         viewModel.emitIntent(ProcessingUiIntent.DestroyService)
                         withMainContext {
                             navController.popBackStack()
@@ -195,11 +232,11 @@ fun PageProcessing(
                     }
                 }
 
-                Button(modifier = Modifier.fillMaxWidth(), enabled = uiState.state == OperationState.IDLE || uiState.state == OperationState.DONE, onClick = {
+                Button(modifier = Modifier.fillMaxWidth(), enabled = uiState.state in listOf(OperationState.IDLE, OperationState.DONE, OperationState.ERROR), onClick = {
                     if (uiState.state == OperationState.IDLE) viewModel.emitIntentOnIO(ProcessingUiIntent.Process)
                     else navController.popBackStack()
                 }) {
-                    AnimatedTextContainer(targetState = if (uiState.state == OperationState.DONE) stringResource(id = R.string.finish) else stringResource(id = R.string._continue)) { text ->
+                    AnimatedTextContainer(targetState = if (uiState.state == OperationState.IDLE) stringResource(id = R.string._continue) else stringResource(id = R.string.finish)) { text ->
                         Text(text = text)
                     }
                 }
@@ -226,7 +263,7 @@ fun PageProcessing(
                 val animatedImageVector = AnimatedImageVector.animatedVectorResource(com.xayah.core.ui.R.drawable.ic_animated_tick)
                 var atEnd by remember { mutableStateOf(false) }
 
-                AnimatedContent(modifier = Modifier.fillMaxWidth(), targetState = task?.processingIndex, label = AnimationTokens.AnimatedContentLabel) {
+                AnimatedContent(modifier = Modifier.fillMaxWidth(), targetState = displayIndex, label = AnimationTokens.AnimatedContentLabel) {
                     Box(
                         modifier = Modifier
                             .paddingTop(SizeTokens.Level24)
@@ -311,20 +348,20 @@ fun PageProcessing(
                     }
                 }
                 HeadlineMediumText(text = title)
-                BodyLargeText(
-                    modifier = Modifier
-                        .paddingTop(SizeTokens.Level4)
-                        .paddingBottom(SizeTokens.Level24), text = subtitle, color = ThemedColorSchemeKeyTokens.OnSurfaceVariant.value
+                ProcessingSubtitle(
+                    taskId = task?.id,
+                    item = dataItems.getOrNull((displayIndex ?: 0) - 1),
+                    fallback = subtitle,
                 )
             }
 
             Surface(modifier = Modifier.fillMaxSize(), shape = RoundedCornerShape(SizeTokens.Level12), color = ThemedColorSchemeKeyTokens.SurfaceContainerLowest.value, shadowElevation = SizeTokens.Level1) {
                 val lazyListState = rememberLazyListState()
 
-                LaunchedEffect(task) {
-                    if (task != null) {
+                LaunchedEffect(displayIndex) {
+                    if (displayIndex != null && displayIndex > 0) {
                         runCatching {
-                            lazyListState.animateScrollToItem((task!!.processingIndex - 1))
+                            lazyListState.animateScrollToItem(displayIndex - 1)
                         }
                     }
                 }
@@ -348,9 +385,10 @@ fun PageProcessing(
                                 title = item.title,
                                 state = item.state,
                                 packageName = item.key,
-                                expanded = expanded,
+                                expanded = expanded || item.state == OperationState.PROCESSING,
                                 items = item.items,
                                 processingIndex = item.processingIndex,
+                                streamingContent = item.liveContent(task?.id),
                                 onActionBarClick = {
                                     if (uiState.state == OperationState.DONE) {
                                         expanded = expanded.not()

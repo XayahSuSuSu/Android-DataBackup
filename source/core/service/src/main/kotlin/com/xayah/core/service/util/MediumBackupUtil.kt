@@ -4,6 +4,7 @@ import android.content.Context
 import com.xayah.core.common.util.toLineString
 import com.xayah.core.data.repository.CloudRepository
 import com.xayah.core.data.repository.MediaRepository
+import com.xayah.core.data.repository.containsBackupOutput
 import com.xayah.core.database.dao.TaskDao
 import com.xayah.core.datastore.readCompressionLevel
 import com.xayah.core.datastore.readFollowSymlinks
@@ -12,7 +13,10 @@ import com.xayah.core.model.OperationState
 import com.xayah.core.model.database.MediaEntity
 import com.xayah.core.model.database.TaskDetailMediaEntity
 import com.xayah.core.model.util.getCompressPara
+import com.xayah.core.model.util.getStreamCompressPara
 import com.xayah.core.network.client.CloudClient
+import com.xayah.core.network.client.StreamingCloudClient
+import com.xayah.core.util.binDir
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
@@ -77,6 +81,17 @@ class MediumBackupUtil @Inject constructor(
         val src = m.path
         val srcDir = PathUtil.getParentPath(src)
 
+        // Only an on-device archive can include its own output. Streaming to
+        // a PC uses a virtual destination and must not be rejected here.
+        if (containsBackupOutput(src, dst) || runCatching {
+                containsBackupOutput(java.io.File(src).canonicalPath, java.io.File(dst).canonicalPath)
+            }.getOrDefault(false)
+        ) {
+            out.add(log { "Backup output is inside the selected directory: $src" })
+            t.updateInfo(state = OperationState.ERROR, log = out.toLineString())
+            return@run ShellResult(code = -1, input = listOf(), out = out)
+        }
+
         // Check the existence of origin path.
         rootService.exists(src).also {
             if (it.not()) {
@@ -140,5 +155,78 @@ class MediumBackupUtil @Inject constructor(
             flag = false
             t.updateInfo(state = if (isSuccess) OperationState.DONE else OperationState.ERROR, log = t.getLog() + "\n${outString}", content = "100%")
         }
+    }
+
+    suspend fun backupMediaStreaming(
+        client: StreamingCloudClient,
+        bufferPool: BoundedBufferPool,
+        m: MediaEntity,
+        t: TaskDetailMediaEntity,
+        remoteFileDir: String,
+    ): ShellResult = run {
+        log { "Streaming backup ${DataType.MEDIA_MEDIA.type}..." }
+        val ct = client.archiveCompressionOverride ?: m.indexInfo.compressionType
+        val out = mutableListOf<String>()
+        val src = m.path
+        val srcDir = PathUtil.getParentPath(src)
+
+        if (rootService.exists(src).not()) {
+            out.add(log { "Not exist: $src" })
+            t.updateInfo(state = OperationState.ERROR, log = out.toLineString())
+            return@run ShellResult(code = -1, input = listOf(), out = out)
+        }
+
+        val (estimatedBytes, measuredBytes) = streamSourceSize(
+            m.getDataBytes().takeIf { it > 0L } ?: m.mediaInfo.displayBytes,
+        ) { rootService.calculateSize(src) }
+        t.updateInfo(state = OperationState.UPLOADING, bytes = estimatedBytes)
+        val followSymlinks = context.readFollowSymlinks().first()
+        val srcName = PathUtil.getFileName(src)
+        val cmd = Tar.buildCompressStreamCmd(
+            exclusionList = listOf(),
+            h = if (followSymlinks) "-h" else "",
+            srcDir = srcDir,
+            src = srcName,
+            extra = ct.getStreamCompressPara(context.readCompressionLevel().first()),
+            size = estimatedBytes,
+        )
+        val remoteTarget = mediaRepository.getArchiveDst(dstDir = remoteFileDir, ct = ct)
+
+        val streamResult = StreamingProgress(t.taskId, t.id, t.processingIndex).use { progress ->
+            StreamingBackupPipeline.streamArchiveToRemote(
+                client = client,
+                rootService = rootService,
+                bufferPool = bufferPool,
+                binDir = context.binDir(),
+                streamCommand = cmd,
+                remoteTargetPath = remoteTarget,
+                nativeTarSpec = NativeTarSpec(
+                    srcDir = srcDir,
+                    srcName = srcName,
+                    exclusions = emptyList(),
+                    followSymlinks = followSymlinks,
+                ),
+                onProgress = progress::publish,
+            )
+        }
+        out.addAll(streamResult.logs)
+        if (!streamResult.isSuccess) {
+            log { "Streaming media failed: ${streamResult.logs.joinToString(" | ")}" }
+        }
+        val finalRawBytes = if (streamResult.isSuccess) {
+            (Tar.parseTotalBytesWritten(streamResult.logs)?.takeIf { it > 0L } ?: estimatedBytes).also {
+                m.setDataBytes(measuredBytes)
+                m.setDisplayBytes(streamResult.compressedBytes)
+            }
+        } else {
+            estimatedBytes
+        }
+        t.updateInfo(
+            state = if (streamResult.isSuccess) OperationState.DONE else OperationState.ERROR,
+            bytes = finalRawBytes,
+            log = out.toLineString(),
+            content = if (streamResult.isSuccess) formatCompactSize(streamResult.compressedBytes) else "ERROR",
+        )
+        ShellResult(code = if (streamResult.isSuccess) 0 else -1, input = listOf(), out = out)
     }
 }

@@ -5,6 +5,7 @@ import com.xayah.core.data.repository.PackageRepository
 import com.xayah.core.data.repository.TaskRepository
 import com.xayah.core.database.dao.PackageDao
 import com.xayah.core.database.dao.TaskDao
+import com.xayah.core.model.CompressionType
 import com.xayah.core.model.DataType
 import com.xayah.core.model.OpType
 import com.xayah.core.model.OperationState
@@ -15,9 +16,11 @@ import com.xayah.core.model.database.ProcessingInfoEntity
 import com.xayah.core.model.database.TaskDetailPackageEntity
 import com.xayah.core.model.database.TaskEntity
 import com.xayah.core.model.util.get
-import com.xayah.core.network.client.CloudClient
+import com.xayah.core.network.client.StreamingCloudClient
 import com.xayah.core.rootservice.service.RemoteRootService
+import com.xayah.core.service.util.BoundedBufferPool
 import com.xayah.core.service.util.CommonBackupUtil
+import java.io.File
 import com.xayah.core.service.util.PackagesBackupUtil
 import com.xayah.core.util.PathUtil
 import dagger.hilt.android.AndroidEntryPoint
@@ -73,9 +76,22 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         log { "Trying to create: $mRemoteConfigsDir." }
         mClient.mkdirRecursively(mRemoteAppsDir)
         mClient.mkdirRecursively(mRemoteConfigsDir)
+        (mClient as? StreamingCloudClient)?.let { sc ->
+            mBufferPool = BoundedBufferPool(
+                streamRootDir = File(mContext.cacheDir, "hfx_stream"),
+                configuredMaxBytes = sc.maxBufferBytes,
+                configuredChunkBytes = sc.chunkSizeBytes,
+            )
+        }
     }
 
     private fun getRemoteAppDir(archivesRelativeDir: String) = "${mRemoteAppsDir}/${archivesRelativeDir}"
+
+    override fun resolveBackupCompressionType(default: CompressionType): CompressionType {
+        return (mClient as? StreamingCloudClient)?.archiveCompressionOverride ?: default
+    }
+
+    override fun prepareArchiveWorkers(): Int = (mClient as? StreamingCloudClient)?.prepareArchiveWorkers() ?: 1
 
     override suspend fun onAppDirCreated(archivesRelativeDir: String): Boolean = runCatchingOnService {
         mClient.mkdirRecursively(getRemoteAppDir(archivesRelativeDir))
@@ -83,6 +99,17 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
 
     override suspend fun backup(type: DataType, p: PackageEntity, r: PackageEntity?, t: TaskDetailPackageEntity, dstDir: String) {
         val remoteAppDir = getRemoteAppDir(p.archivesRelativeDir)
+        val streamingClient = mClient as? StreamingCloudClient
+        val pool = mBufferPool
+        if (streamingClient != null && pool != null) {
+            if (type == DataType.PACKAGE_APK) {
+                mPackagesBackupUtil.backupApkStreaming(client = streamingClient, bufferPool = pool, p = p, t = t, remoteAppDir = remoteAppDir)
+            } else {
+                mPackagesBackupUtil.backupDataStreaming(client = streamingClient, bufferPool = pool, p = p, t = t, dataType = type, remoteAppDir = remoteAppDir)
+            }
+            mPackagesBackupUtil.finishStreamingStage(t, type)
+            return
+        }
         val result = if (type == DataType.PACKAGE_APK) {
             mPackagesBackupUtil.backupApk(p = p, t = t, r = r, dstDir = dstDir)
         } else {
@@ -95,8 +122,12 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
         t.update(processingIndex = t.processingIndex + 1)
     }
 
-    override suspend fun onConfigSaved(path: String, archivesRelativeDir: String) {
-        mCloudRepo.upload(client = mClient, src = path, dstDir = getRemoteAppDir(archivesRelativeDir))
+    override suspend fun onConfigSaved(path: String, archivesRelativeDir: String): Boolean {
+        val result = mCloudRepo.upload(client = mClient, src = path, dstDir = getRemoteAppDir(archivesRelativeDir))
+        if (!result.isSuccess) {
+            log { "Failed to upload config ($path): ${result.outString}" }
+        }
+        return result.isSuccess
     }
 
     override suspend fun onItselfSaved(path: String, entity: ProcessingInfoEntity) {
@@ -154,8 +185,12 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     }
 
     override suspend fun clear() {
-        mRootService.deleteRecursively(mRootDir)
-        mClient.disconnect()
+        try {
+            mBufferPool?.reset()
+            mRootService.deleteRecursively(mRootDir)
+        } finally {
+            disconnectClient()
+        }
     }
 
     @Inject
@@ -175,7 +210,7 @@ internal class BackupServiceCloudImpl @Inject constructor() : AbstractBackupServ
     lateinit var mCloudRepo: CloudRepository
 
     private lateinit var mCloudEntity: CloudEntity
-    private lateinit var mClient: CloudClient
+    private var mBufferPool: BoundedBufferPool? = null
     private lateinit var mRemotePath: String
     private lateinit var mRemoteAppsDir: String
     private lateinit var mRemoteConfigsDir: String

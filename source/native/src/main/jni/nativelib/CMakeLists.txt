@@ -17,6 +17,7 @@ add_link_options(
 
 add_library(nativelib SHARED
         nativelib.cpp
+        fast_tar_pack.cpp
 )
 
 target_link_libraries(nativelib

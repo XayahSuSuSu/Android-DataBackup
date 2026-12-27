@@ -1,0 +1,54 @@
+<resources>
+    <string name="newlink_setup">HybridXfer New Link (NCM)</string>
+    <string name="newlink_tether_status">USB NCM / RNDIS status</string>
+    <string name="newlink_tether_active">Detected USB tether: %1$s</string>
+    <string name="newlink_tether_missing">No USB tether interface (ncm/rndis/usb) detected. Turn on USB tethering in system settings to bypass ADB throughput limits.</string>
+    <string name="newlink_open_tether_settings">Open USB tethering settings</string>
+    <string name="newlink_ncm_parallel">USB NCM / RNDIS parallel channels</string>
+    <string name="newlink_ncm_parallel_desc">Sets the maximum. Confirmed streams start with up to 6 USB channels and adjust concurrency as link conditions change.</string>
+    <string name="newlink_confirmed_desc">With CRC32 and a compatible PC, progress counts bytes written on the PC. Keep both apps running to allow recovery after a brief interruption.</string>
+    <string name="newlink_crc_desc">Checks every block. Disabling CRC32 uses the legacy continuous stream without cross-channel retries or in-session recovery.</string>
+    <string name="newlink_fallback_adb">Auto-fallback to USB_ADB when NCM is off</string>
+    <string name="newlink_fallback_adb_desc">Keeps backups working when USB tethering is disabled; skipped automatically once NCM/RNDIS connects.</string>
+    <string name="newlink_adb_fallback_parallel">ADB fallback parallel channels</string>
+    <string name="newlink_wifi_agg">Aggregate high-speed Wi-Fi direct link</string>
+    <string name="newlink_wifi_agg_desc">Confirmed streams start with up to 2 Wi-Fi channels. Wi-Fi can resend unconfirmed blocks when USB stalls.</string>
+    <string name="newlink_wifi_parallel">Wi-Fi direct parallel channels</string>
+    <string name="newlink_no_wifi_found">No active Wi-Fi interface detected.</string>
+    <string name="newlink_isolation_note">Isolated from the classic HybridXfer mode. Changes here will not affect existing HybridXfer accounts.</string>
+    <string name="newlink_auto_tether">Auto-enable USB high-speed tether (Root)</string>
+    <string name="newlink_auto_tether_desc">Automatically activates local USB NCM/RNDIS tethering on connect with automatic PC network route protection, bypassing the ~200 MiB/s ADB ceiling.</string>
+    <string name="newlink_prefer_ncm">Prefer USB NCM (off = prefer RNDIS)</string>
+    <string name="newlink_prefer_ncm_desc">Tries NCM first, falling back to RNDIS automatically if Windows/ROM does not bind NCM.</string>
+    <string name="newlink_stop_tether">Stop USB tether</string>
+    <string name="newlink_one_tap_enable">One-tap enable high-speed USB</string>
+    <string name="newlink_fast_zstd">ZSTD ultra-fast stream (--fast=8)</string>
+    <string name="newlink_fast_zstd_desc">Produces standard .tar.zst archives while preventing single-stream zstd -1 from capping 600+ MiB/s USB links.</string>
+    <string name="newlink_archive_mode">New-link archive mode</string>
+    <string name="newlink_archive_mode_tar">TAR Direct</string>
+    <string name="newlink_archive_mode_fast_zstd">Fast ZSTD</string>
+    <string name="newlink_archive_mode_global">Global</string>
+    <string name="newlink_archive_mode_tar_desc">Outputs uncompressed standard .tar archives directly without spawning zstd. Updates archive extension and restore metadata consistently.</string>
+    <string name="newlink_archive_mode_fast_zstd_desc">Outputs standard .tar.zst using zstd --fast=8 for high throughput with light compression.</string>
+    <string name="newlink_archive_mode_global_desc">Follows the app-wide compression format and level setting.</string>
+    <string name="newlink_packing_mode">App backup parallelism</string>
+    <string name="newlink_native_fast_tar">A · Read</string>
+    <string name="newlink_native_fast_tar_desc">Native TAR reads small files in parallel and writes one ordered data archive. Experimental. Test restoration before relying on it.</string>
+    <string name="newlink_parallel_archives">B · Parallel</string>
+    <string name="newlink_parallel_archives_desc">Pack and upload partitions such as user and data from the same app concurrently. Free workers pick up the next app. Defaults to 2 archives. Choose 1 for serial transfers. Available channels and memory limit concurrency. Older receivers use one task.</string>
+    <string name="newlink_hybrid_archives">A+B</string>
+    <string name="newlink_hybrid_archives_desc">Upload several partitions in parallel with native TAR prefetch for each data archive. APKs use system TAR. Older receivers retain prefetch only. Native TAR is experimental. Test restoration first.</string>
+    <string name="newlink_hybrid_readers">Up to %1$d prefetch threads in total. Lower either setting if the phone gets hot or slows down.</string>
+    <string name="newlink_parallel_requires_crc">Parallel uploads require continuous streaming and CRC32. Current settings allow one task at a time.</string>
+    <string name="newlink_archive_count">Concurrent partition archives</string>
+    <string name="newlink_native_tar_threads">Prefetch threads per archive</string>
+    <string name="newlink_aggressive_vm_guard">Enhanced VM watermark guard (opt-in)</string>
+    <string name="newlink_aggressive_vm_guard_desc">If NCM drops packets and contiguous memory runs low, backup can raise its own watermark for about 42 seconds when enough RAM is available. This optional switch only reapplies a watermark lowered by the system, up to 10 times at least 30 seconds apart. Off by default.</string>
+    <string name="hybridxfer_adb_only">Use USB ADB only</string>
+    <string name="hybridxfer_adb_only_hint">Select USB_ADB alone for automatic tuning and parallel archives. Enter adb on the PC to allow switching to NCM later. adb-only locks the receiver to ADB.</string>
+    <string name="hybridxfer_adb_auto">Automatic ADB channels</string>
+    <string name="hybridxfer_adb_auto_desc">Start with two channels and adjust from 1 to 4 by confirmed throughput. Each active archive needs at least one channel. Older receivers use two channels.</string>
+    <string name="hybridxfer_adb_requirements">Enable continuous streaming and CRC32 and use an updated PC receiver.</string>
+    <string name="hybridxfer_adb_manual_desc">Choose 1–24 channels shared by archives. Start with two.</string>
+</resources>
+

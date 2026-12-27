@@ -17,6 +17,7 @@ data class ProcessingDataCardItem(
     val title: String = "",
     val key: String = "",
     val items: List<ProcessingCardItem> = listOf(),
+    val detailId: Long = 0,
 )
 
 data class ProcessingMediaCardItem(

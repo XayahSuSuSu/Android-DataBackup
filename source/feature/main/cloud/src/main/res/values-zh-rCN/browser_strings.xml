@@ -1,0 +1,29 @@
+<resources>
+    <string name="dbf_title">手机与电脑互览</string>
+    <string name="dbf_share">手机共享文件夹（只读）</string>
+    <string name="dbf_choose">选择文件夹</string>
+    <string name="dbf_none">未选择时，电脑看到的手机目录为空。</string>
+    <string name="dbf_clear">取消共享</string>
+    <string name="dbf_transport">连接方式</string>
+    <string name="dbf_start">开启文件互览</string>
+    <string name="dbf_stop">停止</string>
+    <string name="dbf_security">互览无需验证，文件传输未加密。关闭此页面即断开连接。</string>
+    <string name="dbf_network_warning">局域网内第一台成功连接的设备可直接读取所选手机文件夹。请仅在可信网络开启。</string>
+    <string name="dbf_close">关闭</string>
+    <string name="dbf_waiting">等待电脑连接</string>
+    <string name="dbf_hint">在电脑端打开「文件互览」，地址填 %1$s，端口填 %2$s，点击连接。</string>
+    <string name="dbf_wifi_hint">电脑端打开「文件互览」。已连接 ADB 时保留 adb 即可自动识别 Wi-Fi，也可直接填 %1$s，端口为 %2$s。</string>
+    <string name="dbf_peer">已连接的电脑地址  %1$s</string>
+    <string name="dbf_connected">已连接 · 电脑文件</string>
+    <string name="dbf_browse_hint">轻触文件打开临时副本，点下载图标另存。</string>
+    <string name="dbf_up">上一级</string>
+    <string name="dbf_reload">刷新</string>
+    <string name="dbf_save">另存为</string>
+    <string name="dbf_downloaded">已保存 %1$s</string>
+    <string name="dbf_transfer">正在接收 %1$s / %2$s</string>
+    <string name="dbf_empty">这里没有文件</string>
+    <string name="dbf_disconnected">连接已断开。需要再次连接时，请重新开启文件互览。</string>
+    <string name="dbf_failed">操作失败 · %1$s</string>
+    <string name="dbf_folder">文件夹</string>
+    <string name="dbf_open_error">未找到可打开此文件的应用，请尝试另存。</string>
+</resources>

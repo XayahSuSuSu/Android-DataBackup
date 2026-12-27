@@ -1,0 +1,54 @@
+<resources>
+    <string name="newlink_setup">HybridXfer 新链路 (NCM)</string>
+    <string name="newlink_tether_status">USB NCM / RNDIS 网络共享状态</string>
+    <string name="newlink_tether_active">已检测到 USB 网络共享网卡：%1$s</string>
+    <string name="newlink_tether_missing">未检测到 USB 网络共享网卡 (ncm/rndis/usb)。开启系统「USB 网络共享」可绕开 ADB 转发约 200 MiB/s 的上限。</string>
+    <string name="newlink_open_tether_settings">打开系统网络共享设置</string>
+    <string name="newlink_ncm_parallel">USB NCM / RNDIS 并行通道数</string>
+    <string name="newlink_ncm_parallel_desc">这里设置并发上限。新版连续流最多从 6 路 USB 起步，遇到丢包或写入阻塞时降低并发，稳定后逐步恢复。</string>
+    <string name="newlink_confirmed_desc">开启 CRC32 并使用新版电脑端，可按电脑已写入的数据量显示进度。短暂断线时，保持两端程序运行可尝试续传。</string>
+    <string name="newlink_crc_desc">校验每个传输块。关闭后使用旧连续流协议，无法跨通道补发或在断线后续传当前连续流。</string>
+    <string name="newlink_fallback_adb">无 NCM 时自动回退 USB_ADB</string>
+    <string name="newlink_fallback_adb_desc">未开 USB 共享时仍可正常备份；一旦 NCM/RNDIS 建链成功将自动跳过 ADB。</string>
+    <string name="newlink_adb_fallback_parallel">ADB 回退并行通道数</string>
+    <string name="newlink_wifi_agg">叠加 Wi-Fi 高速直连</string>
+    <string name="newlink_wifi_agg_desc">新版连续流最多从 2 路 Wi-Fi 起步。USB 通道变慢时，Wi-Fi 可以补发尚未确认的数据块。</string>
+    <string name="newlink_wifi_parallel">Wi-Fi 直连并行通道数</string>
+    <string name="newlink_no_wifi_found">当前未检测到可用的 Wi-Fi 网卡。</string>
+    <string name="newlink_isolation_note">本模式与旧版 HybridXfer 完全隔离，新链路调优不会影响旧模式账号。</string>
+    <string name="newlink_auto_tether">自动开启 USB 高速共享 (Root)</string>
+    <string name="newlink_auto_tether_desc">连接时自动拉起本地 USB NCM/RNDIS 通道，并自动保护电脑默认上网路由不被接管，绕开约 200 MiB/s ADB 上限。</string>
+    <string name="newlink_prefer_ncm">优先使用 USB NCM（关闭则优先 RNDIS）</string>
+    <string name="newlink_prefer_ncm_desc">优先尝试 NCM，若当前系统/驱动未就绪则自动回退 RNDIS。</string>
+    <string name="newlink_stop_tether">关闭 USB 共享</string>
+    <string name="newlink_one_tap_enable">一键开启高速 USB 通道</string>
+    <string name="newlink_fast_zstd">ZSTD 极速流压缩 (--fast=8)</string>
+    <string name="newlink_fast_zstd_desc">仍生成标准 .tar.zst 归档，避免单流 zstd -1 成为 600+ MiB/s 链路的瓶颈。</string>
+    <string name="newlink_archive_mode">新链路归档模式</string>
+    <string name="newlink_archive_mode_tar">极速 TAR 直通</string>
+    <string name="newlink_archive_mode_fast_zstd">高速 ZSTD</string>
+    <string name="newlink_archive_mode_global">沿用全局</string>
+    <string name="newlink_archive_mode_tar_desc">跳过 zstd 子进程直接输出标准无压缩 .tar 归档；数据库、扩展名和恢复配置保持完全一致，不影响其他账号或旧备份。</string>
+    <string name="newlink_archive_mode_fast_zstd_desc">使用 zstd --fast=8 输出标准 .tar.zst 归档，兼顾轻度压缩与高吞吐。</string>
+    <string name="newlink_archive_mode_global_desc">完全沿用应用全局的压缩格式和压缩等级设置。</string>
+    <string name="newlink_packing_mode">应用备份多线程模式</string>
+    <string name="newlink_native_fast_tar">A 预读</string>
+    <string name="newlink_native_fast_tar_desc">原生 TAR 多线程预读应用数据，按顺序写入一个归档。适合大量小文件。此功能仍在试验，建议先验证恢复。</string>
+    <string name="newlink_parallel_archives">B 并发</string>
+    <string name="newlink_parallel_archives_desc">同一应用的 user、data 等分区可同时打包上传。空闲线程会处理后续应用。默认 2 个归档，选 1 可串行传输。实际并发数受通道和内存限制，旧电脑端自动串行。</string>
+    <string name="newlink_hybrid_archives">A+B 混合</string>
+    <string name="newlink_hybrid_archives_desc">多个分区同时打包上传，每个数据归档独立使用原生 TAR 多线程预读。APK 使用系统 TAR。旧电脑端仅启用预读。原生 TAR 仍在试验，建议先验证恢复。</string>
+    <string name="newlink_hybrid_readers">最多同时使用 %1$d 个预读线程。若手机发热或速度下降，可调低任一项。</string>
+    <string name="newlink_parallel_requires_crc">并发上传需要开启连续流和 CRC32 校验。当前设置将串行传输。</string>
+    <string name="newlink_archive_count">并发归档数（按分区）</string>
+    <string name="newlink_native_tar_threads">每个归档的预读线程数</string>
+    <string name="newlink_aggressive_vm_guard">增强水位保护（可选）</string>
+    <string name="newlink_aggressive_vm_guard_desc">NCM 丢包且连续内存不足时，备份会在可用内存充足时临时提高自身设置的水位，约 42 秒后回落。此开关仅控制系统调低水位后是否重新设置，默认关闭。开启后最多补写 10 次，间隔至少 30 秒。</string>
+    <string name="hybridxfer_adb_only">仅使用 USB ADB</string>
+    <string name="hybridxfer_adb_only_hint">只勾选 USB_ADB 可启用自动并发和并行归档。电脑地址填 adb，之后可跟随手机切换到 NCM。adb-only 会锁定 ADB。</string>
+    <string name="hybridxfer_adb_auto">自动调整 ADB 并发</string>
+    <string name="hybridxfer_adb_auto_desc">从 2 路开始，按电脑实际确认的速度调节 1～4 路。并行归档共享通道，每个活动归档至少使用 1 路。旧接收端回退到普通双路。</string>
+    <string name="hybridxfer_adb_requirements">请开启连续流和 CRC32 校验，并使用新版电脑接收端。</string>
+    <string name="hybridxfer_adb_manual_desc">手动设置 1～24 路。建议先试 2 路，多个归档共享通道。</string>
+</resources>
+

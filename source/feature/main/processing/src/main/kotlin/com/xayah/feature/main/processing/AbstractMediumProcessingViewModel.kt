@@ -31,6 +31,7 @@ abstract class AbstractMediumProcessingViewModel(
                 medium.map {
                     items.add(
                         ProcessingDataCardItem(
+                            detailId = it.id,
                             title = it.mediaEntity.name,
                             state = it.state,
                             key = it.mediaEntity.name,

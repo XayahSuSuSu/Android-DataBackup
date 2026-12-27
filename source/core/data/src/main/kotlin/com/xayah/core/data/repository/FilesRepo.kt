@@ -19,7 +19,6 @@ import com.xayah.core.model.database.asExternalModel
 import com.xayah.core.rootservice.service.RemoteRootService
 import com.xayah.core.util.ConfigsMediaRestoreName
 import com.xayah.core.util.DateUtil
-import com.xayah.core.util.LogUtil
 import com.xayah.core.util.PathUtil
 import com.xayah.core.util.localBackupSaveDir
 import com.xayah.core.util.withLog
@@ -28,6 +27,8 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import javax.inject.Inject
 
 class FilesRepo @Inject constructor(
@@ -40,10 +41,9 @@ class FilesRepo @Inject constructor(
     private val cloudRepo: CloudRepository,
 ) {
     companion object {
-        private const val TAG = "FilesRepo"
+        // FilesRepo is unscoped. Serialize concurrent additions across view models.
+        private val addFoldersMutex = Mutex()
     }
-
-    private fun log(block: () -> String): String = block().also { LogUtil.log { TAG to it } }
 
     fun getFile(id: Long) = filesDao.queryFileFlow(id)
 
@@ -225,60 +225,47 @@ class FilesRepo @Inject constructor(
         }
     }.withLog()
 
-    private fun renameDuplicateFile(name: String): String {
-        val nameList = name.split("_").toMutableList()
-        val index = nameList.first().toIntOrNull()
-        if (index == null) {
-            nameList.add("0")
-        } else {
-            nameList[nameList.lastIndex] = (index + 1).toString()
+    private suspend fun backupFolders() = filesDao.query(opType = OpType.BACKUP, preserveId = 0, cloud = "", backupDir = "")
+
+    private fun List<MediaEntity>.folderIndex(localOutput: String? = null) = BackupFolderIndex(map { row ->
+        val status = when {
+            row.extraInfo.blocked -> BackupFolderStatus.BLOCKED
+            row.existed && row.extraInfo.activated -> BackupFolderStatus.SELECTED
+            else -> BackupFolderStatus.INACTIVE
         }
-        return nameList.joinToString(separator = "_")
+        StoredFolder(row.id, row.path, row.name, status)
+    }, localOutput)
+
+    suspend fun folderChoices(path: String): BackupFolderChoices {
+        val parent = requireNotNull(normalizeFolderPath(path))
+        val children = rootService.listChildDirectories(parent)
+        return backupFolders().folderIndex(context.localBackupSaveDir()).choices(parent, children)
     }
 
-    suspend fun addFiles(pathList: List<String>) {
-        val files = mutableListOf<MediaEntity>()
-        var failure = 0
-        pathList.forEach { pathString ->
-            if (pathString.isNotEmpty()) {
-                var name = PathUtil.getFileName(pathString)
-                filesDao.query(opType = OpType.BACKUP, preserveId = 0, cloud = "", backupDir = "").forEach {
-                    if (it.name == name && it.path != pathString) name = renameDuplicateFile(name)
-                }
-                files.forEach {
-                    if (it.name == name && it.path != pathString) name = renameDuplicateFile(name)
-                }
-                val exists = filesDao.query(opType = OpType.BACKUP, preserveId = 0, name = name, cloud = "", backupDir = "") != null
-                if (exists) {
-                    failure++
-                    log { "$name:${pathString} has already existed." }
-                } else files.add(
-                    MediaEntity(
-                        id = 0,
-                        indexInfo = MediaIndexInfo(
-                            opType = OpType.BACKUP,
-                            name = name,
-                            compressionType = CompressionType.TAR,
-                            preserveId = 0,
-                            cloud = "",
-                            backupDir = ""
-                        ),
-                        mediaInfo = MediaInfo(
-                            path = pathString,
-                            dataBytes = 0,
-                            displayBytes = 0,
-                        ),
-                        extraInfo = MediaExtraInfo(
-                            lastBackupTime = 0,
-                            activated = true,
-                            blocked = false,
-                            existed = true
-                        ),
-                    )
+    suspend fun addFiles(pathList: List<String>) = addFoldersMutex.withLock {
+        val current = backupFolders()
+        val byId = current.associateBy { it.id }
+        val changes = current.folderIndex().plan(pathList).map { item ->
+            val old = item.existingId?.let { byId.getValue(it) }
+            if (old != null) {
+                old.copy(extraInfo = old.extraInfo.copy(activated = true, existed = true))
+            } else {
+                MediaEntity(
+                    id = 0,
+                    indexInfo = MediaIndexInfo(
+                        opType = OpType.BACKUP,
+                        name = item.name,
+                        compressionType = CompressionType.TAR,
+                        preserveId = 0,
+                        cloud = "",
+                        backupDir = ""
+                    ),
+                    mediaInfo = MediaInfo(path = item.path, dataBytes = 0, displayBytes = 0),
+                    extraInfo = MediaExtraInfo(lastBackupTime = 0, activated = true, blocked = false, existed = true),
                 )
             }
         }
-        filesDao.upsert(files)
+        if (changes.isNotEmpty()) filesDao.upsert(changes)
     }
 
     suspend fun calculateLocalFileSize(file: MediaEntity) {
